@@ -3990,7 +3990,7 @@ def _audit_write_op(client, op):
             # XADD on a missing key creates a stream — unless
             # MAXLEN 0 trims the entry at once, in which case
             # nothing persists and no key is left behind.
-            _key, _id, _fields, maxlen, _approx = _xadd_args(op)
+            _key, _id, _fields, maxlen, _approx, _ref = _xadd_args(op)
             if maxlen == 0:
                 return "safe", (
                     "kv_xadd %r — no-op, MAXLEN 0 trims the entry "
@@ -4449,7 +4449,7 @@ def _audit_write_op(client, op):
         # see the stream's top ID without reading the whole
         # stream, so an ID at or below the top still fails at
         # runtime; only the ID's shape is validated here.
-        _key, _id, _fields, maxlen, _approx = _xadd_args(op)
+        _key, _id, _fields, maxlen, _approx, ref = _xadd_args(op)
         if kind != "stream":
             return "risky", (
                 "kv_xadd %r — would fail with WRONGTYPE: the key is "
@@ -4473,15 +4473,17 @@ def _audit_write_op(client, op):
             if ttl == -1:
                 return "risky", (
                     "kv_xadd %r — would trim the %d oldest entr%s "
-                    "from a stream of %s that never expires"
+                    "from a stream of %s that never expires%s"
                     % (key, trimmed,
-                       "y" if trimmed == 1 else "ies", size)
+                       "y" if trimmed == 1 else "ies", size,
+                       _xtrim_ref_note(ref))
                 )
             return "caution", (
                 "kv_xadd %r — would trim the %d oldest entr%s from "
-                "a stream of %s that %s"
+                "a stream of %s that %s%s"
                 % (key, trimmed,
-                   "y" if trimmed == 1 else "ies", size, ttl_text)
+                   "y" if trimmed == 1 else "ies", size, ttl_text,
+                   _xtrim_ref_note(ref))
             )
         if ttl == -1:
             return "caution", (

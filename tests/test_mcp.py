@@ -3336,16 +3336,22 @@ class FakeCinder(threading.Thread):
             self.store[args[0]] = (value, time.time() + milliseconds / 1000.0)
             return ":1\r\n"
         elif name == "XADD":
-            # XADD key [MAXLEN [~] threshold] id field value ...,
-            # as in real cinder: the MAXLEN option comes before
-            # the ID, an entry needs at least one field/value pair,
-            # and the ID resolves against the stream's top ID.
+            # XADD key [MAXLEN [~] threshold [KEEPREF | DELREF |
+            # ACKED]] id field value ..., as in real cinder: the
+            # MAXLEN option comes before the ID, an entry needs at
+            # least one field/value pair, and the ID resolves
+            # against the stream's top ID. KEEPREF (the default)
+            # leaves trimmed entries in the groups' pending lists,
+            # DELREF drops them from every pending list as they
+            # go, and ACKED trims only entries no group still
+            # holds pending, stopping at the first pending one.
             if len(args) < 3:
                 return ("-ERR wrong number of arguments for 'xadd' "
                         "command\r\n")
             key = args[0]
             i = 1
             maxlen = -1
+            ref = "KEEPREF"
             if args[i].upper() == "MAXLEN":
                 if len(args) < 4:
                     return ("-ERR wrong number of arguments for 'xadd' "
@@ -3363,6 +3369,13 @@ class FakeCinder(threading.Thread):
                 if maxlen < 0:
                     return "-ERR invalid MAXLEN\r\n"
                 i += 1
+                if i < len(args) and args[i].upper() in (
+                        "KEEPREF", "DELREF", "ACKED"):
+                    ref = args[i].upper()
+                    i += 1
+                    if i < len(args) and args[i].upper() in (
+                            "KEEPREF", "DELREF", "ACKED"):
+                        return "-ERR syntax error\r\n"
             if len(args) - i < 3 or (len(args) - i) % 2 != 1:
                 return ("-ERR wrong number of arguments for 'xadd' "
                         "command\r\n")
@@ -3397,8 +3410,18 @@ class FakeCinder(threading.Thread):
                 # The highest ID trimmed away is what XINFO STREAM
                 # reports as max-deleted-entry-id.
                 while len(value.entries) > maxlen:
+                    first_ms, first_seq = (value.entries[0][0],
+                                           value.entries[0][1])
+                    if ref == "ACKED" and any(
+                            (first_ms, first_seq) in grp["pel"]
+                            for grp in value.groups.values()):
+                        break
                     dropped = value.entries.pop(0)
                     value.max_deleted = (dropped[0], dropped[1])
+                    if ref == "DELREF":
+                        for grp in value.groups.values():
+                            grp["pel"].pop((dropped[0], dropped[1]),
+                                          None)
                 if not value.entries:
                     del self.store[key]
             return self._bulk("%d-%d" % (ms, seq))
@@ -9859,6 +9882,12 @@ class McpTests(unittest.TestCase):
                     {"key": "s", "fields": {"f": "v"}, "maxlen": True},
                     {"key": "s", "fields": {"f": "v"},
                      "approximate": "yes"},
+                    {"key": "s", "fields": {"f": "v"}, "maxlen": 1,
+                     "ref": "bogus"},
+                    {"key": "s", "fields": {"f": "v"}, "maxlen": 1,
+                     "ref": 1},
+                    {"key": "s", "fields": {"f": "v"},
+                     "ref": "delref"},
                     {"key": 1, "fields": {"f": "v"}},
                     {"fields": {"f": "v"}}):
             reply = self._call("tools/call", 1, {
@@ -9925,6 +9954,168 @@ class McpTests(unittest.TestCase):
         })
         self.assertGreater(
             int(ttl["result"]["content"][0]["text"]), 0)
+
+    def test_kv_xadd_maxlen_ref_modes(self):
+        # Three entries, the first two read into a group's pending
+        # list: a MAXLEN trim on the append itself with KEEPREF
+        # leaves them pending, DELREF drops them from the pending
+        # list as they go, and ACKED stops at the first pending
+        # entry — the same three modes kv_xtrim takes, now on the
+        # append that does the trimming.
+        for entry_id in ("1000-0", "2000-0", "3000-0"):
+            self.assertEqual(
+                self._xadd_result({"key": "xar:k", "id": entry_id,
+                                   "fields": {"v": entry_id}}),
+                entry_id)
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "xar:k", "group": "g", "id": "0"}), "OK")
+        self.assertEqual(
+            self._xreadgroup_result(
+                {"group": "g", "consumer": "c1",
+                 "streams": {"xar:k": ">"}}),
+            [{"key": "xar:k", "entries": [
+                {"id": "1000-0", "fields": {"v": "1000-0"}},
+                {"id": "2000-0", "fields": {"v": "2000-0"}},
+                {"id": "3000-0", "fields": {"v": "3000-0"}}]}])
+        self.assertEqual(
+            self._xadd_result({"key": "xar:k", "id": "4000-0",
+                               "maxlen": 1, "ref": "keepref",
+                               "fields": {"v": "4000-0"}}),
+            "4000-0")
+        self.assertEqual(
+            self._xrange_result({"key": "xar:k"}),
+            [{"id": "4000-0", "fields": {"v": "4000-0"}}])
+        self.assertEqual(
+            self._xpending_result({"key": "xar:k", "group": "g"})[
+                "total"], 3)
+        # DELREF on the same shape: the pending entries it trims
+        # leave the pending list, and the entry it keeps was never
+        # pending, so nothing is left pending at all.
+        for entry_id in ("1000-0", "2000-0", "3000-0"):
+            self.assertEqual(
+                self._xadd_result({"key": "xar:d", "id": entry_id,
+                                   "fields": {"v": entry_id}}),
+                entry_id)
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "xar:d", "group": "g", "id": "0"}), "OK")
+        self._xreadgroup_result(
+            {"group": "g", "consumer": "c1",
+             "streams": {"xar:d": ">"}})
+        self.assertEqual(
+            self._xadd_result({"key": "xar:d", "id": "4000-0",
+                               "maxlen": 1, "ref": "DELREF",
+                               "fields": {"v": "4000-0"}}),
+            "4000-0")
+        self.assertEqual(
+            self._xrange_result({"key": "xar:d"}),
+            [{"id": "4000-0", "fields": {"v": "4000-0"}}])
+        self.assertEqual(
+            self._xpending_result({"key": "xar:d", "group": "g"}),
+            {"total": 0, "min_id": None, "max_id": None,
+             "consumers": []})
+        # ACKED with the front entry pending trims nothing at
+        # all; once it is acknowledged, the next append trims it
+        # and everything behind it that was never pending.
+        for entry_id in ("1000-0", "2000-0", "3000-0"):
+            self.assertEqual(
+                self._xadd_result({"key": "xar:a", "id": entry_id,
+                                   "fields": {"v": entry_id}}),
+                entry_id)
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "xar:a", "group": "g", "id": "0"}), "OK")
+        self.assertEqual(
+            self._xreadgroup_result(
+                {"group": "g", "consumer": "c1", "count": 1,
+                 "streams": {"xar:a": ">"}}),
+            [{"key": "xar:a", "entries": [
+                {"id": "1000-0", "fields": {"v": "1000-0"}}]}])
+        self.assertEqual(
+            self._xadd_result({"key": "xar:a", "id": "4000-0",
+                               "maxlen": 2, "ref": "acked",
+                               "fields": {"v": "4000-0"}}),
+            "4000-0")
+        self.assertEqual(
+            self._xrange_result({"key": "xar:a"}),
+            [{"id": "1000-0", "fields": {"v": "1000-0"}},
+             {"id": "2000-0", "fields": {"v": "2000-0"}},
+             {"id": "3000-0", "fields": {"v": "3000-0"}},
+             {"id": "4000-0", "fields": {"v": "4000-0"}}])
+        self.assertEqual(
+            self._xack_result({"key": "xar:a", "group": "g",
+                               "ids": ["1000-0"]}), 1)
+        self.assertEqual(
+            self._xadd_result({"key": "xar:a", "id": "5000-0",
+                               "maxlen": 2, "ref": "acked",
+                               "fields": {"v": "5000-0"}}),
+            "5000-0")
+        self.assertEqual(
+            self._xrange_result({"key": "xar:a"}),
+            [{"id": "4000-0", "fields": {"v": "4000-0"}},
+             {"id": "5000-0", "fields": {"v": "5000-0"}}])
+        self.assertEqual(
+            self._xpending_result({"key": "xar:a", "group": "g"})[
+                "total"], 0)
+        # approximate sends ~ before the threshold and the ref
+        # after it, trimming exactly like the plain form.
+        for entry_id in ("1000-0", "2000-0", "3000-0"):
+            self.assertEqual(
+                self._xadd_result({"key": "xar:t", "id": entry_id,
+                                   "fields": {"v": entry_id}}),
+                entry_id)
+        self.assertEqual(
+            self._xadd_result({"key": "xar:t", "id": "4000-0",
+                               "maxlen": 2, "approximate": True,
+                               "ref": "delref",
+                               "fields": {"v": "4000-0"}}),
+            "4000-0")
+        self.assertEqual(
+            self._xrange_result({"key": "xar:t"}),
+            [{"id": "3000-0", "fields": {"v": "3000-0"}},
+             {"id": "4000-0", "fields": {"v": "4000-0"}}])
+        # A ref'd XADD runs in a plain batch and in an atomic
+        # batch, like any other XADD.
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_xadd", "key": "xar:b", "id": "1-0",
+                 "fields": {"v": "a"}},
+                {"op": "kv_xadd", "key": "xar:b", "id": "2-0",
+                 "fields": {"v": "b"}},
+                {"op": "kv_xadd", "key": "xar:b", "id": "3-0",
+                 "fields": {"v": "c"}},
+                {"op": "kv_xadd", "key": "xar:b", "id": "4-0",
+                 "maxlen": 1, "ref": "delref",
+                 "fields": {"v": "d"}},
+                {"op": "kv_xlen", "key": "xar:b"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual(summary["results"][3]["result"], "4-0")
+        self.assertEqual(summary["results"][4]["result"], 1)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_xadd", "key": "xar:ba", "id": "1-0",
+                 "fields": {"v": "a"}},
+                {"op": "kv_xadd", "key": "xar:ba", "id": "2-0",
+                 "fields": {"v": "b"}},
+                {"op": "kv_xadd", "key": "xar:ba", "id": "3-0",
+                 "maxlen": 1, "ref": "acked",
+                 "fields": {"v": "c"}},
+                {"op": "kv_xlen", "key": "xar:ba"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual(summary["results"][2]["result"], "3-0")
+        self.assertEqual(summary["results"][3]["result"], 1)
 
     def test_kv_xadd_wrong_type_errors(self):
         self._call("tools/call", 1, {
@@ -13858,6 +14049,8 @@ class McpTests(unittest.TestCase):
              "fields": {"v": "a"}},
             {"op": "kv_xadd", "key": "ws:s", "id": "4-0", "maxlen": 1,
              "fields": {"v": "d"}},
+            {"op": "kv_xadd", "key": "ws:s", "id": "4-0", "maxlen": 1,
+             "ref": "delref", "fields": {"v": "d"}},
             {"op": "kv_xadd", "key": "ws:s", "id": "4-0", "maxlen": 0,
              "fields": {"v": "d"}},
             {"op": "kv_xadd", "key": "ws:ghost", "id": "1-0",
@@ -13870,7 +14063,7 @@ class McpTests(unittest.TestCase):
             {"op": "kv_xrevrange", "key": "ws:s"},
         ]
         text = self._write_safety_text(plan)
-        self.assertIn("Plan: 11 op(s), 6 audited, 5 not audited.", text)
+        self.assertIn("Plan: 12 op(s), 7 audited, 5 not audited.", text)
         risky = text.split("Risky (")[1].split("\n\n")[0]
         self.assertIn(
             "op 2: kv_xadd 'ws:plain' — would fail with WRONGTYPE: "
@@ -13883,7 +14076,14 @@ class McpTests(unittest.TestCase):
             risky,
         )
         self.assertIn(
-            "op 4: kv_xadd 'ws:s' — would delete the whole stream "
+            "op 4: kv_xadd 'ws:s' — would trim the 2 oldest entries "
+            "from a stream of 3 elements that never expires; "
+            "DELREF drops the trimmed entries from every pending "
+            "list",
+            risky,
+        )
+        self.assertIn(
+            "op 5: kv_xadd 'ws:s' — would delete the whole stream "
             "of 3 elements outright (MAXLEN 0 trims every entry) "
             "that never expires",
             risky,
@@ -13901,18 +14101,18 @@ class McpTests(unittest.TestCase):
         )
         safe = text.split("Safe (")[1].split("\n\n")[0]
         self.assertIn(
-            "op 5: kv_xadd 'ws:ghost' — no-op, MAXLEN 0 trims the "
+            "op 6: kv_xadd 'ws:ghost' — no-op, MAXLEN 0 trims the "
             "entry at once",
             safe,
         )
         self.assertIn(
-            "op 7: kv_xrange is a read, not a write", text)
+            "op 8: kv_xrange is a read, not a write", text)
         self.assertIn(
-            "op 8: kv_xlen is a read, not a write", text)
+            "op 9: kv_xlen is a read, not a write", text)
         self.assertIn(
-            "op 9: kv_xread is a read, not a write", text)
+            "op 10: kv_xread is a read, not a write", text)
         self.assertIn(
-            "op 10: kv_xrevrange is a read, not a write", text)
+            "op 11: kv_xrevrange is a read, not a write", text)
 
     def _geoadd_result(self, arguments):
         reply = self._call("tools/call", 1, {

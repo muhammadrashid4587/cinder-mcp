@@ -617,7 +617,7 @@ TOOLS = [
    },
     {
         "name": "kv_xadd",
-        "description": "Append one entry to a stream: XADD key [MAXLEN [~] threshold] id field value [field value ...]. Takes `fields` as an object of field names to values (at least one) and returns the new entry's ID as a string. The `id` defaults to \"*\" (auto: the current time in milliseconds, sequence 0, or the top ID's sequence plus one when the millisecond is not past it); \"ms-seq\" is explicit, and \"ms-*\" or \"ms-\" takes the millisecond and the next sequence in it — a bare millisecond is not an ID. An ID at or below the stream's top ID fails, and an explicit \"0-0\" fails, while a partial \"0-*\" on an empty stream resolves to \"0-0\", as in cinder. Pass `maxlen` to trim the oldest entries down to that many after the append (0 trims the entry just added, so the key is deleted at once); `approximate: true` sends MAXLEN ~, which cinder trims exactly like the plain form. Creates the stream when it does not exist, and preserves its TTL.",
+        "description": "Append one entry to a stream: XADD key [MAXLEN [~] threshold [KEEPREF | DELREF | ACKED]] id field value [field value ...]. Takes `fields` as an object of field names to values (at least one) and returns the new entry's ID as a string. The `id` defaults to \"*\" (auto: the current time in milliseconds, sequence 0, or the top ID's sequence plus one when the millisecond is not past it); \"ms-seq\" is explicit, and \"ms-*\" or \"ms-\" takes the millisecond and the next sequence in it — a bare millisecond is not an ID. An ID at or below the stream's top ID fails, and an explicit \"0-0\" fails, while a partial \"0-*\" on an empty stream resolves to \"0-0\", as in cinder. Pass `maxlen` to trim the oldest entries down to that many after the append (0 trims the entry just added, so the key is deleted at once); `approximate: true` sends MAXLEN ~, which cinder trims exactly like the plain form. Pass `ref` as \"keepref\", \"delref\" or \"acked\" (keepref is the default) with `maxlen` to say what happens to entries still pending in a consumer group: keepref leaves them in the pending lists, delref drops them from every pending list as they go, acked trims only entries no group still holds pending and stops at the first pending one. Creates the stream when it does not exist, and preserves its TTL.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -626,6 +626,7 @@ TOOLS = [
                 "fields": {"type": "object"},
                 "maxlen": {"type": "integer"},
                 "approximate": {"type": "boolean"},
+                "ref": {"type": "string"},
             },
             "required": ["key", "fields"],
         },
@@ -2707,15 +2708,20 @@ def _op_argv(name, args):
         return [command, _require(args, "key"),
                 "FIELDS", len(fields)] + fields
     if name == "kv_xadd":
-        # XADD key [MAXLEN [~] threshold] id field value ... —
-        # the MAXLEN option comes before the ID, as in cinder.
-        key, id_value, field_argv, maxlen, approximate = _xadd_args(args)
+        # XADD key [MAXLEN [~] threshold [KEEPREF | DELREF |
+        # ACKED]] id field value ... — the MAXLEN option comes
+        # before the ID, as in cinder, and the ref mode after the
+        # threshold, as in kv_xtrim.
+        key, id_value, field_argv, maxlen, approximate, ref = (
+            _xadd_args(args))
         cmd = ["XADD", key]
         if maxlen is not None:
             if approximate:
                 cmd += ["MAXLEN", "~", maxlen]
             else:
                 cmd += ["MAXLEN", maxlen]
+            if ref is not None:
+                cmd.append(ref.upper())
         return cmd + [id_value] + field_argv
     if name == "kv_xrange":
         # XRANGE key start end [COUNT count] — COUNT is always
@@ -3854,11 +3860,16 @@ def _stream_bound(value, tool="kv_xrange"):
 
 def _xadd_args(args):
     """Validate a kv_xadd call: (key, id, field argv, maxlen,
-    approximate). `fields` must be a non-empty object of string
+    approximate, ref). `fields` must be a non-empty object of string
     field names to string values, sent in sorted field order so
     the argv is deterministic, like kv_hset's. `maxlen` must be an
     integer 0 or more when given; `approximate` must be a boolean
-    when given."""
+    when given. `ref`, when given, must be "keepref", "delref" or
+    "acked" (any case) and only makes sense with `maxlen` — it says
+    what happens to entries still pending in a consumer group when
+    the MAXLEN trim removes them, the same three modes kv_xtrim
+    takes, so a ref without a maxlen fails here as invalid params
+    instead of as a server error."""
     key = _require(args, "key")
     if not isinstance(key, str):
         raise ValueError("kv_xadd key must be a string")
@@ -3885,7 +3896,18 @@ def _xadd_args(args):
             raise ValueError(
                 "kv_xadd maxlen must be 0 or more, got %d" % maxlen
             )
-    return key, id_value, field_argv, maxlen, approximate
+    ref = args.get("ref")
+    if ref is not None:
+        if not isinstance(ref, str):
+            raise ValueError("kv_xadd ref must be a string")
+        if ref.lower() not in XTRIM_REF_MODES:
+            raise ValueError(
+                "kv_xadd ref must be keepref, delref or acked")
+        if maxlen is None:
+            raise ValueError(
+                "kv_xadd ref needs a maxlen")
+        ref = ref.lower()
+    return key, id_value, field_argv, maxlen, approximate, ref
 
 
 def _xrange_args(args):
