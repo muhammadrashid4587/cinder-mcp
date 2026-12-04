@@ -2,8 +2,11 @@
 
 Resources are read-only URIs an MCP client can fetch, as opposed to
 tools which are actions. Each resource maps to a cinder command whose
-output is returned as text. cinder://info samples cinder's INFO output;
-cinder://key/<key> exposes one key's value and type as JSON;
+output is returned as text. cinder://info samples cinder's INFO output
+— `cinder://info?section=<name>` returns just one `# Section` block,
+since cinder itself takes no section argument and always answers the
+whole output; cinder://key/<key> exposes one key's value and type as
+JSON;
 cinder://stream/<key> exposes one stream's summary and newest
 entries as JSON; cinder://pending/<key>/<group> exposes one
 consumer group's pending entries as JSON; cinder://group/<key>/<group>
@@ -47,7 +50,10 @@ RESOURCES = [
         "description": (
             "Cinder server info: version, uptime, commands processed, "
             "key count, and AOF fsync policy. Appends this server's "
-            "per-tool latency metrics for the current session."
+            "per-tool latency metrics for the current session. Pass "
+            "?section=<name> (server, keyspace or replication) for "
+            "just one section instead of the whole output — the "
+            "section read carries no metrics appendix."
         ),
         "mimeType": "text/plain",
     },
@@ -145,10 +151,16 @@ def read_resource(client, uri, metrics=None, watch=None):
     The watch is the server's per-session KeyspaceWatch; a fresh one
     is created when none is given, so a bare read still works but
     only ever baselines."""
-    if uri == INFO_URI:
+    if uri == INFO_URI or uri.startswith(INFO_URI + "?"):
+        section = _info_section(uri)
         text = client.command("INFO")
         if text is None:
             raise ValueError("cinder returned no INFO output")
+        if section is not None:
+            # A section read is just that section — no metrics
+            # appendix, which belongs to the full read.
+            return {"uri": uri, "mimeType": "text/plain",
+                    "text": _extract_info_section(text, section)}
         if metrics is None:
             metrics = ToolMetrics()
         text = text.rstrip("\r\n") + "\r\n" + metrics.render_text() + "\r\n"
@@ -194,6 +206,47 @@ def _changes_since(uri):
     if since < 1:
         raise ValueError("cinder://changes since must be at least 1")
     return since
+
+
+def _info_section(uri):
+    """The ?section=<name> of a cinder://info URI, or None for a plain
+    read. The name is matched case-insensitively against the `# Name`
+    headers in cinder's INFO output; an empty value fails."""
+    query = urlparse(uri).query
+    raw = parse_qs(query).get("section")
+    if not raw:
+        return None
+    section = raw[0].strip()
+    if not section:
+        raise ValueError("cinder://info section must not be empty")
+    return section
+
+
+def _extract_info_section(text, section):
+    """One `# Section` block of cinder's INFO output, header and body,
+    as cinder printed it. Cinder takes no section argument — any
+    argument, even a bogus one, answers the whole output — so the
+    filtering happens here. Section names are matched
+    case-insensitively against the headers actually present, so a
+    cinder that grows a section grows what can be read; a name that
+    matches nothing fails, naming the sections there are."""
+    sections = []
+    current = None
+    for line in text.splitlines():
+        if line.startswith("# "):
+            current = (line[2:].strip(), [line])
+            sections.append(current)
+        elif current is not None:
+            current[1].append(line)
+    if not sections:
+        raise ValueError("cinder INFO output has no sections")
+    wanted = section.lower()
+    for name, lines in sections:
+        if name.lower() == wanted:
+            return "\r\n".join(lines).rstrip("\r\n") + "\r\n"
+    raise ValueError(
+        "cinder://info has no section %r (sections: %s)"
+        % (section, ", ".join(name for name, _ in sections)))
 
 
 def _read_key_resource(client, uri):

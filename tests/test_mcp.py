@@ -20644,6 +20644,55 @@ class McpTests(unittest.TestCase):
         self.assertIn("cinder_version:0.4.0", contents[0]["text"])
         self.assertIn("keys:0", contents[0]["text"])
 
+    def test_resources_read_info_section_returns_only_that_section(self):
+        # The fake INFO has a Server section and a Keyspace section;
+        # a section read answers just the one asked for, with no
+        # metrics appendix (that belongs to the full read).
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://info?section=keyspace"})
+        contents = reply["result"]["contents"]
+        self.assertEqual(len(contents), 1)
+        self.assertEqual(contents[0]["uri"],
+                         "cinder://info?section=keyspace")
+        self.assertEqual(contents[0]["mimeType"], "text/plain")
+        text = contents[0]["text"]
+        self.assertIn("# Keyspace", text)
+        self.assertIn("keys:0", text)
+        self.assertNotIn("cinder_version", text)
+        self.assertNotIn("# Server", text)
+        self.assertNotIn("# Tool metrics", text)
+
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://info?section=server"})
+        text = reply["result"]["contents"][0]["text"]
+        self.assertIn("# Server", text)
+        self.assertIn("cinder_version:0.4.0", text)
+        self.assertNotIn("keys:0", text)
+        self.assertNotIn("# Keyspace", text)
+
+    def test_resources_read_info_section_is_case_insensitive(self):
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://info?section=KEYSPACE"})
+        self.assertNotIn("error", reply)
+        text = reply["result"]["contents"][0]["text"]
+        self.assertIn("# Keyspace", text)
+        self.assertNotIn("cinder_version", text)
+
+    def test_resources_read_info_unknown_section_errors(self):
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://info?section=bogus"})
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertIn("bogus", reply["error"]["message"])
+        self.assertIn("Server", reply["error"]["message"])
+        self.assertIn("Keyspace", reply["error"]["message"])
+
+    def test_resources_read_info_blank_section_errors(self):
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://info?section=%20"})
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32602)
+
     def test_prompts_list_returns_all_eight_prompts(self):
         listed = self._call("prompts/list", 1)
         prompts = listed["result"]["prompts"]
@@ -27601,6 +27650,41 @@ class LiveCinderMigrationTests(unittest.TestCase):
         # another one instead of failing.
         self.assertEqual(
             self._tool("kv_bgsave", {}), "Background saving started")
+
+    def test_live_info_section(self):
+        """cinder://info?section=<name> against a real cinder 0.93.0:
+        cinder takes no section argument — INFO server, INFO bogus
+        and INFO with two arguments all answer the whole output —
+        so the bridge filters client-side. Each section read answers
+        just its own block (server, keyspace, replication), with no
+        metrics appendix, and an unknown section fails as invalid
+        params naming the sections there are."""
+        for section, present, absent in (
+                ("server", "cinder_version:0.93.0", "keys:"),
+                ("keyspace", "keys:", "cinder_version:"),
+                ("replication", "role:master", "cinder_version:")):
+            reply = self._call(
+                "resources/read", 1,
+                {"uri": "cinder://info?section=%s" % section})
+            self.assertNotIn("error", reply, section)
+            text = reply["result"]["contents"][0]["text"]
+            self.assertIn("# " + section.capitalize(), text)
+            self.assertIn(present, text)
+            self.assertNotIn(absent, text)
+            self.assertNotIn("# Tool metrics", text)
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://info?section=KEYSPACE"})
+        self.assertNotIn("error", reply)
+        self.assertIn("# Keyspace",
+                      reply["result"]["contents"][0]["text"])
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://info?section=bogus"})
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertIn("bogus", reply["error"]["message"])
+        self.assertIn("Server", reply["error"]["message"])
+        self.assertIn("Keyspace", reply["error"]["message"])
+        self.assertIn("Replication", reply["error"]["message"])
 
     def test_live_hexpire_family(self):
         """kv_hexpire / kv_hpexpire / kv_hexpireat / kv_hpexpireat
