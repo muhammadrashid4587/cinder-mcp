@@ -1029,7 +1029,7 @@ TOOLS = [
     },
     {
         "name": "kv_zrevrank",
-        "description": "The rank of one member of a sorted set, highest score first: cinder has no ZREVRANK, so this reads ZRANK key member and ZCARD key and returns ZCARD - 1 - ZRANK. Returns null when the key or the member does not exist.",
+        "description": "The rank of one member of a sorted set, highest score first: ZREVRANK key member. Returns null when the key or the member does not exist.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1974,35 +1974,18 @@ def _call_batch_atomic(client, ops):
             # to know how wide it is; check the bound before anything
             # is queued, like the standalone tool does.
             _check_lrange_window(client, op)
-        # Most ops queue one command; kv_zrevrank queues two (ZRANK
-        # then ZCARD), combined from their two EXEC replies below.
+        # Most ops queue one command; kv_type queues seven (EXISTS,
+        # GET, then one length command per container type), combined
+        # from their EXEC replies below.
         argv_list.extend(_op_argvs(op_name, op))
     replies = client.transaction(argv_list)
     results = []
     ok_count = 0
     # Replies are consumed in order; most ops take one reply, but
-    # kv_zrevrank takes two (its ZRANK, then its ZCARD).
+    # kv_type takes seven (its EXISTS, GET, then five probes).
     ri = 0
     for op in ops:
         op_name = op["op"]
-        if op_name == "kv_zrevrank":
-            rank_reply, card_reply = replies[ri], replies[ri + 1]
-            ri += 2
-            if isinstance(rank_reply, RespError):
-                results.append(
-                    {"op": op_name, "ok": False,
-                     "error": str(rank_reply)})
-                continue
-            if isinstance(card_reply, RespError):
-                results.append(
-                    {"op": op_name, "ok": False,
-                     "error": str(card_reply)})
-                continue
-            value = None if rank_reply is None \
-                else card_reply - 1 - rank_reply
-            results.append({"op": op_name, "ok": True, "result": value})
-            ok_count += 1
-            continue
         if op_name == "kv_type":
             # Seven replies: EXISTS, GET, then one per container
             # probe. Combine them with the same probe the
@@ -2892,6 +2875,8 @@ def _op_argv(name, args):
         return ["ZMSCORE", _require(args, "key")] + _zmscore_members_args(args)
     if name == "kv_zrank":
         return ["ZRANK", _require(args, "key"), _require(args, "member")]
+    if name == "kv_zrevrank":
+        return ["ZREVRANK", _require(args, "key"), _require(args, "member")]
     if name == "kv_zrem":
         return ["ZREM", _require(args, "key")] + _zrem_member_args(args)
     if name == "kv_zremrangebyscore":
@@ -3212,13 +3197,9 @@ def _op_argv(name, args):
 
 def _op_argvs(name, args):
     """One batchable op as a list of argv lists, for queuing inside a
-    transaction. Most ops are one command; kv_zrevrank is two (ZRANK
-    then ZCARD), combined from their two EXEC replies by the caller;
-    kv_type is seven (EXISTS, GET, then one length command per
-    container type), combined the same way."""
-    if name == "kv_zrevrank":
-        key, member = _zrevrank_args(args)
-        return [["ZRANK", key, member], ["ZCARD", key]]
+    transaction. Most ops are one command; kv_type is seven (EXISTS,
+    GET, then one length command per container type), combined from
+    their seven EXEC replies by the caller."""
     if name == "kv_type":
         key = _type_args(args)
         return [["EXISTS", key], ["GET", key]] + \
@@ -6301,15 +6282,13 @@ def _call_zrandmember(client, args):
 
 
 def _call_zrevrank(client, args):
-    """kv_zrevrank: the member's rank, highest score first. Cinder
-    has no ZREVRANK, so this reads ZRANK and ZCARD and returns
-    ZCARD - 1 - ZRANK — null when the key or the member does not
+    """kv_zrevrank: the member's rank, highest score first, from
+    cinder's native ZREVRANK (shipped in cinder 0.42.0) — one
+    command, where the tool used to send ZRANK and ZCARD and return
+    ZCARD - 1 - ZRANK. Null when the key or the member does not
     exist (cinder replies nil for the rank)."""
     key, member = _zrevrank_args(args)
-    rank = client.command("ZRANK", key, member)
-    if rank is None:
-        return None
-    return (client.command("ZCARD", key) or 0) - 1 - rank
+    return client.command("ZREVRANK", key, member)
 
 
 # The most elements one kv_lrange call returns; a wider range fails

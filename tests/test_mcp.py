@@ -292,6 +292,11 @@ class FakeCinder(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.store = {}  # key -> (value, expires_at or None)
+        # Every command name the fake receives, in order — tests
+        # assert on it when the number of commands a tool sends
+        # matters (a tool that used to send two commands and now
+        # sends one).
+        self.commands = []
         # Hash-field TTLs: key -> {field: expires_at epoch seconds}.
         # A field with no entry here has no expiry, as in cinder.
         self.hexpires = {}
@@ -562,6 +567,7 @@ class FakeCinder(threading.Thread):
                     self._reply(conn, "-ERR empty command\r\n")
                     continue
                 name = cmd[0].upper()
+                self.commands.append(name)
                 if name == "MULTI":
                     if in_multi:
                         self._reply(conn, "-ERR MULTI calls can not be nested\r\n")
@@ -2625,6 +2631,18 @@ class FakeCinder(threading.Thread):
             if args[1] not in ordered:
                 return self._bulk(None)
             return ":%d\r\n" % ordered.index(args[1])
+        elif name == "ZREVRANK" and len(args) == 2:
+            value = self._get(args[0])
+            if value is None:
+                return self._bulk(None)
+            if not isinstance(value, ZSet):
+                return ("-WRONGTYPE Operation against a key holding the "
+                        "wrong kind of value\r\n")
+            ordered = value.ordered()
+            if args[1] not in ordered:
+                return self._bulk(None)
+            return ":%d\r\n" % (len(ordered) - 1
+                                - ordered.index(args[1]))
         elif name == "ZREM" and len(args) >= 2:
             value = self._get(args[0])
             if value is None:
@@ -18099,6 +18117,39 @@ class McpTests(unittest.TestCase):
         self.assertIn("1000", summary["results"][1]["error"])
         self.assertEqual(summary["results"][2]["result"], 1001)
         self.assertEqual(summary["results"][3]["result"], 0)
+
+    def test_tools_call_zrevrank_uses_native_zrevrank_command(self):
+        # kv_zrevrank used to send ZRANK + ZCARD and combine them;
+        # cinder has shipped a native ZREVRANK since 0.42.0, so the
+        # tool now sends one ZREVRANK — standalone and inside an
+        # atomic batch — and the fake's command log proves it.
+        self._call("tools/call", 1, {
+            "name": "kv_zadd",
+            "arguments": {"key": "z",
+                          "members": {"a": 1, "b": 2, "c": 3}},
+        })
+        self.fake.commands.clear()
+        ranked = self._call("tools/call", 2, {
+            "name": "kv_zrevrank",
+            "arguments": {"key": "z", "member": "a"},
+        })
+        self.assertEqual(ranked["result"]["content"][0]["text"], "2")
+        self.assertEqual(self.fake.commands, ["ZREVRANK"])
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_zrevrank", "key": "z", "member": "b"},
+                {"op": "kv_zrevrank", "key": "z", "member": "ghost"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][0]["result"], 1)
+        self.assertIsNone(summary["results"][1]["result"])
+        self.assertEqual(self.fake.commands,
+                         ["MULTI", "ZREVRANK", "ZREVRANK", "EXEC"])
 
     def test_tools_call_zcard_zscore_zrank_zrem_zincrby(self):
         self._call("tools/call", 1, {
