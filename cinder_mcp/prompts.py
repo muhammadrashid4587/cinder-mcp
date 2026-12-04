@@ -162,7 +162,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_xtrim",
 )
 WRITE_SAFETY_READ_OPS = ("kv_get", "kv_keys", "kv_dbsize", "kv_ttl",
-                         "kv_exists",
+                         "kv_exists", "kv_type",
                          "kv_strlen", "kv_getrange", "kv_getbit",
                          "kv_bitcount", "kv_hscan",
                          "kv_hkeys", "kv_hvals",

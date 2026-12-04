@@ -4502,8 +4502,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
                     "kv_dbsize",
-                    "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_expire",
-                    "kv_pexpire",
+                    "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
+                    "kv_expire", "kv_pexpire",
                     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx",
                     "kv_setex", "kv_getset",
                     "kv_append", "kv_strlen", "kv_decr", "kv_decrby",
@@ -5138,6 +5138,116 @@ class McpTests(unittest.TestCase):
         })
         remaining = int(ttl["result"]["content"][0]["text"])
         self.assertTrue(0 < remaining <= 3600)
+
+    def test_tools_call_type(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "t:str", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_lpush", "arguments": {"key": "t:list",
+                                             "elements": ["a"]},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_sadd", "arguments": {"key": "t:set",
+                                            "members": ["m"]},
+        })
+        self._call("tools/call", 4, {
+            "name": "kv_hset", "arguments": {"key": "t:hash",
+                                            "fields": {"f": "v"}},
+        })
+        self._call("tools/call", 5, {
+            "name": "kv_zadd", "arguments": {"key": "t:zset",
+                                            "members": {"m": 1}},
+        })
+        self.assertEqual(
+            self._xadd_result({"key": "t:stream", "id": "1-0",
+                               "fields": {"f": "v"}}),
+            "1-0")
+        self.assertEqual(
+            self._pfadd_result({"key": "t:hll", "elements": ["a", "b"]}),
+            1)
+        self.assertEqual(
+            self._geoadd_result({"key": "t:geo", "members": {
+                "Palermo": [15, 37]}}),
+            1)
+        # One key of each type, plus the two honest aliases: a
+        # HyperLogLog reads as "string" and a geo key as "zset",
+        # as in Redis. A missing key is "none".
+        for i, (key, kind) in enumerate([
+            ("t:str", "string"), ("t:list", "list"), ("t:set", "set"),
+            ("t:hash", "hash"), ("t:zset", "zset"),
+            ("t:stream", "stream"), ("t:hll", "string"),
+            ("t:geo", "zset"), ("ghost", "none"),
+        ]):
+            reply = self._call("tools/call", 10 + i, {
+                "name": "kv_type", "arguments": {"key": key},
+            })
+            self.assertEqual(
+                reply["result"]["content"][0]["text"], kind, key)
+
+    def test_tools_call_type_rejects_bad_arguments(self):
+        for i, call in enumerate([
+            {"name": "kv_type", "arguments": {}},
+            {"name": "kv_type", "arguments": {"key": 7}},
+            {"name": "kv_type", "arguments": {"key": True}},
+        ]):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_type_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_set", "key": "b:str", "value": "v"},
+                {"op": "kv_type", "key": "b:str"},
+                {"op": "kv_type", "key": "ghost"},
+                {"op": "kv_type"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertFalse(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["results"][1]["result"], "string")
+        self.assertEqual(summary["results"][2]["result"], "none")
+        self.assertFalse(summary["results"][3]["ok"])
+        # An atomic batch queues all seven probe commands and
+        # combines the seven EXEC replies with the same probe.
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_lpush", "key": "b:list",
+                 "elements": ["a"]},
+                {"op": "kv_hset", "key": "b:hash",
+                 "fields": {"f": "v"}},
+                {"op": "kv_type", "key": "b:list"},
+                {"op": "kv_type", "key": "b:hash"},
+                {"op": "kv_type", "key": "ghost"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual(summary["results"][2]["result"], "list")
+        self.assertEqual(summary["results"][3]["result"], "hash")
+        self.assertEqual(summary["results"][4]["result"], "none")
+        # A bad kv_type fails the whole atomic batch up front,
+        # before anything runs.
+        bad = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "b:other", "value": "v"},
+                {"op": "kv_type"},
+            ]},
+        })
+        self.assertIn("error", bad)
+        self.assertEqual(bad["error"]["code"], -32602)
+        ghost = self._call("tools/call", 4, {
+            "name": "kv_type", "arguments": {"key": "b:other"},
+        })
+        self.assertEqual(ghost["result"]["content"][0]["text"], "none")
 
     def test_tools_call_pexpire_and_pttl(self):
         missing_pttl = self._call("tools/call", 1, {
@@ -13701,6 +13811,12 @@ class McpTests(unittest.TestCase):
             "op 1: kv_xinfo_groups is a read, not a write", text)
         self.assertIn(
             "op 2: kv_xinfo_consumers is a read, not a write", text)
+
+    def test_prompts_get_write_safety_type_is_a_read(self):
+        plan = [{"op": "kv_type", "key": "ws:plain"}]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 1 op(s), 0 audited, 1 not audited.", text)
+        self.assertIn("op 0: kv_type is a read, not a write", text)
 
     def test_resources_read_key_stream_returns_type_and_length(self):
         self.assertEqual(

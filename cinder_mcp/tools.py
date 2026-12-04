@@ -126,6 +126,15 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_type",
+        "description": "The type of the value stored at a key: \"string\", \"list\", \"set\", \"hash\", \"zset\" or \"stream\"; \"none\" when the key does not exist. Cinder has no TYPE command, so the type is probed the same way cinder://key/<key> does: GET succeeds for strings, otherwise LLEN / SCARD / HLEN / ZCARD / XLEN are tried in turn and the first one that does not answer WRONGTYPE names it. A HyperLogLog key reads as \"string\" and a geo key as \"zset\", as in Redis. A read, so it changes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"key": {"type": "string"}},
+            "required": ["key"],
+        },
+    },
+    {
         "name": "kv_expire",
         "description": "Set a key to expire after a number of seconds. Returns 1 if the timeout was set, 0 if the key does not exist.",
         "inputSchema": {
@@ -1668,7 +1677,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_expire, kv_pexpire, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem or kv_sismember plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem or kv_sismember plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1791,7 +1800,7 @@ def call_tool(client, name, args):
 BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
     "kv_dbsize",
-    "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_expire", "kv_pexpire",
+    "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx", "kv_setex", "kv_getset",
     "kv_append", "kv_strlen", "kv_decr", "kv_decrby", "kv_getex",
     "kv_getrange", "kv_setrange",
@@ -1893,7 +1902,7 @@ def _call_batch(client, args):
 ATOMIC_BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys",
     "kv_dbsize",
-    "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_expire", "kv_pexpire",
+    "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx", "kv_setex", "kv_getset",
     "kv_append", "kv_strlen", "kv_decr", "kv_decrby", "kv_getex",
     "kv_getrange", "kv_setrange",
@@ -1990,6 +1999,26 @@ def _call_batch_atomic(client, ops):
                 continue
             value = None if rank_reply is None \
                 else card_reply - 1 - rank_reply
+            results.append({"op": op_name, "ok": True, "result": value})
+            ok_count += 1
+            continue
+        if op_name == "kv_type":
+            # Seven replies: EXISTS, GET, then one per container
+            # probe. Combine them with the same probe the
+            # standalone tool uses; a missing key, or one that
+            # expired, answers "none", and a key holding a type
+            # none of the probes names is recorded as this op's
+            # error in place, like an EXEC-time failure — the
+            # rest still run.
+            parts = replies[ri:ri + 7]
+            ri += 7
+            try:
+                value = _type_from_probe(
+                    op["key"], parts[0], parts[1], parts[2:])
+            except ValueError as exc:
+                results.append({"op": op_name, "ok": False,
+                                "error": str(exc)})
+                continue
             results.append({"op": op_name, "ok": True, "result": value})
             ok_count += 1
             continue
@@ -3178,10 +3207,16 @@ def _op_argv(name, args):
 def _op_argvs(name, args):
     """One batchable op as a list of argv lists, for queuing inside a
     transaction. Most ops are one command; kv_zrevrank is two (ZRANK
-    then ZCARD), combined from their two EXEC replies by the caller."""
+    then ZCARD), combined from their two EXEC replies by the caller;
+    kv_type is seven (EXISTS, GET, then one length command per
+    container type), combined the same way."""
     if name == "kv_zrevrank":
         key, member = _zrevrank_args(args)
         return [["ZRANK", key, member], ["ZCARD", key]]
+    if name == "kv_type":
+        key = _type_args(args)
+        return [["EXISTS", key], ["GET", key]] + \
+            [[probe, key] for probe, _kind in _TYPE_PROBES]
     return [_op_argv(name, args)]
 
 
@@ -6055,6 +6090,66 @@ def _zcount_args(args):
     return key, min_b, max_b
 
 
+# The container probes for kv_type, in order: the first length
+# command that does not answer WRONGTYPE names the key's type.
+# The same probe cinder://key/<key> and _inspect_key use.
+_TYPE_PROBES = (("LLEN", "list"), ("SCARD", "set"), ("HLEN", "hash"),
+                ("ZCARD", "zset"), ("XLEN", "stream"))
+
+
+def _type_from_probe(key, exists, get_reply, probe_replies):
+    """The type name from a kv_type probe: the key, the EXISTS
+    reply, the GET reply (a RespError when the key is not a
+    string), and one reply per container probe in _TYPE_PROBES
+    order. A missing key is "none"; a GET that answers a value is
+    "string" (a HyperLogLog key reads as one, and a geo key reads
+    as "zset" through ZCARD, as in Redis); a GET that answers nil
+    means the key expired between EXISTS and GET, so "none" again.
+    When every probe answers WRONGTYPE the key holds a type none
+    of them names."""
+    if exists == 0:
+        return "none"
+    if not isinstance(get_reply, RespError):
+        return "none" if get_reply is None else "string"
+    for reply, (_probe, kind) in zip(probe_replies, _TYPE_PROBES):
+        if not isinstance(reply, RespError):
+            return kind
+    raise ValueError("key has an unreadable type: %s" % key)
+
+
+def _type_args(args):
+    """Validate a kv_type call: (key). The key must be a string —
+    a non-string key fails as invalid params instead of being sent
+    to cinder, which would stringify it."""
+    key = _require(args, "key")
+    if not isinstance(key, str):
+        raise ValueError("kv_type key must be a string")
+    return key
+
+
+def _call_type(client, args):
+    """kv_type: the type of the value stored at a key. Cinder has
+    no TYPE command, so this probes: EXISTS first (a missing key
+    is "none" — the probes answer 0 for a missing key, so they
+    cannot tell it apart from an empty container), then GET, then
+    one length command per container type in turn. A read, so it
+    changes nothing."""
+    key = _type_args(args)
+    exists = client.command("EXISTS", key)
+    try:
+        get_reply = client.command("GET", key)
+    except RespError as exc:
+        get_reply = exc
+    probe_replies = []
+    if isinstance(get_reply, RespError):
+        for probe, _kind in _TYPE_PROBES:
+            try:
+                probe_replies.append(client.command(probe, key))
+            except RespError as exc:
+                probe_replies.append(exc)
+    return _type_from_probe(key, exists, get_reply, probe_replies)
+
+
 def _call_zcount(client, args):
     """kv_zcount: count the members in a score range. Cinder has no
     ZCOUNT, so this fetches the range with ZRANGEBYSCORE and counts
@@ -6491,6 +6586,8 @@ def _call_single(client, name, args):
         return _call_zcount(client, args)
     if name == "kv_zrevrank":
         return _call_zrevrank(client, args)
+    if name == "kv_type":
+        return _call_type(client, args)
     if name in ("kv_zpopmin", "kv_zpopmax"):
         return _call_zpop(client, args, name)
     if name == "kv_zrandmember":
