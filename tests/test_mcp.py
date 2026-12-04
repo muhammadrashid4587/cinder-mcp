@@ -4810,7 +4810,7 @@ class McpTests(unittest.TestCase):
         names = [t["name"] for t in listed["result"]["tools"]]
         self.assertEqual(
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
-                    "kv_dbsize", "kv_lastsave",
+                    "kv_dbsize", "kv_lastsave", "kv_bgsave",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
                     "kv_expire", "kv_pexpire",
                     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx",
@@ -7569,6 +7569,56 @@ class McpTests(unittest.TestCase):
         self.assertTrue(summary["atomic"])
         self.assertEqual(summary["ok"], 2)
         self.assertEqual(summary["results"][1]["result"], 1796405412)
+
+    def _bgsave_result(self, arguments):
+        reply = self._call("tools/call", 1, {
+            "name": "kv_bgsave", "arguments": arguments,
+        })
+        self.assertNotIn("error", reply, arguments)
+        # A scalar result ("Background saving started") is raw
+        # text, not JSON.
+        return reply["result"]["content"][0]["text"]
+
+    def test_kv_bgsave_starts_background_save(self):
+        # BGSAVE answers at once and records a save, so the
+        # LASTSAVE that follows it reports the save's epoch.
+        self.fake.last_save = 0
+        self.assertEqual(self._bgsave_result({}),
+                         "Background saving started")
+        self.assertEqual(self._lastsave_result({}),
+                         self.fake.last_save)
+        self.assertGreater(self.fake.last_save, 0)
+        # A second BGSAVE right after answers the same way here —
+        # the fake saves instantly, so it never sees the
+        # "background save already in progress" a real cinder
+        # answers while a save is still running.
+        self.assertEqual(self._bgsave_result({}),
+                         "Background saving started")
+
+    def test_kv_bgsave_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_set", "key": "a", "value": "1"},
+                {"op": "kv_bgsave"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][1]["result"],
+                         "Background saving started")
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "b", "value": "2"},
+                {"op": "kv_bgsave"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][1]["result"],
+                         "Background saving started")
 
     def test_kv_sscan_pages_through_a_set(self):
         self._seed_set("big", 250)
@@ -21159,6 +21209,17 @@ class McpTests(unittest.TestCase):
         self.assertIn("Plan: 2 op(s), 1 audited, 1 not audited.", text)
         self.assertIn("op 0: kv_lastsave is a read, not a write", text)
 
+    def test_prompts_get_write_safety_bgsave_is_a_read(self):
+        # BGSAVE starts a save but changes no key, so the audit
+        # treats it as a read, like kv_lastsave.
+        plan = [
+            {"op": "kv_bgsave"},
+            {"op": "kv_set", "key": "a", "value": "v"},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 2 op(s), 1 audited, 1 not audited.", text)
+        self.assertIn("op 0: kv_bgsave is a read, not a write", text)
+
     def test_prompts_get_write_safety_bit_tools(self):
         self._call("tools/call", 1, {
             "name": "kv_set", "arguments": {"key": "bits", "value": "foobar"},
@@ -27089,6 +27150,58 @@ class LiveCinderMigrationTests(unittest.TestCase):
                     if line.startswith("rdb_last_save_time:")]
         self.assertEqual(len(rdb_last), 1)
         self.assertEqual(int(rdb_last[0].split(":")[1]), saved)
+
+    def test_live_bgsave(self):
+        """kv_bgsave against a real cinder 0.91.0: BGSAVE answers
+        "Background saving started" at once, and the background
+        save lands afterwards, so kv_lastsave advances to the
+        save's epoch (polled, since the save runs in the
+        background) and agrees with INFO's rdb_last_save_time,
+        whose last_bgsave_status reports ok. Once the first save
+        has landed, a second BGSAVE starts another one."""
+        before = self._tool("kv_lastsave", {})
+        now = int(time.time())
+        self.assertEqual(
+            self._tool("kv_bgsave", {}), "Background saving started")
+        # The save runs in the background, so poll until LASTSAVE
+        # reaches the second the BGSAVE was issued in.
+        deadline = time.time() + 5.0
+        saved = before
+        while time.time() < deadline:
+            saved = self._tool("kv_lastsave", {})
+            if saved >= now:
+                break
+            time.sleep(0.1)
+        self.assertGreater(saved, 0)
+        self.assertGreaterEqual(saved, before)
+        self.assertGreaterEqual(saved, now)
+        self.assertLessEqual(abs(saved - int(time.time())), 5)
+        # Once the first save has landed, a second BGSAVE starts
+        # another one; one issued while a save is still running
+        # fails with "background save already in progress".
+        with socket.create_connection(
+                ("127.0.0.1", self.PORT), timeout=5) as sock:
+            f = sock.makefile("rb")
+            sock.sendall(b"*1\r\n$4\r\nINFO\r\n")
+            line = f.readline()
+            self.assertTrue(line.startswith(b"$"))
+            info = f.read(int(line[1:]) + 2).decode()
+        rdb_last = [line for line in info.split("\r\n")
+                    if line.startswith("rdb_last_save_time:")]
+        self.assertEqual(len(rdb_last), 1)
+        self.assertEqual(int(rdb_last[0].split(":")[1]), saved)
+        status = [line for line in info.split("\r\n")
+                  if line.startswith("last_bgsave_status:")]
+        self.assertEqual(status, ["last_bgsave_status:ok"])
+        bgsave_ms = [line for line in info.split("\r\n")
+                     if line.startswith("last_bgsave_time_ms:")]
+        self.assertEqual(len(bgsave_ms), 1)
+        self.assertGreaterEqual(int(bgsave_ms[0].split(":")[1]),
+                                now * 1000)
+        # The first save has landed, so a second BGSAVE starts
+        # another one instead of failing.
+        self.assertEqual(
+            self._tool("kv_bgsave", {}), "Background saving started")
 
     def test_live_hexpire_family(self):
         """kv_hexpire / kv_hpexpire / kv_hexpireat / kv_hpexpireat
