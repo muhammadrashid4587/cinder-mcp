@@ -67,6 +67,7 @@ from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_XPENDING_ENTRIES,
                     _xgroup_create_args, _xgroup_createconsumer_args,
                     _xgroup_delconsumer_args,
                     _xgroup_destroy_args, _xgroup_setid_args,
+                    _xinfo_groups_result,
                     _xreadgroup_args, _xtrim_args)
 
 # Keys per batch when ttl-audit and cleanup-plan scan the keyspace.
@@ -2160,8 +2161,12 @@ def _audit_xgroup_setid(client, op):
     delivery times; moving to or past the top delivers nothing
     already in the stream. Either way the pending list is
     untouched by the move itself, and the entries stay in the
-    stream either way. Returns (verdict, line)."""
-    key, group, id_value = _xgroup_setid_args(op)
+    stream either way. When the op carries entries_read, the
+    group's current entries-read is read with XINFO GROUPS and
+    the line names the old and the new counter, since the next
+    ">" read counts from the new value instead of the old one.
+    Returns (verdict, line)."""
+    key, group, id_value, entries_read = _xgroup_setid_args(op)
     if client.command("EXISTS", key) == 0:
         return "risky", (
             "kv_xgroup_setid — %r would fail: no such key or "
@@ -2196,6 +2201,19 @@ def _audit_xgroup_setid(client, op):
                 "group %r" % (key, group)
             )
         raise
+    entries_clause = ""
+    if entries_read is not None:
+        # XPENDING already proved the group exists, so the
+        # group is in the XINFO GROUPS reply.
+        current = None
+        for candidate in _xinfo_groups_result(
+                client.command("XINFO", "GROUPS", key) or []):
+            if candidate["name"] == group:
+                current = candidate["entries_read"]
+                break
+        was = "null" if current is None else str(current)
+        entries_clause = ("; entries-read set to %d (was %s)"
+                          % (entries_read, was))
     top_entries = client.command("XREVRANGE", key, "+", "-", "COUNT", 1)
     top = (_stream_id_parts(top_entries[0][0])
            if top_entries else (0, 0))
@@ -2206,9 +2224,10 @@ def _audit_xgroup_setid(client, op):
             "%r back to %r; the next '>' read delivers the entries "
             "after %r again, recording them in the pending list "
             "until XACK — the move itself leaves the pending list "
-            "untouched%s"
+            "untouched%s%s"
             % (group, key, id_value, id_value,
-               ", on a stream that never expires" if ttl == -1 else "")
+               ", on a stream that never expires" if ttl == -1 else "",
+               entries_clause)
         )
     if target > top:
         return "safe", (
@@ -2216,14 +2235,14 @@ def _audit_xgroup_setid(client, op):
             "%r past the top ID to %r; the next '>' read delivers "
             "only entries added after %r, and the entries already "
             "in the stream are never delivered as new entries — "
-            "the pending list is untouched"
-            % (group, key, id_value, id_value)
+            "the pending list is untouched%s"
+            % (group, key, id_value, id_value, entries_clause)
         )
     return "safe", (
         "kv_xgroup_setid — moves consumer group %r on stream %r "
         "to %r, the top ID; the next '>' read delivers only "
-        "entries added after it, and the pending list is untouched"
-        % (group, key, id_value)
+        "entries added after it, and the pending list is untouched%s"
+        % (group, key, id_value, entries_clause)
     )
 
 

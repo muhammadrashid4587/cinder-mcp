@@ -751,13 +751,14 @@ TOOLS = [
     },
     {
         "name": "kv_xgroup_setid",
-        "description": "Move a consumer group's last-delivered ID: XGROUP SETID key group id. Takes `key` and `group` as strings and `id` as the ID the group moves to (\"$\" by default — the top ID at call time, so the next \">\" read delivers only entries added after it, \"0\" for every entry from the beginning, or an explicit ID like \"ms-seq\"). Returns \"OK\". The next \">\" read delivers the entries after the new ID, and entries already pending stay pending for their consumers — the pending list is untouched. Cinder has no ENTRIESREAD option for SETID, so the tool does not offer it. A missing key or a group that does not exist fails with NOGROUP, and a key that is not a stream fails with WRONGTYPE.",
+        "description": "Move a consumer group's last-delivered ID: XGROUP SETID key group id [ENTRIESREAD n]. Takes `key` and `group` as strings and `id` as the ID the group moves to (\"$\" by default — the top ID at call time, so the next \">\" read delivers only entries added after it, \"0\" for every entry from the beginning, or an explicit ID like \"ms-seq\"). Returns \"OK\". The next \">\" read delivers the entries after the new ID, and entries already pending stay pending for their consumers — the pending list is untouched. `entries_read` (0 or more, optional) sets the group's entries-read counter at the same time, so the next \">\" read counts from there instead of from the group's old total; omitted, the counter is left alone. A missing key or a group that does not exist fails with NOGROUP, and a key that is not a stream fails with WRONGTYPE.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "key": {"type": "string"},
                 "group": {"type": "string"},
                 "id": {"type": "string"},
+                "entries_read": {"type": "integer"},
             },
             "required": ["key", "group"],
         },
@@ -2780,12 +2781,16 @@ def _op_argv(name, args):
             cmd.append("JUSTID")
         return cmd
     if name == "kv_xgroup_setid":
-        # XGROUP SETID key group id — the id is "$" by default
-        # (the top ID at call time), "0" from the beginning, or
-        # an explicit ID; cinder has no ENTRIESREAD option, so
-        # none is sent.
-        key, group, id_value = _xgroup_setid_args(args)
-        return ["XGROUP", "SETID", key, group, id_value]
+        # XGROUP SETID key group id [ENTRIESREAD n] — the id is
+        # "$" by default (the top ID at call time), "0" from the
+        # beginning, or an explicit ID; ENTRIESREAD sets the
+        # group's entries-read counter, cinder 0.78.0, and is
+        # left out when the caller did not give one.
+        key, group, id_value, entries_read = _xgroup_setid_args(args)
+        cmd = ["XGROUP", "SETID", key, group, id_value]
+        if entries_read is not None:
+            cmd += ["ENTRIESREAD", entries_read]
+        return cmd
     if name == "kv_xgroup_destroy":
         # XGROUP DESTROY key group — drops the whole group:
         # cursor, consumers and pending list. The stream and its
@@ -4402,13 +4407,17 @@ def _call_xclaim(client, args):
 
 
 def _xgroup_setid_args(args):
-    """Validate a kv_xgroup_setid call: (key, group, id). `key`
-    and `group` must be strings. `id` is the ID the group moves
-    to — "$" (the top ID at call time) by default, "0" from the
-    beginning, or an explicit ID validated like kv_xrange's
-    bounds: a bare millisecond is the first sequence of that
-    millisecond, "-" the first ID, "+" the last. Cinder has no
-    ENTRIESREAD option for SETID, so none is accepted here."""
+    """Validate a kv_xgroup_setid call: (key, group, id,
+    entries_read). `key` and `group` must be strings. `id` is
+    the ID the group moves to — "$" (the top ID at call time)
+    by default, "0" from the beginning, or an explicit ID
+    validated like kv_xrange's bounds: a bare millisecond is
+    the first sequence of that millisecond, "-" the first ID,
+    "+" the last. `entries_read` is the group's entries-read
+    counter after the move, 0 or more — cinder 0.78.0's
+    ENTRIESREAD option, so the next ">" read counts from there
+    instead of from the group's old total; omitted, the counter
+    is left alone."""
     key = _require(args, "key")
     if not isinstance(key, str):
         raise ValueError("kv_xgroup_setid key must be a string")
@@ -4420,7 +4429,16 @@ def _xgroup_setid_args(args):
         raise ValueError("kv_xgroup_setid id must be a string")
     if id_value != "$":
         id_value = _stream_bound(id_value, "kv_xgroup_setid")
-    return key, group, id_value
+    entries_read = args.get("entries_read")
+    if entries_read is not None:
+        if isinstance(entries_read, bool) or not isinstance(entries_read, int):
+            raise ValueError("kv_xgroup_setid entries_read must be an integer")
+        if entries_read < 0:
+            raise ValueError(
+                "kv_xgroup_setid entries_read must be 0 or more, got %d"
+                % entries_read
+            )
+    return key, group, id_value, entries_read
 
 
 def _call_xgroup_setid(client, args):

@@ -3707,10 +3707,28 @@ class FakeCinder(threading.Thread):
                 grp["seen"].pop(consumer, None)
                 return ":%d\r\n" % removed
             if args[0].upper() == "SETID":
-                if len(args) != 4:
+                if len(args) != 4 and len(args) != 6:
                     return ("-ERR wrong number of arguments for "
                             "'xgroup' command\r\n")
                 key, group, id_text = args[1], args[2], args[3]
+                entries_read = None
+                if len(args) == 6:
+                    # ENTRIESREAD is validated before the ID and
+                    # before the group, as in real cinder: a bad
+                    # count errors even when the ID is bad or the
+                    # group does not exist.
+                    if args[4].upper() != "ENTRIESREAD":
+                        return "-ERR syntax error\r\n"
+                    try:
+                        entries_read = int(args[5])
+                    except ValueError:
+                        return ("-ERR value is not an integer or out "
+                                "of range\r\n")
+                    if entries_read < 0:
+                        return "-ERR entries-read must be >= 0\r\n"
+                    if entries_read > 2 ** 63 - 1:
+                        return ("-ERR value is not an integer or out "
+                                "of range\r\n")
                 value = self._get(key)
                 if id_text == "$":
                     if value is not None and not isinstance(value, Stream):
@@ -3733,6 +3751,8 @@ class FakeCinder(threading.Thread):
                     return ("-ERR NOGROUP No such key '%s' or consumer "
                             "group '%s'\r\n" % (key, group))
                 value.groups[group]["cursor"] = cursor
+                if entries_read is not None:
+                    value.groups[group]["entries_read"] = entries_read
                 return "+OK\r\n"
             if args[0].upper() != "CREATE":
                 return ("-ERR Unknown subcommand or wrong number of "
@@ -11493,7 +11513,15 @@ class McpTests(unittest.TestCase):
                {"key": "xgr:s", "group": "grp",
                 "id": "18446744073709551616"},
                {"key": "xgr:s", "group": "grp",
-                "id": "18446744073709551615-18446744073709551616"}]
+                "id": "18446744073709551615-18446744073709551616"},
+               {"key": "xgr:s", "group": "grp", "id": "0",
+                "entries_read": -1},
+               {"key": "xgr:s", "group": "grp", "id": "0",
+                "entries_read": "3"},
+               {"key": "xgr:s", "group": "grp", "id": "0",
+                "entries_read": True},
+               {"key": "xgr:s", "group": "grp", "id": "0",
+                "entries_read": 1.5}]
         for arguments in bad:
             reply = self._call("tools/call", 1, {
                 "name": "kv_xgroup_setid", "arguments": arguments,
@@ -11566,6 +11594,156 @@ class McpTests(unittest.TestCase):
         ])
         self.assertFalse(summary["results"][5]["ok"])
         self.assertIn("NOGROUP", summary["results"][5]["error"])
+
+    def test_kv_xgroup_setid_entriesread(self):
+        # Three entries, then a group from the beginning: a ">"
+        # read delivers all three, so entries-read is 3. A
+        # SETID with entries_read resets the counter as well as
+        # moving the cursor, and the next ">" read counts from
+        # the new value.
+        for entry_id, fields in (("1000-0", {"name": "alice"}),
+                                 ("1000-1", {"name": "bob"}),
+                                 ("2000-0", {"name": "carol"})):
+            self.assertEqual(
+                self._xadd_result({"key": "xge:s", "id": entry_id,
+                                   "fields": fields}),
+                entry_id)
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "xge:s", "group": "grp", "id": "0"}),
+            "OK")
+        self.assertEqual(
+            self._xreadgroup_result({"group": "grp", "consumer": "c1",
+                                     "streams": {"xge:s": ">"}}),
+            [{"key": "xge:s",
+              "entries": [{"id": "1000-0", "fields": {"name": "alice"}},
+                          {"id": "1000-1", "fields": {"name": "bob"}},
+                          {"id": "2000-0", "fields": {"name": "carol"}}]}])
+        self.assertEqual(
+            self._xinfo_groups_result({"key": "xge:s"}),
+            [{"name": "grp", "consumers": 1, "pending": 3,
+              "last_delivered_id": "2000-0", "entries_read": 3}])
+        # Moving the cursor back to 1000-0 with entries_read 0
+        # resets the counter; the re-delivery of the two entries
+        # after it counts up from 0, not from 3.
+        self.assertEqual(
+            self._xgroup_setid_result(
+                {"key": "xge:s", "group": "grp", "id": "1000-0",
+                 "entries_read": 0}),
+            "OK")
+        self.assertEqual(
+            self._xinfo_groups_result({"key": "xge:s"}),
+            [{"name": "grp", "consumers": 1, "pending": 3,
+              "last_delivered_id": "1000-0", "entries_read": 0}])
+        self.assertEqual(
+            self._xreadgroup_result({"group": "grp", "consumer": "c1",
+                                     "streams": {"xge:s": ">"}}),
+            [{"key": "xge:s",
+              "entries": [{"id": "1000-1", "fields": {"name": "bob"}},
+                          {"id": "2000-0", "fields": {"name": "carol"}}]}])
+        self.assertEqual(
+            self._xinfo_groups_result({"key": "xge:s"}),
+            [{"name": "grp", "consumers": 1, "pending": 3,
+              "last_delivered_id": "2000-0", "entries_read": 2}])
+        # Without entries_read the counter is left alone: the
+        # cursor moves to the top and entries-read stays 2.
+        self.assertEqual(
+            self._xgroup_setid_result(
+                {"key": "xge:s", "group": "grp", "id": "$"}),
+            "OK")
+        self.assertEqual(
+            self._xinfo_groups_result({"key": "xge:s"}),
+            [{"name": "grp", "consumers": 1, "pending": 3,
+              "last_delivered_id": "2000-0", "entries_read": 2}])
+        # entries_read can also set the counter without moving
+        # the cursor anywhere new: the same top ID with a
+        # counter of 7, and the next ">" read delivers nothing
+        # and leaves it at 7.
+        self.assertEqual(
+            self._xgroup_setid_result(
+                {"key": "xge:s", "group": "grp", "id": "$",
+                 "entries_read": 7}),
+            "OK")
+        self.assertEqual(
+            self._xinfo_groups_result({"key": "xge:s"}),
+            [{"name": "grp", "consumers": 1, "pending": 3,
+              "last_delivered_id": "2000-0", "entries_read": 7}])
+        self.assertEqual(
+            self._xreadgroup_result({"group": "grp", "consumer": "c1",
+                                     "streams": {"xge:s": ">"}}),
+            [])
+        self.assertEqual(
+            self._xinfo_groups_result({"key": "xge:s"}),
+            [{"name": "grp", "consumers": 1, "pending": 3,
+              "last_delivered_id": "2000-0", "entries_read": 7}])
+
+    def test_kv_xgroup_setid_entriesread_in_plain_and_atomic_batch(self):
+        # A SETID with entries_read runs in a plain batch and in
+        # an atomic batch, and the counter lands in both.
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_xadd", "key": "xgeb1", "id": "1-0",
+                 "fields": {"v": "a"}},
+                {"op": "kv_xadd", "key": "xgeb1", "id": "2-0",
+                 "fields": {"v": "b"}},
+                {"op": "kv_xgroup_create", "key": "xgeb1",
+                 "group": "grp", "id": "0"},
+                {"op": "kv_xreadgroup", "group": "grp",
+                 "consumer": "c1", "streams": {"xgeb1": ">"}},
+                {"op": "kv_xgroup_setid", "key": "xgeb1",
+                 "group": "grp", "id": "0", "entries_read": 10},
+                {"op": "kv_xinfo_groups", "key": "xgeb1"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 6)
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual(summary["results"][4]["result"], "OK")
+        self.assertEqual(summary["results"][5]["result"], [
+            {"name": "grp", "consumers": 1, "pending": 2,
+             "last_delivered_id": "0-0", "entries_read": 10}])
+        # The atomic batch queues the setid and runs it at EXEC:
+        # the cursor moves back and the counter lands at 4.
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_xadd", "key": "xgeb2", "id": "5-0",
+                 "fields": {"v": "x"}},
+                {"op": "kv_xgroup_create", "key": "xgeb2",
+                 "group": "grp", "id": "0"},
+                {"op": "kv_xreadgroup", "group": "grp",
+                 "consumer": "c1", "streams": {"xgeb2": ">"}},
+                {"op": "kv_xgroup_setid", "key": "xgeb2",
+                 "group": "grp", "id": "0", "entries_read": 4},
+                {"op": "kv_xinfo_groups", "key": "xgeb2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual(summary["results"][3]["result"], "OK")
+        self.assertEqual(summary["results"][4]["result"], [
+            {"name": "grp", "consumers": 1, "pending": 1,
+             "last_delivered_id": "0-0", "entries_read": 4}])
+        # A bad entries_read fails the atomic batch up front,
+        # before anything runs: the whole call errors and the
+        # key never comes into being.
+        bad = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_xadd", "key": "xgeb3", "id": "1-0",
+                 "fields": {"v": "a"}},
+                {"op": "kv_xgroup_setid", "key": "xgeb3",
+                 "group": "grp", "id": "0", "entries_read": -1},
+            ]},
+        })
+        self.assertIn("error", bad)
+        untouched = self._call("tools/call", 4, {
+            "name": "kv_exists", "arguments": {"key": "xgeb3"},
+        })
+        self.assertEqual(untouched["result"]["content"][0]["text"], "0")
 
     def test_kv_xgroup_destroy_drops_the_group(self):
         # Three entries and two groups from the beginning: the
@@ -12981,6 +13159,75 @@ class McpTests(unittest.TestCase):
             "on stream 'ws:se' to '$', the top ID; the next '>' "
             "read delivers only entries added after it, and the "
             "pending list is untouched",
+            safe,
+        )
+
+    def test_prompts_get_write_safety_covers_xgroup_setid_entriesread(self):
+        # One group has read two entries, so its entries-read is
+        # 2; the other has never read, so its entries-read is
+        # null. A setid carrying entries_read names the old and
+        # the new counter in the verdict line.
+        self.assertEqual(
+            self._xadd_result({"key": "ws:er", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        self.assertEqual(
+            self._xadd_result({"key": "ws:er", "id": "2-0",
+                               "fields": {"v": "b"}}),
+            "2-0")
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "ws:er", "group": "grp", "id": "0"}),
+            "OK")
+        self.assertEqual(
+            self._xreadgroup_result({"group": "grp", "consumer": "c1",
+                                     "streams": {"ws:er": ">"}}),
+            [{"key": "ws:er",
+              "entries": [{"id": "1-0", "fields": {"v": "a"}},
+                          {"id": "2-0", "fields": {"v": "b"}}]}])
+        self.assertEqual(
+            self._xadd_result({"key": "ws:en", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "ws:en", "group": "grp", "id": "0"}),
+            "OK")
+        plan = [
+            {"op": "kv_xgroup_setid", "key": "ws:er",
+             "group": "grp", "id": "0", "entries_read": 0},
+            {"op": "kv_xgroup_setid", "key": "ws:er",
+             "group": "grp", "id": "$", "entries_read": 5},
+            {"op": "kv_xgroup_setid", "key": "ws:en",
+             "group": "grp", "id": "$", "entries_read": 0},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 3 op(s), 3 audited, 0 not audited.", text)
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_xgroup_setid — moves consumer group 'grp' "
+            "on stream 'ws:er' back to '0'; the next '>' read "
+            "delivers the entries after '0' again, recording them "
+            "in the pending list until XACK — the move itself "
+            "leaves the pending list untouched, on a stream that "
+            "never expires; entries-read set to 0 (was 2)",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_xgroup_setid — moves consumer group 'grp' "
+            "on stream 'ws:er' to '$', the top ID; the next '>' "
+            "read delivers only entries added after it, and the "
+            "pending list is untouched; entries-read set to 5 "
+            "(was 2)",
+            safe,
+        )
+        self.assertIn(
+            "op 2: kv_xgroup_setid — moves consumer group 'grp' "
+            "on stream 'ws:en' to '$', the top ID; the next '>' "
+            "read delivers only entries added after it, and the "
+            "pending list is untouched; entries-read set to 0 "
+            "(was null)",
             safe,
         )
 
