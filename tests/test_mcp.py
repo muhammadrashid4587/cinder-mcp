@@ -3431,7 +3431,9 @@ class FakeCinder(threading.Thread):
             self.last_save = int(time.time())
             return "+Background saving started\r\n"
         elif name == "DEL":
-            n = sum(1 for k in args if self._get(k) is not None)
+            # Cinder counts each distinct key once: DEL k k on an
+            # existing key answers 1, not 2.
+            n = sum(1 for k in set(args) if self._get(k) is not None)
             for k in args:
                 self.store.pop(k, None)
             return ":%d\r\n" % n
@@ -5769,6 +5771,111 @@ class McpTests(unittest.TestCase):
         })
         remaining = int(ttl["result"]["content"][0]["text"])
         self.assertTrue(0 < remaining <= 3600)
+
+    def test_tools_call_del_and_exists_multi_key(self):
+        # DEL and EXISTS both take several keys, as in Redis: one
+        # call deletes or counts several keys at once.
+        for key in ("m:a", "m:b", "m:c"):
+            self._call("tools/call", 1, {
+                "name": "kv_set", "arguments": {"key": key, "value": "v"},
+            })
+        exists = self._call("tools/call", 2, {
+            "name": "kv_exists",
+            "arguments": {"keys": ["m:a", "m:b", "m:c"]},
+        })
+        self.assertEqual(exists["result"]["content"][0]["text"], "3")
+        # A missing key counts 0, and a key named twice counts twice.
+        exists = self._call("tools/call", 3, {
+            "name": "kv_exists",
+            "arguments": {"keys": ["m:a", "ghost", "m:a"]},
+        })
+        self.assertEqual(exists["result"]["content"][0]["text"], "2")
+        deleted = self._call("tools/call", 4, {
+            "name": "kv_del",
+            "arguments": {"keys": ["m:a", "m:b", "ghost"]},
+        })
+        self.assertEqual(deleted["result"]["content"][0]["text"], "2")
+        gone = self._call("tools/call", 5, {
+            "name": "kv_exists", "arguments": {"key": "m:a"},
+        })
+        self.assertEqual(gone["result"]["content"][0]["text"], "0")
+        still = self._call("tools/call", 6, {
+            "name": "kv_exists", "arguments": {"key": "m:c"},
+        })
+        self.assertEqual(still["result"]["content"][0]["text"], "1")
+        # A key named twice is deleted once and counts once.
+        deleted = self._call("tools/call", 7, {
+            "name": "kv_del", "arguments": {"keys": ["m:c", "m:c"]},
+        })
+        self.assertEqual(deleted["result"]["content"][0]["text"], "1")
+        # Deleting only missing keys answers 0.
+        deleted = self._call("tools/call", 8, {
+            "name": "kv_del", "arguments": {"keys": ["ghost", "gone"]},
+        })
+        self.assertEqual(deleted["result"]["content"][0]["text"], "0")
+
+    def test_tools_call_del_exists_reject_bad_multi_key_args(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "keep", "value": "v"},
+        })
+        for name in ("kv_del", "kv_exists"):
+            for bad in ({"key": "keep", "keys": ["keep"]},
+                        {},
+                        {"keys": []},
+                        {"keys": ["keep", 1]},
+                        {"keys": ["k"] * 1001},
+                        {"key": 1},
+                        {"keys": "keep"}):
+                reply = self._call("tools/call", 2, {
+                    "name": name, "arguments": bad,
+                })
+                self.assertIn("error", reply, (name, bad))
+                self.assertEqual(reply["error"]["code"], -32602,
+                                 (name, bad))
+        # The failed calls deleted nothing.
+        exists = self._call("tools/call", 3, {
+            "name": "kv_exists", "arguments": {"key": "keep"},
+        })
+        self.assertEqual(exists["result"]["content"][0]["text"], "1")
+
+    def test_tools_call_del_exists_multi_key_in_plain_and_atomic_batch(
+            self):
+        summary = self._batch_summary({"ops": [
+            {"op": "kv_set", "key": "b:a", "value": "1"},
+            {"op": "kv_set", "key": "b:b", "value": "2"},
+            {"op": "kv_exists", "keys": ["b:a", "b:b", "ghost"]},
+            {"op": "kv_del", "keys": ["b:a", "ghost"]},
+            {"op": "kv_exists", "keys": ["b:a", "b:b"]},
+        ]})
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual([r["result"] for r in summary["results"]],
+                         ["OK", "OK", 2, 1, 1])
+        summary = self._batch_summary({"atomic": True, "ops": [
+            {"op": "kv_set", "key": "b:c", "value": "3"},
+            {"op": "kv_exists", "keys": ["b:b", "b:c"]},
+            {"op": "kv_del", "keys": ["b:b", "b:c"]},
+            {"op": "kv_exists", "key": "b:b"},
+        ]})
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual([r["result"] for r in summary["results"]],
+                         ["OK", 2, 2, 0])
+        # A bad multi-key op fails only that op in a plain batch
+        # and fails an atomic batch up front.
+        summary = self._batch_summary({"ops": [
+            {"op": "kv_del", "keys": ["b:x"], "key": "b:x"},
+            {"op": "kv_set", "key": "b:x", "value": "1"},
+        ]})
+        self.assertEqual(summary["ok"], 1)
+        self.assertEqual(summary["failed"], 1)
+        reply = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_del", "keys": ["b:x"], "key": "b:x"},
+                {"op": "kv_set", "key": "b:x", "value": "1"},
+            ]},
+        })
+        self.assertIn("error", reply)
 
     def test_tools_call_type(self):
         self._call("tools/call", 1, {
@@ -20884,6 +20991,57 @@ class McpTests(unittest.TestCase):
         self.assertIn("kv_batch", text)
         self.assertIn("nothing in this audit changed the keyspace", text)
 
+    def test_prompts_get_write_safety_covers_multi_key_del(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "keep", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set", "arguments": {
+                "key": "soon", "value": "v", "ex": 3600},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_set", "arguments": {"key": "big", "value": "x" * 2000},
+        })
+        self._call("tools/call", 4, {
+            "name": "kv_set", "arguments": {
+                "key": "temp", "value": "v", "ex": 3600},
+        })
+        self.fake.store["todo"] = (["buy milk", "ship it"], None)
+        plan = [
+            {"op": "kv_del", "keys": ["keep", "big", "todo"]},
+            {"op": "kv_del", "keys": ["soon", "ghost"]},
+            {"op": "kv_del", "keys": ["ghost", "gone"]},
+            {"op": "kv_del", "keys": ["temp", "temp"]},
+            {"op": "kv_del", "keys": ["keep"], "key": "keep"},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 5 op(s), 4 audited, 1 not audited.", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_del 'big', 'keep', 'todo' — 'big' deletes a key "
+            "that never expires; 'big' deletes a large key (2000 "
+            "bytes); 'keep' deletes a key that never expires; 'todo' "
+            "deletes a key that never expires; 'todo' deletes a list "
+            "of 2 elements",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_del 'ghost', 'soon' — deletes 1 existing key(s); "
+            "1 of the keys do not exist",
+            caution,
+        )
+        self.assertIn(
+            "op 3: kv_del 'temp' — deletes 1 existing key(s)",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 2: kv_del 'ghost', 'gone' — no-op, none of the keys "
+            "exist",
+            safe,
+        )
+
     def test_prompts_get_write_safety_covers_kv_set_nx_xx(self):
         self._call("tools/call", 1, {
             "name": "kv_set", "arguments": {"key": "ws:kept", "value": "v"},
@@ -24511,6 +24669,35 @@ class LiveCinderMigrationTests(unittest.TestCase):
                                      "start": 0, "stop": -1}),
             ["y", "z", "x"])
         self.assertEqual(self._tool("kv_llen", {"key": "rot"}), 3)
+
+    def test_live_del_exists_multi_key(self):
+        """kv_del / kv_exists with `keys` against a real cinder
+        0.90.0: one call deletes or counts several keys at once,
+        a missing key counts 0, a key named twice is deleted once
+        but counts twice for EXISTS — the asymmetry cinder itself
+        has, verified here through the MCP server."""
+        for key in ("live:a", "live:b", "live:c"):
+            self.assertEqual(
+                self._tool("kv_set", {"key": key, "value": "v"}), "OK")
+        self.assertEqual(
+            self._tool("kv_exists",
+                       {"keys": ["live:a", "live:b", "live:c"]}), 3)
+        # EXISTS counts a repeated key once per occurrence.
+        self.assertEqual(
+            self._tool("kv_exists",
+                       {"keys": ["live:a", "live:a", "ghost"]}), 2)
+        self.assertEqual(
+            self._tool("kv_del",
+                       {"keys": ["live:a", "live:b", "ghost"]}), 2)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "live:a"}), 0)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "live:c"}), 1)
+        # DEL counts a repeated key once.
+        self.assertEqual(
+            self._tool("kv_del", {"keys": ["live:c", "live:c"]}), 1)
+        self.assertEqual(
+            self._tool("kv_del", {"keys": ["ghost", "gone"]}), 0)
 
     def test_live_zrangebylex(self):
         """kv_zrangebylex against a real cinder 0.43.0: lex order

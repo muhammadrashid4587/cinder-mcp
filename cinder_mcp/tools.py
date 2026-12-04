@@ -48,11 +48,13 @@ TOOLS = [
     },
     {
         "name": "kv_del",
-        "description": "Delete a key. Returns 1 if the key existed, 0 otherwise.",
+        "description": "Delete one key, or several at once: DEL key [key ...]. Takes `key` for one key, or `keys` as a list of key names (at most 1000) — exactly one of the two. Returns the number of keys deleted; a key that does not exist counts 0, and a key named twice is deleted once and counts once.",
         "inputSchema": {
             "type": "object",
-            "properties": {"key": {"type": "string"}},
-            "required": ["key"],
+            "properties": {
+                "key": {"type": "string"},
+                "keys": {"type": "array", "items": {"type": "string"}},
+            },
         },
     },
     {
@@ -128,11 +130,13 @@ TOOLS = [
     },
     {
         "name": "kv_exists",
-        "description": "Check whether a key exists. Returns 1 if the key exists, 0 otherwise.",
+        "description": "Check whether one key, or several at once, exist: EXISTS key [key ...]. Takes `key` for one key, or `keys` as a list of key names (at most 1000) — exactly one of the two. Returns the number of the keys that exist; a key named twice counts twice.",
         "inputSchema": {
             "type": "object",
-            "properties": {"key": {"type": "string"}},
-            "required": ["key"],
+            "properties": {
+                "key": {"type": "string"},
+                "keys": {"type": "array", "items": {"type": "string"}},
+            },
         },
     },
     {
@@ -2599,7 +2603,7 @@ def _op_argv(name, args):
             cmd += ["PX", args["px"]]
         return cmd
     if name == "kv_del":
-        return ["DEL", _require(args, "key")]
+        return ["DEL"] + _del_exists_keys_args(args, "kv_del")
     if name == "kv_keys":
         # Validate the sampling arguments now; the list itself is
         # sampled from the EXEC reply by _keys_result.
@@ -2624,7 +2628,7 @@ def _op_argv(name, args):
     if name == "kv_pttl":
         return ["PTTL", _require(args, "key")]
     if name == "kv_exists":
-        return ["EXISTS", _require(args, "key")]
+        return ["EXISTS"] + _del_exists_keys_args(args, "kv_exists")
     if name == "kv_expire":
         return ["EXPIRE", _require(args, "key"), _require(args, "seconds")]
     if name == "kv_pexpire":
@@ -3273,6 +3277,40 @@ def _op_argvs(name, args):
 # The most keys one kv_mget call reads; a wider call fails instead of
 # dumping a huge slice of the keyspace into one tool result.
 MAX_MGET_KEYS = 1000
+
+
+# The most keys one kv_del / kv_exists call takes; a wider call
+# fails instead of sending a huge DEL or EXISTS to cinder.
+MAX_DEL_KEYS = 1000
+
+
+def _del_exists_keys_args(args, tool):
+    """The key names for a kv_del / kv_exists call, as an argv list.
+    Exactly one of `key` (one string) and `keys` (a non-empty list
+    of strings, at most MAX_DEL_KEYS) must be given; anything else
+    fails the call instead of sending a half-formed DEL or EXISTS.
+    Cinder's DEL and EXISTS both take several keys, as in Redis, so
+    one call deletes or counts several keys at once."""
+    key = args.get("key")
+    keys = args.get("keys")
+    if (key is None) == (keys is None):
+        raise ValueError(
+            "%s takes exactly one of key and keys" % tool)
+    if key is not None:
+        if not isinstance(key, str):
+            raise ValueError("%s key must be a string" % tool)
+        return [key]
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("%s keys must be a non-empty list" % tool)
+    if len(keys) > MAX_DEL_KEYS:
+        raise ValueError(
+            "%s takes at most %d keys; narrow the list"
+            % (tool, MAX_DEL_KEYS)
+        )
+    for k in keys:
+        if not isinstance(k, str):
+            raise ValueError("%s keys must be strings" % tool)
+    return list(keys)
 
 
 def _mget_keys_args(args):

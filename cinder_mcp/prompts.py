@@ -63,7 +63,8 @@ import time
 from .resp import RespError
 from .scan import DEFAULT_SCAN_BATCH_SIZE, iter_keys
 from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_XPENDING_ENTRIES,
-                    _xack_args, _xadd_args, _xclaim_args,
+                    _del_exists_keys_args, _xack_args, _xadd_args,
+                    _xclaim_args,
                     _xgroup_create_args, _xgroup_createconsumer_args,
                     _xgroup_delconsumer_args,
                     _xgroup_destroy_args, _xgroup_setid_args,
@@ -1704,6 +1705,61 @@ def _mset_values(op):
                 "values: %r" % (values,)
             )
     return values
+
+
+def _audit_del(client, op):
+    """Audit one multi-key kv_del op: every key in `keys` is probed
+    live, because one DEL can delete several keys at once and each
+    has its own type, size, and TTL. A key named twice is deleted
+    once, so the audit probes each distinct key. Returns (verdict,
+    line)."""
+    keys = _del_exists_keys_args(op, "kv_del")
+    distinct = sorted(set(keys))
+    flags = []
+    existed = 0
+    for key in distinct:
+        if client.command("EXISTS", key) == 0:
+            continue
+        existed += 1
+        ttl = client.command("TTL", key)
+        if ttl == -2:
+            # The key expired while auditing; the delete is a no-op.
+            existed -= 1
+            continue
+        try:
+            kind, size_value, size, _sample = _inspect_key(client, key)
+        except ValueError:
+            # The key expired between the TTL read and the probe.
+            existed -= 1
+            continue
+        large = (
+            (kind == "string" and size_value >= HEALTH_BIG_STRING_BYTES)
+            or (kind != "string" and size_value >= HEALTH_BIG_CONTAINER_ELEMENTS)
+        )
+        if ttl == -1:
+            flags.append("%r deletes a key that never expires" % key)
+        if large:
+            flags.append("%r deletes a large key (%s)" % (key, size))
+        if kind != "string":
+            flags.append("%r deletes a %s of %s" % (key, kind, size))
+    if flags:
+        return "risky", "kv_del %s — %s" % (
+            _format_key_list(distinct), "; ".join(flags))
+    if existed == 0:
+        return "safe", (
+            "kv_del %s — no-op, none of the keys exist"
+            % _format_key_list(distinct))
+    if existed < len(distinct):
+        return "caution", (
+            "kv_del %s — deletes %d existing key(s); %d of the keys "
+            "do not exist"
+            % (_format_key_list(distinct), existed,
+               len(distinct) - existed)
+        )
+    return "caution", (
+        "kv_del %s — deletes %d existing key(s)"
+        % (_format_key_list(distinct), existed)
+    )
 
 
 def _audit_mset(client, op):
@@ -3883,6 +3939,11 @@ def _audit_write_op(client, op):
     if name == "kv_mset":
         # MSET writes several keys at once and has no single key.
         return _audit_mset(client, op)
+    if name == "kv_del" and op.get("keys") is not None:
+        # A multi-key DEL deletes several keys at once, so it is
+        # audited on its own; a single-key DEL falls through to
+        # the single-key flow below.
+        return _audit_del(client, op)
     if name == "kv_lmove":
         # LMOVE writes two keys at once — a source and a
         # destination — so it is audited on its own.
