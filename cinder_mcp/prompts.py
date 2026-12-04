@@ -143,6 +143,7 @@ MAX_MIGRATION_FLAGGED_LISTED = 10
 # kv_batch op at all, so it lands in the unparseable list instead.
 WRITE_SAFETY_WRITE_OPS = (
     "kv_set", "kv_del", "kv_incr", "kv_expire",
+    "kv_pexpire", "kv_expireat", "kv_pexpireat",
     "kv_mset", "kv_setnx", "kv_setex", "kv_getset", "kv_getdel",
     "kv_append", "kv_decr", "kv_decrby", "kv_getex", "kv_setrange",
     "kv_setbit", "kv_bitop", "kv_bitfield",
@@ -163,7 +164,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_xtrim",
 )
 WRITE_SAFETY_READ_OPS = ("kv_get", "kv_keys", "kv_dbsize", "kv_lastsave", "kv_bgsave",
-                         "kv_ttl",
+                         "kv_ttl", "kv_pttl",
                          "kv_exists", "kv_type",
                          "kv_strlen", "kv_getrange", "kv_getbit",
                          "kv_bitcount", "kv_hscan",
@@ -1164,6 +1165,57 @@ def _hexpire_effective_ms(time_value, is_ms, absolute):
         at_ms = time_value if is_ms else time_value * 1000
         return at_ms - now_ms
     return time_value if is_ms else time_value * 1000
+
+
+def _expire_audit_args(op):
+    """The arguments of a key-level EXPIRE-family op in a write
+    plan, validated like the tool's own arguments: the time an
+    integer, 0 or more when relative, within cinder's range when
+    absolute; the condition one of nx, xx, gt, lt. Returns
+    (time_value, condition, is_ms, absolute). Anything wrong
+    raises ValueError, so the caller reports the op as not
+    audited instead of guessing — except kv_expire, whose old
+    bad-time verdict is kept by the caller."""
+    name = op.get("op")
+    absolute = name.endswith("at")
+    is_ms = name in ("kv_pexpire", "kv_pexpireat")
+    time_field = "milliseconds" if is_ms else "seconds"
+    time_value = op.get(time_field)
+    if time_value is None:
+        raise ValueError(
+            "%s is missing %s: %r" % (name, time_field, op)
+        )
+    if isinstance(time_value, bool) or not isinstance(time_value, int):
+        raise ValueError(
+            "%s %s is not an integer: %r"
+            % (name, time_field, time_value)
+        )
+    if absolute:
+        if is_ms:
+            lo, hi = -(2 ** 63), 2 ** 63 - 1
+        else:
+            lo = -((2 ** 63 - 1) // 1000)
+            hi = (2 ** 63 - 1) // 1000
+        if time_value < lo or time_value > hi:
+            raise ValueError(
+                "%s %s is out of range: %r"
+                % (name, time_field, time_value)
+            )
+    elif time_value < 0:
+        raise ValueError(
+            "%s %s must be 0 or more: %r"
+            % (name, time_field, time_value)
+        )
+    condition = op.get("condition")
+    if condition is not None:
+        if not isinstance(condition, str) \
+                or condition.lower() not in ("nx", "xx", "gt", "lt"):
+            raise ValueError(
+                "%s condition must be one of nx, xx, gt, lt: %r"
+                % (name, condition)
+            )
+        condition = condition.lower()
+    return time_value, condition, is_ms, absolute
 
 
 def _lset_audit_args(op):
@@ -4332,6 +4384,14 @@ def _audit_write_op(client, op):
             return "safe", (
                 "%s %r — no-op, the key does not exist" % (name, key)
             )
+        if name in ("kv_pexpire", "kv_expireat", "kv_pexpireat"):
+            # A key-level expire op on a missing key answers 0
+            # and changes nothing, as in Redis — but the
+            # arguments still have to parse.
+            _expire_audit_args(op)
+            return "safe", (
+                "%s %r — no-op, the key does not exist" % (name, key)
+            )
         # kv_expire on a missing key.
         seconds = op.get("seconds")
         if seconds is None:
@@ -4341,6 +4401,14 @@ def _audit_write_op(client, op):
                 "kv_expire %r — would fail: invalid expire time %r"
                 % (key, seconds)
             )
+        condition = op.get("condition")
+        if condition is not None:
+            if not isinstance(condition, str) \
+                    or condition.lower() not in ("nx", "xx", "gt", "lt"):
+                raise ValueError(
+                    "kv_expire condition must be one of nx, xx, gt, lt: %r"
+                    % (condition,)
+                )
         return "safe", "kv_expire %r — no-op, the key does not exist" % key
     ttl = client.command("TTL", key)
     if ttl == -2:
@@ -5410,19 +5478,81 @@ def _audit_write_op(client, op):
             "of a hash of %s that %s"
             % (key, expiring, size, ttl_text)
         )
-    # kv_expire on an existing key.
-    seconds = op.get("seconds")
-    if seconds is None:
-        raise ValueError("kv_expire is missing seconds: %r" % (op,))
-    if not _is_int(seconds) or int(seconds) < 0:
-        return "risky", (
-            "kv_expire %r — would fail: invalid expire time %r"
-            % (key, seconds)
+    # kv_expire / kv_pexpire / kv_expireat / kv_pexpireat on
+    # an existing key. The current TTL is probed live in
+    # seconds and converted to milliseconds for the comparison,
+    # as in the hash-field audit — a key with no expiry counts
+    # as never expiring, so GT never applies to it and LT always
+    # does.
+    if name in ("kv_expire", "kv_pexpire", "kv_expireat",
+                "kv_pexpireat"):
+        try:
+            time_value, condition, is_ms, absolute = (
+                _expire_audit_args(op))
+        except ValueError:
+            if name != "kv_expire":
+                raise
+            # kv_expire keeps its old verdicts: a bad timeout is
+            # risky, not unaudited, and a string that parses as
+            # an integer still counts.
+            seconds = op.get("seconds")
+            if seconds is None:
+                raise ValueError(
+                    "kv_expire is missing seconds: %r" % (op,))
+            if not _is_int(seconds) or int(seconds) < 0:
+                return "risky", (
+                    "kv_expire %r — would fail: invalid expire time %r"
+                    % (key, seconds)
+                )
+            time_value = int(seconds)
+            condition = op.get("condition")
+            if condition is not None:
+                if not isinstance(condition, str) \
+                        or condition.lower() not in ("nx", "xx", "gt", "lt"):
+                    raise ValueError(
+                        "kv_expire condition must be one of nx, xx, gt, "
+                        "lt: %r" % (condition,)
+                    )
+                condition = condition.lower()
+            is_ms = False
+            absolute = False
+        current_ms = -1 if ttl == -1 else ttl * 1000
+        effective = _hexpire_effective_ms(time_value, is_ms, absolute)
+        if not _hexpire_condition_applies(condition, current_ms,
+                                          effective):
+            return "safe", (
+                "%s %r — no-op, the condition was not met"
+                % (name, key)
+            )
+        if effective <= 0:
+            # The key is deleted at once: a past absolute time,
+            # or a zero relative timeout.
+            flags = []
+            if ttl == -1:
+                flags.append("deletes a key that never expires")
+            if large:
+                flags.append("deletes a large key (%s)" % size)
+            if kind != "string":
+                flags.append("deletes a %s of %s" % (kind, size))
+            if flags:
+                return "risky", "%s %r — %s" % (
+                    name, key, "; ".join(flags))
+            return "caution", (
+                "%s %r — deletes a %s of %s that %s"
+                % (name, key, kind, size, ttl_text)
+            )
+        if absolute:
+            new_text = "at %d (in %s)" % (
+                time_value,
+                _format_ttl(max(effective // 1000, 0)))
+        elif is_ms:
+            new_text = "in %s" % _format_ttl(max(effective // 1000, 0))
+        else:
+            new_text = "in %s" % _format_ttl(time_value)
+        return "safe", (
+            "%s %r — sets a %s of %s that currently has %s to "
+            "expire %s" % (name, key, kind, size, ttl_text, new_text)
         )
-    return "safe", (
-        "kv_expire %r — sets a %s of %s that currently has %s to "
-        "expire in %s" % (key, kind, size, ttl_text, _format_ttl(int(seconds)))
-    )
 
 
 def _write_safety(client, arguments):

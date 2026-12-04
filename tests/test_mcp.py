@@ -512,6 +512,35 @@ class FakeCinder(threading.Thread):
             self.hexpires.pop(key, None)
         return value
 
+    def _apply_expire(self, key, new_deadline, condition):
+        """Apply an EXPIRE-family set: `new_deadline` is the epoch
+        the key should expire at, `condition` one of NX, XX, GT,
+        LT or None. Returns 1 when the timeout was set, 0 when
+        the key does not exist or the condition was not met. A
+        deadline already past deletes the key at once and still
+        answers 1, as in real cinder — and a condition that does
+        not apply leaves the key alone even then, so GT on a
+        past time is a no-op while LT on one deletes."""
+        if self._get(key) is None:
+            return 0
+        value, deadline = self.store[key]
+        if condition == "NX" and deadline is not None:
+            return 0
+        if condition == "XX" and deadline is None:
+            return 0
+        if condition == "GT" and (deadline is None
+                                  or new_deadline <= deadline):
+            return 0
+        if condition == "LT" and (deadline is not None
+                                  and new_deadline >= deadline):
+            return 0
+        if new_deadline <= time.time():
+            del self.store[key]
+            self.hexpires.pop(key, None)
+            return 1
+        self.store[key] = (value, new_deadline)
+        return 1
+
     def _reap_fields(self, key):
         """Drop the hash fields whose TTL has passed, as real
         cinder does on read; a hash emptied this way is gone.
@@ -3517,30 +3546,53 @@ class FakeCinder(threading.Thread):
         elif name == "EXISTS":
             n = sum(1 for k in args if self._get(k) is not None)
             return ":%d\r\n" % n
-        elif name == "EXPIRE" and len(args) == 2:
+        elif name == "EXPIRE" and len(args) in (2, 3):
             try:
                 seconds = int(args[1])
             except ValueError:
                 return "-ERR value is not an integer or out of range\r\n"
             if seconds < 0:
                 return "-ERR invalid expire time in 'expire' command\r\n"
-            elif self._get(args[0]) is None:
-                return ":0\r\n"
-            value, _ = self.store[args[0]]
-            self.store[args[0]] = (value, time.time() + seconds)
-            return ":1\r\n"
-        elif name == "PEXPIRE" and len(args) == 2:
+            condition = None
+            if len(args) == 3:
+                condition = args[2].upper()
+                if condition not in ("NX", "XX", "GT", "LT"):
+                    return "-ERR syntax error\r\n"
+            return ":%d\r\n" % self._apply_expire(
+                args[0], time.time() + seconds, condition)
+        elif name == "PEXPIRE" and len(args) in (2, 3):
             try:
                 milliseconds = int(args[1])
             except ValueError:
                 return "-ERR value is not an integer or out of range\r\n"
             if milliseconds < 0:
                 return "-ERR invalid expire time in 'expire' command\r\n"
-            elif self._get(args[0]) is None:
-                return ":0\r\n"
-            value, _ = self.store[args[0]]
-            self.store[args[0]] = (value, time.time() + milliseconds / 1000.0)
-            return ":1\r\n"
+            condition = None
+            if len(args) == 3:
+                condition = args[2].upper()
+                if condition not in ("NX", "XX", "GT", "LT"):
+                    return "-ERR syntax error\r\n"
+            return ":%d\r\n" % self._apply_expire(
+                args[0], time.time() + milliseconds / 1000.0, condition)
+        elif name in ("EXPIREAT", "PEXPIREAT") and len(args) in (2, 3):
+            # EXPIREAT key seconds [NX|XX|GT|LT] — PEXPIREAT the
+            # same in milliseconds. The time is absolute and may
+            # be in the past, which deletes the key at once, as in
+            # real cinder.
+            try:
+                when = int(args[1])
+            except ValueError:
+                return ("-ERR invalid expire time in '%s' command\r\n"
+                        % name.lower())
+            condition = None
+            if len(args) == 3:
+                condition = args[2].upper()
+                if condition not in ("NX", "XX", "GT", "LT"):
+                    return "-ERR syntax error\r\n"
+            deadline = (when / 1000.0 if name == "PEXPIREAT"
+                        else float(when))
+            return ":%d\r\n" % self._apply_expire(
+                args[0], deadline, condition)
         elif name == "XADD":
             # XADD key [MAXLEN [~] threshold [KEEPREF | DELREF |
             # ACKED]] id field value ..., as in real cinder: the
@@ -4812,7 +4864,8 @@ class McpTests(unittest.TestCase):
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
                     "kv_dbsize", "kv_lastsave", "kv_bgsave",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
-                    "kv_expire", "kv_pexpire",
+                    "kv_expire", "kv_pexpire", "kv_expireat",
+                    "kv_pexpireat",
                     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx",
                     "kv_setex", "kv_getset",
                     "kv_append", "kv_strlen", "kv_decr", "kv_decrby",
@@ -6065,7 +6118,276 @@ class McpTests(unittest.TestCase):
         })
         self.assertIn("error", bad)
 
-    def test_tools_call_hash_keys_vals_and_float(self):
+    def test_tools_call_expire_conditions(self):
+        # EXPIRE / PEXPIRE with NX / XX / GT / LT (cinder 0.91.0):
+        # NX sets only a key with no expiry, XX only one that
+        # already has one, GT only moves the expiry later, LT
+        # only sooner — and a key with no expiry counts as never
+        # expiring, so GT never applies to it and LT always does.
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "temp", "value": "v"},
+        })
+        nx = self._call("tools/call", 2, {
+            "name": "kv_expire",
+            "arguments": {"key": "temp", "seconds": 3600,
+                          "condition": "nx"},
+        })
+        self.assertEqual(nx["result"]["content"][0]["text"], "1")
+        nx_again = self._call("tools/call", 3, {
+            "name": "kv_expire",
+            "arguments": {"key": "temp", "seconds": 3600,
+                          "condition": "nx"},
+        })
+        self.assertEqual(nx_again["result"]["content"][0]["text"], "0")
+        xx = self._call("tools/call", 4, {
+            "name": "kv_expire",
+            "arguments": {"key": "temp", "seconds": 3600,
+                          "condition": "xx"},
+        })
+        self.assertEqual(xx["result"]["content"][0]["text"], "1")
+        gt_sooner = self._call("tools/call", 5, {
+            "name": "kv_expire",
+            "arguments": {"key": "temp", "seconds": 50,
+                          "condition": "gt"},
+        })
+        self.assertEqual(gt_sooner["result"]["content"][0]["text"], "0")
+        gt_later = self._call("tools/call", 6, {
+            "name": "kv_expire",
+            "arguments": {"key": "temp", "seconds": 7200,
+                          "condition": "gt"},
+        })
+        self.assertEqual(gt_later["result"]["content"][0]["text"], "1")
+        lt_sooner = self._call("tools/call", 7, {
+            "name": "kv_expire",
+            "arguments": {"key": "temp", "seconds": 100,
+                          "condition": "lt"},
+        })
+        self.assertEqual(lt_sooner["result"]["content"][0]["text"], "1")
+        lt_later = self._call("tools/call", 8, {
+            "name": "kv_expire",
+            "arguments": {"key": "temp", "seconds": 7200,
+                          "condition": "lt"},
+        })
+        self.assertEqual(lt_later["result"]["content"][0]["text"], "0")
+        # A key with no expiry: GT never applies, LT always does.
+        self._call("tools/call", 9, {
+            "name": "kv_set", "arguments": {"key": "perm", "value": "v"},
+        })
+        gt_perm = self._call("tools/call", 10, {
+            "name": "kv_expire",
+            "arguments": {"key": "perm", "seconds": 100,
+                          "condition": "gt"},
+        })
+        self.assertEqual(gt_perm["result"]["content"][0]["text"], "0")
+        lt_perm = self._call("tools/call", 11, {
+            "name": "kv_expire",
+            "arguments": {"key": "perm", "seconds": 100,
+                          "condition": "lt"},
+        })
+        self.assertEqual(lt_perm["result"]["content"][0]["text"], "1")
+        # The same conditions in milliseconds, case-insensitive.
+        self._call("tools/call", 12, {
+            "name": "kv_set", "arguments": {"key": "mtemp", "value": "v"},
+        })
+        ms = self._call("tools/call", 13, {
+            "name": "kv_pexpire",
+            "arguments": {"key": "mtemp", "milliseconds": 60000,
+                          "condition": "NX"},
+        })
+        self.assertEqual(ms["result"]["content"][0]["text"], "1")
+        ms_gt = self._call("tools/call", 14, {
+            "name": "kv_pexpire",
+            "arguments": {"key": "mtemp", "milliseconds": 1000,
+                          "condition": "GT"},
+        })
+        self.assertEqual(ms_gt["result"]["content"][0]["text"], "0")
+        # A bad condition fails as invalid params, and so does a
+        # condition on a missing key's no-op — the call never
+        # reaches cinder.
+        for name, arguments in (
+                ("kv_expire", {"key": "temp", "seconds": 100,
+                               "condition": "zz"}),
+                ("kv_expire", {"key": "temp", "seconds": 100,
+                               "condition": 1}),
+                ("kv_pexpire", {"key": "mtemp", "milliseconds": 1000,
+                                "condition": "maybe"})):
+            reply = self._call("tools/call", 15, {
+                "name": name, "arguments": arguments})
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32602, arguments)
+
+    def test_tools_call_expireat_and_pexpireat(self):
+        # EXPIREAT / PEXPIREAT (cinder 0.92.0): an absolute Unix
+        # time, with the same NX / XX / GT / LT conditions.
+        future = int(time.time()) + 3600
+        missing = self._call("tools/call", 1, {
+            "name": "kv_expireat",
+            "arguments": {"key": "ghost", "seconds": future},
+        })
+        self.assertEqual(missing["result"]["content"][0]["text"], "0")
+        self._call("tools/call", 2, {
+            "name": "kv_set", "arguments": {"key": "temp", "value": "v"},
+        })
+        set_at = self._call("tools/call", 3, {
+            "name": "kv_expireat",
+            "arguments": {"key": "temp", "seconds": future},
+        })
+        self.assertEqual(set_at["result"]["content"][0]["text"], "1")
+        ttl = self._call("tools/call", 4, {
+            "name": "kv_ttl", "arguments": {"key": "temp"},
+        })
+        remaining = int(ttl["result"]["content"][0]["text"])
+        self.assertTrue(0 < remaining <= 3600)
+        # NX on a key that already has an expiry is a no-op, XX
+        # applies; GT only moves later, LT only sooner.
+        nx = self._call("tools/call", 5, {
+            "name": "kv_expireat",
+            "arguments": {"key": "temp", "seconds": future + 3600,
+                          "condition": "nx"},
+        })
+        self.assertEqual(nx["result"]["content"][0]["text"], "0")
+        xx = self._call("tools/call", 6, {
+            "name": "kv_expireat",
+            "arguments": {"key": "temp", "seconds": future + 3600,
+                          "condition": "xx"},
+        })
+        self.assertEqual(xx["result"]["content"][0]["text"], "1")
+        gt = self._call("tools/call", 7, {
+            "name": "kv_expireat",
+            "arguments": {"key": "temp", "seconds": future + 100,
+                          "condition": "gt"},
+        })
+        self.assertEqual(gt["result"]["content"][0]["text"], "0")
+        lt = self._call("tools/call", 8, {
+            "name": "kv_expireat",
+            "arguments": {"key": "temp", "seconds": future + 100,
+                          "condition": "lt"},
+        })
+        self.assertEqual(lt["result"]["content"][0]["text"], "1")
+        # A time already past deletes the key at once and still
+        # answers 1 — unless the condition does not apply, in
+        # which case the key survives: GT on a past time never
+        # applies, NX on a key that already has an expiry does
+        # not either.
+        self._call("tools/call", 9, {
+            "name": "kv_set", "arguments": {"key": "old", "value": "v"},
+        })
+        past = self._call("tools/call", 10, {
+            "name": "kv_expireat",
+            "arguments": {"key": "old",
+                          "seconds": int(time.time()) - 10},
+        })
+        self.assertEqual(past["result"]["content"][0]["text"], "1")
+        gone = self._call("tools/call", 11, {
+            "name": "kv_exists", "arguments": {"key": "old"},
+        })
+        self.assertEqual(gone["result"]["content"][0]["text"], "0")
+        self._call("tools/call", 12, {
+            "name": "kv_set", "arguments": {"key": "kept", "value": "v"},
+        })
+        gt_past = self._call("tools/call", 13, {
+            "name": "kv_expireat",
+            "arguments": {"key": "kept",
+                          "seconds": int(time.time()) - 10,
+                          "condition": "gt"},
+        })
+        self.assertEqual(gt_past["result"]["content"][0]["text"], "0")
+        still = self._call("tools/call", 14, {
+            "name": "kv_exists", "arguments": {"key": "kept"},
+        })
+        self.assertEqual(still["result"]["content"][0]["text"], "1")
+        # The same in milliseconds.
+        future_ms = int(time.time() * 1000) + 3600000
+        self._call("tools/call", 15, {
+            "name": "kv_set", "arguments": {"key": "mtemp", "value": "v"},
+        })
+        set_ms = self._call("tools/call", 16, {
+            "name": "kv_pexpireat",
+            "arguments": {"key": "mtemp", "milliseconds": future_ms},
+        })
+        self.assertEqual(set_ms["result"]["content"][0]["text"], "1")
+        pttl = self._call("tools/call", 17, {
+            "name": "kv_pttl", "arguments": {"key": "mtemp"},
+        })
+        remaining_ms = int(pttl["result"]["content"][0]["text"])
+        self.assertTrue(0 < remaining_ms <= 3600000)
+        past_ms = self._call("tools/call", 18, {
+            "name": "kv_pexpireat",
+            "arguments": {"key": "mtemp",
+                          "milliseconds": int(time.time() * 1000) - 1000},
+        })
+        self.assertEqual(past_ms["result"]["content"][0]["text"], "1")
+        gone_ms = self._call("tools/call", 19, {
+            "name": "kv_exists", "arguments": {"key": "mtemp"},
+        })
+        self.assertEqual(gone_ms["result"]["content"][0]["text"], "0")
+
+    def test_tools_call_expireat_rejects_bad_arguments(self):
+        future = int(time.time()) + 3600
+        for name, arguments in (
+                ("kv_expireat", {"key": "temp"}),
+                ("kv_expireat", {"key": "temp", "seconds": "3600"}),
+                ("kv_expireat", {"key": "temp", "seconds": True}),
+                ("kv_expireat", {"key": "temp", "seconds": future,
+                                 "condition": "zz"}),
+                ("kv_expireat", {"key": "temp",
+                                 "seconds": 2 ** 63}),
+                ("kv_pexpireat", {"key": "temp"}),
+                ("kv_pexpireat", {"key": "temp",
+                                  "milliseconds": 3.5}),
+                ("kv_pexpireat", {"key": "temp",
+                                  "milliseconds": future * 1000,
+                                  "condition": "maybe"}),
+                ("kv_pexpireat", {"key": "temp",
+                                  "milliseconds": -(2 ** 63) - 1})):
+            reply = self._call("tools/call", 1, {
+                "name": name, "arguments": arguments})
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32602, arguments)
+
+    def test_tools_call_expireat_in_plain_and_atomic_batch(self):
+        future = int(time.time()) + 3600
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_set", "key": "b:temp", "value": "v"},
+                {"op": "kv_expireat", "key": "b:temp",
+                 "seconds": future},
+                {"op": "kv_ttl", "key": "b:temp"},
+                {"op": "kv_pexpireat", "key": "b:temp",
+                 "milliseconds": int(time.time() * 1000) + 300000},
+                {"op": "kv_pttl", "key": "b:temp"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][1]["result"], 1)
+        self.assertTrue(0 < summary["results"][2]["result"] <= 3600)
+        self.assertEqual(summary["results"][3]["result"], 1)
+        self.assertTrue(0 < summary["results"][4]["result"] <= 300000)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_expireat", "key": "b:temp",
+                 "seconds": future, "condition": "xx"},
+                {"op": "kv_ttl", "key": "b:temp"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][0]["result"], 1)
+        self.assertTrue(0 < summary["results"][1]["result"] <= 3600)
+        # A bad absolute time fails an atomic batch up front,
+        # before anything runs.
+        bad = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_expireat", "key": "b:temp",
+                 "seconds": "soon"},
+            ]},
+        })
+        self.assertIn("error", bad)
         self._call("tools/call", 1, {
             "name": "kv_hset",
             "arguments": {"key": "user:1",
@@ -21220,6 +21542,83 @@ class McpTests(unittest.TestCase):
         self.assertIn("Plan: 2 op(s), 1 audited, 1 not audited.", text)
         self.assertIn("op 0: kv_bgsave is a read, not a write", text)
 
+    def test_prompts_get_write_safety_covers_key_expire_family(self):
+        # kv_expire / kv_pexpire / kv_expireat / kv_pexpireat
+        # are writes: a condition that does not apply is a safe
+        # no-op, a past absolute time (or a zero relative one)
+        # deletes the key at once — risky on a key that never
+        # expires, caution on one that expires soon — and
+        # kv_pttl is a read, like kv_ttl.
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "forever", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set",
+            "arguments": {"key": "soon", "value": "v", "ex": 100000},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_set",
+            "arguments": {"key": "big", "value": "x" * 2000},
+        })
+        future = int(time.time()) + 3600
+        past_ms = int(time.time() * 1000) - 1000
+        plan = [
+            {"op": "kv_expireat", "key": "soon", "seconds": future,
+             "condition": "nx"},
+            {"op": "kv_pexpireat", "key": "soon",
+             "milliseconds": past_ms, "condition": "xx"},
+            {"op": "kv_expireat", "key": "forever",
+             "seconds": int(time.time()) - 10},
+            {"op": "kv_pexpire", "key": "ghost", "milliseconds": 60000},
+            {"op": "kv_expire", "key": "ghost", "seconds": 60,
+             "condition": "zz"},
+            {"op": "kv_pexpire", "key": "forever", "milliseconds": 60000,
+             "condition": "gt"},
+            {"op": "kv_pttl", "key": "forever"},
+            {"op": "kv_expireat", "key": "big", "seconds": future},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 8 op(s), 6 audited, 2 not audited.", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 2: kv_expireat 'forever' — deletes a key that never "
+            "expires",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_pexpireat 'soon' — deletes a string of 1 bytes "
+            "that expires in 1d 3h",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_expireat 'soon' — no-op, the condition was not "
+            "met",
+            safe,
+        )
+        self.assertIn(
+            "op 3: kv_pexpire 'ghost' — no-op, the key does not exist",
+            safe,
+        )
+        self.assertIn(
+            "op 5: kv_pexpire 'forever' — no-op, the condition was "
+            "not met",
+            safe,
+        )
+        self.assertIn(
+            "op 7: kv_expireat 'big' — sets a string of 2000 bytes "
+            "that currently has no expiry to expire at %d (in " % future,
+            safe,
+        )
+        not_audited = text.split("Not audited (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 4: kv_expire condition must be one of nx, xx, gt, lt: "
+            "'zz'",
+            not_audited,
+        )
+        self.assertIn("op 6: kv_pttl is a read, not a write", not_audited)
+
     def test_prompts_get_write_safety_bit_tools(self):
         self._call("tools/call", 1, {
             "name": "kv_set", "arguments": {"key": "bits", "value": "foobar"},
@@ -27409,6 +27808,189 @@ class LiveCinderMigrationTests(unittest.TestCase):
             text.split("Safe (")[1].split("\n\n")[0],
         )
         self.assertIn("op 2: kv_httl is a read, not a write", text)
+
+    def test_live_expireat_family(self):
+        """kv_expireat / kv_pexpireat and the NX / XX / GT / LT
+        conditions on kv_expire / kv_pexpire against a real
+        cinder (conditions shipped in cinder 0.91.0, absolute
+        times in 0.92.0): the 1 / 0 replies, NX / XX / GT / LT
+        against a key with and without an expiry, a future
+        absolute time in seconds and milliseconds, a past
+        absolute time deleting the key at once (unless the
+        condition does not apply), a key whose TTL passes
+        disappearing on read, WRONGTYPE-free operation on a
+        container key, the tools queueing in one MULTI/EXEC
+        transaction, and the write-safety audit classifying the
+        expire family as writes."""
+        self.assertEqual(
+            self._tool("kv_set", {"key": "eat:k", "value": "v"}),
+            "OK")
+        # NX sets only a key with no expiry; XX only one that
+        # already has one.
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "eat:k", "seconds": 100,
+                                     "condition": "nx"}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "eat:k", "seconds": 300,
+                                     "condition": "nx"}),
+            0)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "eat:k", "seconds": 300,
+                                     "condition": "xx"}),
+            1)
+        # GT only moves later, LT sooner — and a key with no
+        # expiry counts as never expiring, so GT never applies
+        # to it and LT always does.
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "eat:k", "seconds": 50,
+                                     "condition": "gt"}),
+            0)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "eat:k", "seconds": 400,
+                                     "condition": "gt"}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "eat:k", "seconds": 100,
+                                     "condition": "lt"}),
+            1)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "eat:perm", "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "eat:perm", "seconds": 100,
+                                     "condition": "gt"}),
+            0)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "eat:perm", "seconds": 100,
+                                     "condition": "lt"}),
+            1)
+        # The same conditions in milliseconds.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "eat:m", "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_pexpire", {"key": "eat:m",
+                                      "milliseconds": 60000,
+                                      "condition": "NX"}),
+            1)
+        self.assertEqual(
+            self._tool("kv_pexpire", {"key": "eat:m",
+                                      "milliseconds": 1000,
+                                      "condition": "GT"}),
+            0)
+        # Absolute times: a future EXPIREAT, a future PEXPIREAT
+        # in milliseconds, and a past EXPIREAT that deletes at
+        # once — unless the condition does not apply.
+        future = int(time.time()) + 3600
+        self.assertEqual(
+            self._tool("kv_expireat", {"key": "eat:k",
+                                       "seconds": future}),
+            1)
+        ttl_k = self._tool("kv_ttl", {"key": "eat:k"})
+        self.assertGreater(ttl_k, 3590)
+        self.assertLessEqual(ttl_k, 3600)
+        future_ms = int(time.time() * 1000) + 3600000
+        self.assertEqual(
+            self._tool("kv_pexpireat", {"key": "eat:m",
+                                        "milliseconds": future_ms}),
+            1)
+        ms_m = self._tool("kv_pttl", {"key": "eat:m"})
+        self.assertGreater(ms_m, 3599000)
+        self.assertLessEqual(ms_m, 3600000)
+        self.assertEqual(
+            self._tool("kv_expireat", {"key": "eat:k",
+                                       "seconds": int(time.time()) - 10}),
+            1)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "eat:k"}),
+            0)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "eat:kept", "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_expireat", {"key": "eat:kept",
+                                       "seconds": int(time.time()) - 10,
+                                       "condition": "gt"}),
+            0)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "eat:kept"}),
+            1)
+        # A key whose TTL passes is gone on the next read, and
+        # EXPIREAT works on a container key.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "eat:e", "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_pexpire", {"key": "eat:e",
+                                      "milliseconds": 200}),
+            1)
+        time.sleep(0.35)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "eat:e"}),
+            0)
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "eat:list",
+                                   "elements": ["a"]}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expireat", {"key": "eat:list",
+                                       "seconds": future}),
+            1)
+        list_ttl = self._tool("kv_ttl", {"key": "eat:list"})
+        self.assertGreater(list_ttl, 3590)
+        self.assertLessEqual(list_ttl, 3600)
+        # Bad arguments fail as invalid params.
+        for name, arguments in (
+                ("kv_expireat",
+                 {"key": "eat:kept", "seconds": future,
+                  "condition": "zz"}),
+                ("kv_expireat",
+                 {"key": "eat:kept", "seconds": "soon"}),
+                ("kv_pexpireat",
+                 {"key": "eat:kept", "milliseconds": 3.5})):
+            reply = self._call("tools/call", 99, {
+                "name": name, "arguments": arguments})
+            self.assertIn("error", reply, arguments)
+        # The tools queue in one MULTI/EXEC transaction.
+        summary = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_set", "key": "eat:tx", "value": "v"},
+            {"op": "kv_expireat", "key": "eat:tx",
+             "seconds": future, "condition": "nx"},
+            {"op": "kv_ttl", "key": "eat:tx"},
+        ]})
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], "OK")
+        self.assertEqual(summary["results"][1]["result"], 1)
+        self.assertGreater(summary["results"][2]["result"], 0)
+        # The write-safety audit classifies the expire family as
+        # writes: a past EXPIREAT on a never-expiring key is
+        # risky, setting an expiry is safe, and the TTL reads
+        # are not audited.
+        text = self._call("prompts/get", 98, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps([
+                {"op": "kv_expireat", "key": "eat:kept",
+                 "seconds": int(time.time()) - 10},
+                {"op": "kv_expireat", "key": "eat:kept",
+                 "seconds": future},
+                {"op": "kv_ttl", "key": "eat:kept"},
+            ])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 3 op(s), 2 audited, 1 not audited.", text)
+        self.assertIn(
+            "op 0: kv_expireat 'eat:kept' — deletes a key that "
+            "never expires",
+            text.split("Risky (")[1].split("\n\n")[0],
+        )
+        self.assertIn(
+            "op 1: kv_expireat 'eat:kept' — sets a string of 1 "
+            "bytes that currently has no expiry to expire at %d (in "
+            % future,
+            text.split("Safe (")[1].split("\n\n")[0],
+        )
+        self.assertIn("op 2: kv_ttl is a read, not a write", text)
 
     def test_live_stream_tools(self):
         """kv_xadd / kv_xrange / kv_xlen / kv_xread against a real cinder
