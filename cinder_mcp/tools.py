@@ -836,15 +836,17 @@ TOOLS = [
     },
     {
         "name": "kv_xtrim",
-        "description": "Trim a stream down to at most `maxlen` entries: XTRIM key MAXLEN [~] maxlen. Takes `key` as a string and `maxlen` as an integer 0 or more, and returns how many entries were removed from the front — the oldest entries go first, so the newest `maxlen` entries survive. Pass approximate=true to send MAXLEN ~, which trims exactly the same way in cinder (the ~ is accepted but not approximate). A missing key trims nothing and answers 0, and a key that is not a stream fails with WRONGTYPE. Trimming to 0 deletes the key outright, as in Redis, and the trimmed entries stay in the consumer groups' pending lists, so a pending read already skips entries that are no longer in the stream. Only the MAXLEN strategy is implemented in cinder so far: no MINID, KEEPREF, DELREF or ACKED.",
+        "description": "Trim a stream from the front: XTRIM key MAXLEN [~] maxlen [KEEPREF | DELREF | ACKED] or XTRIM key MINID [~] minid [KEEPREF | DELREF | ACKED]. Takes `key` as a string and exactly one of `maxlen` (an integer 0 or more) and `minid` (a stream ID: \"ms-seq\", a bare millisecond, \"-\" or \"+\"): MAXLEN trims down to at most `maxlen` entries, the oldest first, so the newest `maxlen` survive; MINID trims every entry below `minid`, so every remaining entry has an ID at or above it. Pass approximate=true to send `~` before the threshold, which trims exactly the same way in cinder (the ~ is accepted but not approximate). Pass `ref` as \"keepref\", \"delref\" or \"acked\" (keepref is the default) to say what happens to entries still pending in a consumer group: keepref leaves them in the pending lists, delref drops them from every pending list as they go, acked trims only entries no group still holds pending and stops at the first pending one. Returns how many entries were removed. A missing key trims nothing and answers 0, and a key that is not a stream fails with WRONGTYPE. Trimming to 0 entries, or past the top ID with MINID, deletes the key outright, as in Redis.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "key": {"type": "string"},
                 "maxlen": {"type": "integer"},
+                "minid": {"type": "string"},
                 "approximate": {"type": "boolean"},
+                "ref": {"type": "string"},
             },
-            "required": ["key", "maxlen"],
+            "required": ["key"],
         },
     },
     {
@@ -2822,13 +2824,23 @@ def _op_argv(name, args):
         key, group = _xinfo_consumers_args(args)
         return ["XINFO", "CONSUMERS", key, group]
     if name == "kv_xtrim":
-        # XTRIM key MAXLEN [~] maxlen — the "~" is accepted by
-        # cinder and trims exactly the same way, as in XADD.
-        key, maxlen, approximate = _xtrim_args(args)
-        cmd = ["XTRIM", key, "MAXLEN"]
+        # XTRIM key MAXLEN [~] maxlen [KEEPREF | DELREF | ACKED]
+        # or XTRIM key MINID [~] minid [KEEPREF | DELREF | ACKED]
+        # — the "~" is accepted by cinder and trims exactly the
+        # same way, as in XADD.
+        key, maxlen, minid, approximate, ref = _xtrim_args(args)
+        if minid is not None:
+            cmd = ["XTRIM", key, "MINID"]
+            threshold = minid
+        else:
+            cmd = ["XTRIM", key, "MAXLEN"]
+            threshold = maxlen
         if approximate:
             cmd.append("~")
-        return cmd + [maxlen]
+        cmd.append(threshold)
+        if ref is not None:
+            cmd.append(ref.upper())
+        return cmd
     if name == "kv_zadd":
         return (["ZADD", _require(args, "key")] + _zadd_options(args)
                 + _zadd_member_args(args))
@@ -4522,26 +4534,53 @@ def _xinfo_consumers_args(args):
     return key, group
 
 
+XTRIM_REF_MODES = ("keepref", "delref", "acked")
+
+
 def _xtrim_args(args):
-    """Validate a kv_xtrim call: (key, maxlen, approximate). `key`
-    must be a string; `maxlen` must be an integer 0 or more —
-    cinder answers \"invalid MAXLEN\" for anything else, so a bad
-    one fails here as invalid params instead of as a server error;
-    `approximate` must be a boolean when given."""
+    """Validate a kv_xtrim call: (key, maxlen, minid, approximate,
+    ref). `key` must be a string; exactly one of `maxlen` (an
+    integer 0 or more) and `minid` (a stream ID bound: "-", "+",
+    a bare millisecond, or "ms-seq") must be given — MAXLEN trims
+    to at most that many entries, MINID trims every entry below
+    the ID; `approximate` must be a boolean when given and sends
+    "~" before the threshold; `ref`, when given, must be
+    "keepref", "delref" or "acked" (any case) and says what
+    happens to entries still pending in a consumer group —
+    keepref (the default) leaves them pending, delref drops them
+    from every pending list as they go, acked trims only entries
+    no group still holds pending, stopping at the first pending
+    one. A bad threshold or ref fails here as invalid params
+    instead of as a server error."""
     key = _require(args, "key")
     if not isinstance(key, str):
         raise ValueError("kv_xtrim key must be a string")
-    maxlen = _require(args, "maxlen")
-    if isinstance(maxlen, bool) or not isinstance(maxlen, int):
-        raise ValueError("kv_xtrim maxlen must be an integer")
-    if maxlen < 0:
+    maxlen = args.get("maxlen")
+    minid = args.get("minid")
+    if (maxlen is None) == (minid is None):
         raise ValueError(
-            "kv_xtrim maxlen must be 0 or more, got %d" % maxlen
-        )
+            "kv_xtrim takes exactly one of maxlen and minid")
+    if maxlen is not None:
+        if isinstance(maxlen, bool) or not isinstance(maxlen, int):
+            raise ValueError("kv_xtrim maxlen must be an integer")
+        if maxlen < 0:
+            raise ValueError(
+                "kv_xtrim maxlen must be 0 or more, got %d" % maxlen
+            )
+    else:
+        minid = _stream_bound(minid, "kv_xtrim")
     approximate = args.get("approximate", False)
     if not isinstance(approximate, bool):
         raise ValueError("kv_xtrim approximate must be true or false")
-    return key, maxlen, approximate
+    ref = args.get("ref")
+    if ref is not None:
+        if not isinstance(ref, str):
+            raise ValueError("kv_xtrim ref must be a string")
+        if ref.lower() not in XTRIM_REF_MODES:
+            raise ValueError(
+                "kv_xtrim ref must be keepref, delref or acked")
+        ref = ref.lower()
+    return key, maxlen, minid, approximate, ref
 
 
 def _xinfo_entry(entry):

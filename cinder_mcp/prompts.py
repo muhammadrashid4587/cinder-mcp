@@ -3730,6 +3730,20 @@ def _zremrange_window(start, stop, length):
     return stop - start + 1
 
 
+def _xtrim_ref_note(ref):
+    """The pending-list half of a kv_xtrim audit message: nothing
+    for the default KEEPREF, a note for DELREF (the trimmed entries
+    leave the pending lists) and ACKED (the trim stops at the first
+    entry still pending)."""
+    if ref == "delref":
+        return ("; DELREF drops the trimmed entries from every "
+                "pending list")
+    if ref == "acked":
+        return ("; ACKED trims only entries no group still holds "
+                "pending, stopping at the first pending one")
+    return ""
+
+
 def _audit_write_op(client, op):
     """Audit one write op from a write plan against the live
     keyspace. Returns (verdict, line) where verdict is "safe",
@@ -4913,11 +4927,57 @@ def _audit_write_op(client, op):
             % (key, size, ttl_text, kept)
         )
     if name == "kv_xtrim":
-        _key, maxlen, _approximate = _xtrim_args(op)
+        _key, maxlen, minid, _approximate, ref = _xtrim_args(op)
         if kind != "stream":
             return "risky", (
                 "kv_xtrim %r — would fail with WRONGTYPE: the key "
                 "is a %s of %s" % (key, kind, size)
+            )
+        if minid is not None:
+            # MINID: the audit knows the stream's size but not
+            # its first entry ID, so it cannot tell how many
+            # entries sit below the threshold — a "-" threshold
+            # trims nothing, and a "+" threshold trims the whole
+            # stream, deleting the key. Anything in between may
+            # trim some or all of it.
+            if size_value == 0:
+                return "safe", (
+                    "kv_xtrim %r — no-op, the stream is empty" % key
+                )
+            if minid == "-":
+                return "safe", (
+                    "kv_xtrim %r — no-op, the threshold is the "
+                    "first entry ID" % key
+                )
+            if minid == "+":
+                flags = []
+                if ttl == -1:
+                    flags.append(
+                        "trims away the whole stream, deleting a "
+                        "key that never expires"
+                    )
+                if large:
+                    flags.append(
+                        "trims away a large stream (%s)" % size
+                    )
+                if flags:
+                    return "risky", (
+                        "kv_xtrim %r — %s" % (key, "; ".join(flags))
+                    )
+                return "caution", (
+                    "kv_xtrim %r — trims away the whole stream, "
+                    "deleting the key" % key
+                )
+            if ttl == -1:
+                return "caution", (
+                    "kv_xtrim %r — trims a stream that never expires "
+                    "from %s to entries at or above %s%s"
+                    % (key, size, minid, _xtrim_ref_note(ref))
+                )
+            return "safe", (
+                "kv_xtrim %r — trims a stream of %s that %s to "
+                "entries at or above %s%s"
+                % (key, size, ttl_text, minid, _xtrim_ref_note(ref))
             )
         if maxlen >= size_value:
             # The stream already holds at most maxlen entries:
@@ -4947,11 +5007,12 @@ def _audit_write_op(client, op):
         if ttl == -1:
             return "caution", (
                 "kv_xtrim %r — trims a stream that never expires from "
-                "%s to %d entries" % (key, size, maxlen)
+                "%s to %d entries%s"
+                % (key, size, maxlen, _xtrim_ref_note(ref))
             )
         return "safe", (
-            "kv_xtrim %r — trims a stream of %s that %s to %d entries"
-            % (key, size, ttl_text, maxlen)
+            "kv_xtrim %r — trims a stream of %s that %s to %d entries%s"
+            % (key, size, ttl_text, maxlen, _xtrim_ref_note(ref))
         )
     if name in ("kv_zpopmin", "kv_zpopmax"):
         count = op.get("count", 1)
