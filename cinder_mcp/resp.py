@@ -17,6 +17,11 @@ class ConnectionError(Exception):
     """The server could not be reached or the connection broke."""
 
 
+class TransactionAbortedError(RespError):
+    """EXEC answered a nil array: a watched key changed between
+    WATCH and EXEC, so the transaction never ran."""
+
+
 def encode_command(*args):
     """Encode a command as a RESP array of bulk strings."""
     parts = ["*%d\r\n" % len(args)]
@@ -56,16 +61,21 @@ class RespClient:
         finally:
             sock.close()
 
-    def transaction(self, commands):
+    def transaction(self, commands, watch=None):
         """Run several commands as one MULTI/EXEC transaction on a
         single connection and return the EXEC array, one reply per
         command, in order. A command that fails at EXEC time comes
         back as a RespError instance in its slot instead of raising,
         like real Redis: the rest of the transaction still ran. A
         queue-time failure (a command cinder refuses to queue) sends
-        DISCARD and raises, so nothing runs. An EXEC that returns a
-        nil array — a lost WATCH race, which this method never sets
-        up — also raises. `commands` is a list of argv lists."""
+        DISCARD and raises, so nothing runs. With `watch` — a list
+        of key names — WATCH is sent first, on this same connection,
+        and an EXEC that returns a nil array — a watched key changed
+        between WATCH and EXEC — raises TransactionAbortedError
+        instead of returning anything, so the caller can tell an
+        abort apart from a queue-time failure: nothing ran. The
+        watch is cleared by EXEC or DISCARD either way, and by the
+        socket closing when anything raises here."""
         try:
             sock = socket.create_connection(
                 (self.host, self.port), timeout=self.timeout
@@ -77,6 +87,9 @@ class RespClient:
             ) from exc
         reader = sock.makefile("rb")
         try:
+            if watch:
+                if self._send_command(sock, reader, "WATCH", *watch) != "OK":
+                    raise RespError("WATCH was not accepted")
             if self._send_command(sock, reader, "MULTI") != "OK":
                 raise RespError("MULTI was not accepted")
             for argv in commands:
@@ -99,7 +112,9 @@ class RespClient:
                     )
             results = self._send_command(sock, reader, "EXEC")
             if results is None:
-                raise RespError("transaction aborted (nil EXEC reply)")
+                raise TransactionAbortedError(
+                    "transaction aborted (nil EXEC reply: a watched "
+                    "key changed)")
             if not isinstance(results, list):
                 raise ConnectionError(
                     "EXEC returned an unexpected reply: %r" % (results,)

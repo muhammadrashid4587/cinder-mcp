@@ -7,7 +7,7 @@ fragments, as the MCP spec requires for tools/list.
 import hashlib
 import math
 
-from .resp import RespError
+from .resp import RespError, TransactionAbortedError
 from .scan import (
     DEFAULT_SCAN_BATCH_SIZE,
     hscan_batch,
@@ -1680,11 +1680,13 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem or kv_sismember plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem or kv_sismember plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "atomic": {"type": "boolean"},
+                "watch": {"type": "array",
+                          "items": {"type": "string"}},
                 "ops": {
                     "type": "array",
                     "items": {
@@ -1841,6 +1843,10 @@ BATCHABLE_TOOLS = {
 
 MAX_BATCH_OPS = 100
 
+# The most keys one atomic kv_batch may watch; a wider watch list
+# fails as invalid params instead of sending a huge WATCH.
+MAX_WATCH_KEYS = 1000
+
 
 def _call_batch(client, args):
     """Run several kv ops in order and return one summary.
@@ -1853,7 +1859,13 @@ def _call_batch(client, args):
     Batch-level problems (ops missing, not a list, empty, over the
     cap) raise ValueError and fail the whole call. With
     atomic=true the ops run as one MULTI/EXEC transaction instead;
-    see _call_batch_atomic."""
+    see _call_batch_atomic. With atomic=true and watch=[...] the
+    transaction is watched first: it runs only if none of the
+    watched keys changed since the watch was set, and an abort
+    answers with "aborted": true and every op recorded as failed
+    without running. A watch needs atomic=true — a plain batch runs
+    each op on its own connection, so there is no connection to
+    watch on — and a watch list must hold at least one key name."""
     ops = args.get("ops")
     if not isinstance(ops, list):
         raise ValueError("kv_batch requires ops to be a list")
@@ -1866,8 +1878,23 @@ def _call_batch(client, args):
     atomic = args.get("atomic", False)
     if not isinstance(atomic, bool):
         raise ValueError("kv_batch atomic must be true or false")
+    watch = args.get("watch")
+    if watch is not None:
+        if not atomic:
+            raise ValueError("kv_batch watch needs atomic=true")
+        if not isinstance(watch, list) or not watch:
+            raise ValueError(
+                "kv_batch watch needs a list of at least one key")
+        if len(watch) > MAX_WATCH_KEYS:
+            raise ValueError(
+                "kv_batch watches at most %d keys, got %d"
+                % (MAX_WATCH_KEYS, len(watch)))
+        for key in watch:
+            if not isinstance(key, str):
+                raise ValueError(
+                    "kv_batch watch keys must be strings")
     if atomic:
-        return _call_batch_atomic(client, ops)
+        return _call_batch_atomic(client, ops, watch)
     results = []
     ok_count = 0
     for op in ops:
@@ -1943,7 +1970,7 @@ ATOMIC_BATCHABLE_TOOLS = {
 }
 
 
-def _call_batch_atomic(client, ops):
+def _call_batch_atomic(client, ops, watch=None):
     """Run the ops as one MULTI/EXEC transaction and return the same
     summary shape as the plain batch, with "atomic": true.
 
@@ -1954,7 +1981,12 @@ def _call_batch_atomic(client, ops):
     with no other client interleaved; an op that fails at EXEC time
     (INCR on a non-integer, EXPIRE with a bad time) is recorded in
     place as an error while the rest still run, exactly as cinder's
-    EXEC reports it."""
+    EXEC reports it. With `watch` the transaction is watched first:
+    WATCH runs on the transaction's connection, so if any watched
+    key was created, modified, deleted, expired, or created and
+    deleted again between the watch and EXEC, EXEC answers nil and
+    the whole batch aborts — nothing runs, and the summary carries
+    "aborted": true with every op recorded as failed."""
     argv_list = []
     for op in ops:
         if not isinstance(op, dict) or not isinstance(op.get("op"), str):
@@ -1980,7 +2012,22 @@ def _call_batch_atomic(client, ops):
         # GET, then one length command per container type), combined
         # from their EXEC replies below.
         argv_list.extend(_op_argvs(op_name, op))
-    replies = client.transaction(argv_list)
+    try:
+        replies = client.transaction(argv_list, watch=watch)
+    except TransactionAbortedError as exc:
+        # A watched key changed, so EXEC answered nil and nothing
+        # ran: every op is recorded as failed, in place, and the
+        # summary names the abort so the caller can retry.
+        return {
+            "results": [
+                {"op": op["op"], "ok": False, "error": str(exc)}
+                for op in ops
+            ],
+            "ok": 0,
+            "failed": len(ops),
+            "atomic": True,
+            "aborted": True,
+        }
     results = []
     ok_count = 0
     # Replies are consumed in order; most ops take one reply, but

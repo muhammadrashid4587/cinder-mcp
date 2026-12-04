@@ -4,7 +4,7 @@ The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
-ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD)
+ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
 Keys in the fake store may also hold a list, set, dict, or sorted-set
@@ -286,12 +286,56 @@ def _geo_distance_m(lon1, lat1, lon2, lat2):
     return 2.0 * _GEO_EARTH_RADIUS * math.asin(math.sqrt(a))
 
 
+def _fake_value_fp(value):
+    """A canonical fingerprint of one stored value, so two
+    snapshots of the keyspace differ exactly when the value
+    changed: container contents in a sorted order, stream entries
+    and consumer-group state included."""
+    if isinstance(value, str):
+        return ("str", value)
+    if isinstance(value, list):
+        return ("list", tuple(value))
+    if isinstance(value, set):
+        return ("set", tuple(sorted(value)))
+    if isinstance(value, dict):
+        return ("hash", tuple(sorted(value.items())))
+    if isinstance(value, ZSet):
+        return ("zset", tuple(sorted(value.members.items())))
+    if isinstance(value, HLL):
+        return ("hll", tuple(sorted(value.elements)))
+    if isinstance(value, Stream):
+        groups = tuple(sorted(
+            (name,
+             grp["cursor"],
+             grp["entries_read"],
+             tuple(sorted(
+                 (eid, tuple(pel)) for eid, pel in grp["pel"].items())),
+             tuple(grp["consumers"]),
+             tuple(sorted(
+                 (c, tuple(v)) for c, v in grp["seen"].items())))
+            for name, grp in value.groups.items()))
+        return ("stream",
+                tuple(value.entries),
+                value.top_ms, value.top_seq,
+                value.entries_added, value.max_deleted,
+                groups)
+    return ("other", repr(value))
+
+
 class FakeCinder(threading.Thread):
     """A minimal RESP server on an ephemeral port, speaking cinder's subset."""
 
     def __init__(self):
         super().__init__(daemon=True)
         self.store = {}  # key -> (value, expires_at or None)
+        # Key versions for WATCH: key -> the version it last changed
+        # at, bumped by a global counter. A deleted key leaves its
+        # version behind in _tombstones, so a create-plus-delete
+        # round trip still reads as a change, as in real cinder
+        # (which remembers the last 1024 deleted keys).
+        self._key_versions = {}
+        self._tombstones = {}
+        self._version = 0
         # Every command name the fake receives, in order — tests
         # assert on it when the number of commands a tool sends
         # matters (a tool that used to send two commands and now
@@ -365,6 +409,79 @@ class FakeCinder(threading.Thread):
         for item in flat:
             out += self._bulk(item)
         return out
+
+    def _fingerprint(self):
+        """One fingerprint per key: the stored value, its expiry,
+        and its hash-field expiries, each in a canonical form, so
+        two snapshots differ exactly when the keyspace changed."""
+        out = {}
+        for key, (value, expires) in self.store.items():
+            out[key] = (
+                _fake_value_fp(value),
+                expires,
+                tuple(sorted(self.hexpires.get(key, {}).items())),
+            )
+        return out
+
+    def _bump(self, key):
+        """Give `key` a fresh version, clearing any tombstone: the
+        key exists again, so its version is live, not remembered."""
+        self._version += 1
+        self._key_versions[key] = self._version
+        self._tombstones.pop(key, None)
+
+    def _note_changes(self, before, after):
+        """Record what changed between two keyspace snapshots: a
+        key whose fingerprint moved gets a new version, and a key
+        that vanished leaves a tombstone version behind, so a later
+        WATCH on it still sees the deletion."""
+        for key, fp in after.items():
+            if before.get(key) != fp:
+                self._bump(key)
+        for key in before:
+            if key not in after:
+                self._version += 1
+                self._tombstones[key] = self._version
+                self._key_versions.pop(key, None)
+
+    def _current_version(self, key):
+        """The version a WATCH on `key` records right now: the live
+        version when the key exists, the tombstone when it was
+        deleted, 0 when it never existed."""
+        if key in self.store:
+            return self._key_versions.get(key, 0)
+        return self._tombstones.get(key, 0)
+
+    def _dispatch_tracked(self, cmd):
+        """Dispatch one command and record what it changed, so
+        WATCH versions track real changes. A SET-family or counter
+        write (SET, MSET, SETEX, GETSET, APPEND, INCR, DECR,
+        INCRBY, DECRBY) bumps its keys even when the value comes
+        back the same — cinder counts those as changes, verified
+        live, while a no-op container write (an SADD of a member
+        already present, an HSET of the value the field already
+        holds, an INCRBY of 0 on a hash or sorted set) leaves the
+        fingerprint alone and bumps nothing. A failed command
+        bumps nothing: it changed nothing."""
+        before = self._fingerprint()
+        reply = self._dispatch(cmd)
+        if not reply.startswith("-"):
+            name = cmd[0].upper()
+            if name in ("SETEX", "GETSET", "APPEND", "INCR",
+                        "DECR", "INCRBY", "DECRBY"):
+                self._bump(cmd[1])
+            elif name == "SET":
+                # A SET that answers +OK wrote; an NX refusal or an
+                # XX miss answers nil and wrote nothing, so it
+                # bumps nothing, as in real cinder.
+                if reply == "+OK\r\n":
+                    self._bump(cmd[1])
+            elif name == "MSET":
+                if reply == "+OK\r\n":
+                    for key in cmd[1::2]:
+                        self._bump(key)
+        self._note_changes(before, self._fingerprint())
+        return reply
 
     def _get(self, key):
         entry = self.store.get(key)
@@ -557,6 +674,9 @@ class FakeCinder(threading.Thread):
         f = conn.makefile("rb")
         in_multi = False
         queue = []
+        # Keys this connection watches, key -> the version each had
+        # when WATCH ran; EXEC aborts when any of them moved.
+        watched = {}
         try:
             while True:
                 try:
@@ -568,7 +688,32 @@ class FakeCinder(threading.Thread):
                     continue
                 name = cmd[0].upper()
                 self.commands.append(name)
-                if name == "MULTI":
+                if name == "WATCH":
+                    if in_multi:
+                        self._reply(
+                            conn,
+                            "-ERR WATCH inside MULTI is not allowed\r\n")
+                    elif len(cmd) < 2:
+                        self._reply(
+                            conn,
+                            "-ERR wrong number of arguments for "
+                            "'watch' command\r\n")
+                    else:
+                        for key in cmd[1:]:
+                            watched[key] = self._current_version(key)
+                        self._reply(conn, "+OK\r\n")
+                elif name == "UNWATCH":
+                    if in_multi:
+                        # UNWATCH inside MULTI queues and runs at
+                        # EXEC, as in real cinder; EXEC clears the
+                        # watch either way, so the queued command
+                        # only answers OK.
+                        queue.append(cmd)
+                        self._reply(conn, "+QUEUED\r\n")
+                    else:
+                        watched.clear()
+                        self._reply(conn, "+OK\r\n")
+                elif name == "MULTI":
                     if in_multi:
                         self._reply(conn, "-ERR MULTI calls can not be nested\r\n")
                     else:
@@ -581,6 +726,7 @@ class FakeCinder(threading.Thread):
                     else:
                         in_multi = False
                         queue = []
+                        watched.clear()
                         self._reply(conn, "+OK\r\n")
                 elif name == "EXEC":
                     if not in_multi:
@@ -588,10 +734,20 @@ class FakeCinder(threading.Thread):
                     else:
                         in_multi = False
                         queued, queue = queue, []
-                        out = "*%d\r\n" % len(queued) + "".join(
-                            self._dispatch(c) for c in queued
+                        dirty = any(
+                            self._current_version(key) != version
+                            for key, version in watched.items()
                         )
-                        self._reply(conn, out)
+                        watched.clear()
+                        if dirty:
+                            # A watched key changed: the transaction
+                            # never runs, as in real cinder.
+                            self._reply(conn, "*-1\r\n")
+                        else:
+                            out = "*%d\r\n" % len(queued) + "".join(
+                                self._dispatch_tracked(c) for c in queued
+                            )
+                            self._reply(conn, out)
                 elif in_multi:
                     if name in ("XREAD", "XREADGROUP") and _xread_has_block(cmd):
                         # Cinder refuses a BLOCK inside MULTI at
@@ -605,7 +761,7 @@ class FakeCinder(threading.Thread):
                         queue.append(cmd)
                         self._reply(conn, "+QUEUED\r\n")
                 else:
-                    self._reply(conn, self._dispatch(cmd))
+                    self._reply(conn, self._dispatch_tracked(cmd))
         finally:
             conn.close()
 
@@ -786,6 +942,13 @@ class FakeCinder(threading.Thread):
         args = cmd[1:]
         if name == "PING":
             return "+PONG\r\n"
+        elif name == "UNWATCH":
+            # Only reached for an UNWATCH queued inside MULTI: the
+            # connection's watch set is cleared by EXEC either way,
+            # so the queued command only answers OK. A standalone
+            # UNWATCH never reaches _dispatch — _handle clears the
+            # watch set itself.
+            return "+OK\r\n"
         elif name == "SET" and len(args) >= 2:
             key, value = args[0], args[1]
             expires = None
@@ -4530,6 +4693,86 @@ class FakeCinder(threading.Thread):
         return value
 
 
+def _watch_interference(client, act):
+    """Wrap a RespClient's _send_command so `act` — a zero-argument
+    callable using a second client — runs once, right after the
+    client sends WATCH and before it sends MULTI: the other
+    client's change lands inside the WATCH-to-EXEC window, so the
+    transaction aborts deterministically instead of depending on a
+    race. Returns a restore callable."""
+    original = client._send_command
+    done = []
+
+    def wrapped(sock, reader, *args):
+        reply = original(sock, reader, *args)
+        if args and args[0] == "WATCH" and not done:
+            done.append(True)
+            act()
+        return reply
+
+    client._send_command = wrapped
+    return lambda: setattr(client, "_send_command", original)
+
+
+class _RawResp:
+    """A minimal RESP client on one socket, for driving WATCH by
+    hand: RespClient opens a fresh socket per command, so it cannot
+    hold a watch across calls."""
+
+    def __init__(self, port):
+        self.sock = socket.create_connection(
+            ("127.0.0.1", port), timeout=5)
+        self.buf = b""
+
+    def _readline(self):
+        while b"\r\n" not in self.buf:
+            data = self.sock.recv(65536)
+            if not data:
+                raise EOFError
+            self.buf += data
+        line, self.buf = self.buf.split(b"\r\n", 1)
+        return line
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            data = self.sock.recv(65536)
+            if not data:
+                raise EOFError
+            self.buf += data
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def cmd(self, *args):
+        payload = ("*%d\r\n" % len(args)) + "".join(
+            "$%d\r\n%s\r\n" % (len(str(a).encode()), a) for a in args)
+        self.sock.sendall(payload.encode())
+        return self._parse()
+
+    def _parse(self):
+        line = self._readline()
+        kind, rest = line[:1], line[1:]
+        if kind == b"+":
+            return rest.decode()
+        if kind == b"-":
+            return ("ERR", rest.decode())
+        if kind == b":":
+            return int(rest)
+        if kind == b"$":
+            n = int(rest)
+            if n == -1:
+                return None
+            return self._read(n + 2)[:n].decode()
+        if kind == b"*":
+            n = int(rest)
+            if n == -1:
+                return None
+            return [self._parse() for _ in range(n)]
+        raise ValueError("bad RESP prefix %r" % kind)
+
+    def close(self):
+        self.sock.close()
+
+
 class McpTests(unittest.TestCase):
     def setUp(self):
         self.fake = FakeCinder()
@@ -4782,6 +5025,203 @@ class McpTests(unittest.TestCase):
         })
         self.assertIn("error", bad)
         self.assertEqual(bad["error"]["code"], -32602)
+
+    def test_batch_watch_commits_when_untouched(self):
+        # Seed the key, then a watched atomic batch runs: WATCH,
+        # MULTI, the ops, EXEC, in that order on one connection.
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "w:count", "value": "10"},
+        })
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {
+                "atomic": True, "watch": ["w:count"],
+                "ops": [
+                    {"op": "kv_incr", "key": "w:count", "by": 5},
+                    {"op": "kv_get", "key": "w:count"},
+                ],
+            },
+        })
+        summary = json.loads(reply["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertNotIn("aborted", summary)
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(
+            [r["result"] for r in summary["results"]], [15, "15"])
+        self.assertEqual(self.fake.commands,
+                         ["WATCH", "MULTI", "INCRBY", "GET", "EXEC"])
+
+    def test_batch_watch_aborts_when_key_changes(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "w:count", "value": "10"},
+        })
+        other = RespClient("127.0.0.1", self.fake.port)
+        restore = _watch_interference(
+            self.server.client,
+            lambda: other.command("SET", "w:count", "99"))
+        try:
+            reply = self._call("tools/call", 2, {
+                "name": "kv_batch",
+                "arguments": {
+                    "atomic": True, "watch": ["w:count"],
+                    "ops": [
+                        {"op": "kv_incr", "key": "w:count", "by": 5},
+                        {"op": "kv_get", "key": "w:count"},
+                    ],
+                },
+            })
+        finally:
+            restore()
+        summary = json.loads(reply["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertTrue(summary["aborted"])
+        self.assertEqual(summary["ok"], 0)
+        self.assertEqual(summary["failed"], 2)
+        self.assertTrue(all(
+            "aborted" in r["error"] for r in summary["results"]))
+        # The increment never ran: the other client's value stands.
+        got = self._call("tools/call", 3, {
+            "name": "kv_get", "arguments": {"key": "w:count"},
+        })
+        self.assertEqual(got["result"]["content"][0]["text"], "99")
+        self.assertEqual(self.fake.commands,
+                         ["SET", "WATCH", "SET", "MULTI", "INCRBY",
+                          "GET", "EXEC", "GET"])
+
+    def test_batch_watch_aborts_on_create_plus_delete(self):
+        # Watching a missing key, then another client creates and
+        # deletes it again: the tombstone version still aborts, as
+        # in real cinder.
+        other = RespClient("127.0.0.1", self.fake.port)
+
+        def round_trip():
+            other.command("SET", "w:gone", "x")
+            other.command("DEL", "w:gone")
+
+        restore = _watch_interference(self.server.client, round_trip)
+        try:
+            reply = self._call("tools/call", 1, {
+                "name": "kv_batch",
+                "arguments": {
+                    "atomic": True, "watch": ["w:gone"],
+                    "ops": [
+                        {"op": "kv_set", "key": "w:gone2",
+                         "value": "z"},
+                    ],
+                },
+            })
+        finally:
+            restore()
+        summary = json.loads(reply["result"]["content"][0]["text"])
+        self.assertTrue(summary["aborted"])
+        self.assertEqual(summary["failed"], 1)
+        got = self._call("tools/call", 2, {
+            "name": "kv_get", "arguments": {"key": "w:gone2"},
+        })
+        self.assertEqual(got["result"]["content"][0]["text"], "null")
+
+    def test_batch_watch_noop_write_does_not_abort(self):
+        # A no-op write — adding a member that is already in the
+        # set — leaves the watched key's version alone, so the
+        # transaction commits.
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "w:set", "members": ["m"]},
+        })
+        other = RespClient("127.0.0.1", self.fake.port)
+        restore = _watch_interference(
+            self.server.client,
+            lambda: other.command("SADD", "w:set", "m"))
+        try:
+            reply = self._call("tools/call", 2, {
+                "name": "kv_batch",
+                "arguments": {
+                    "atomic": True, "watch": ["w:set"],
+                    "ops": [{"op": "kv_scard", "key": "w:set"}],
+                },
+            })
+        finally:
+            restore()
+        summary = json.loads(reply["result"]["content"][0]["text"])
+        self.assertNotIn("aborted", summary)
+        self.assertEqual(summary["ok"], 1)
+        self.assertEqual(summary["results"][0]["result"], 1)
+
+    def test_batch_watch_rejects_bad_arguments(self):
+        bad = [
+            # A watch needs an atomic batch: a plain batch runs
+            # each op on its own connection, so there is nothing
+            # to watch on.
+            {"watch": ["k"], "ops": [
+                {"op": "kv_get", "key": "k"}]},
+            {"atomic": True, "watch": [], "ops": [
+                {"op": "kv_get", "key": "k"}]},
+            {"atomic": True, "watch": "k", "ops": [
+                {"op": "kv_get", "key": "k"}]},
+            {"atomic": True, "watch": [1], "ops": [
+                {"op": "kv_get", "key": "k"}]},
+            {"atomic": True, "watch": ["k"] * 1001, "ops": [
+                {"op": "kv_get", "key": "k"}]},
+            {"atomic": "yes", "watch": ["k"], "ops": [
+                {"op": "kv_get", "key": "k"}]},
+        ]
+        for arguments in bad:
+            reply = self._call("tools/call", 1, {
+                "name": "kv_batch", "arguments": arguments,
+            })
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32602, arguments)
+
+    def test_fake_watch_protocol(self):
+        # WATCH and UNWATCH by hand on raw sockets: the argument
+        # errors, WATCH inside MULTI, a queued UNWATCH, a nil EXEC
+        # on a dirty watch, and DISCARD clearing the watch set.
+        a = _RawResp(self.fake.port)
+        b = _RawResp(self.fake.port)
+        try:
+            self.assertEqual(a.cmd("WATCH"),
+                             ("ERR", "ERR wrong number of arguments "
+                              "for 'watch' command"))
+            self.assertEqual(a.cmd("WATCH", "p:k"), "OK")
+            self.assertEqual(a.cmd("MULTI"), "OK")
+            self.assertEqual(a.cmd("WATCH", "p:k"),
+                             ("ERR", "ERR WATCH inside MULTI is not "
+                              "allowed"))
+            self.assertEqual(a.cmd("UNWATCH"), "QUEUED")
+            self.assertEqual(a.cmd("SET", "p:k", "v1"), "QUEUED")
+            self.assertEqual(a.cmd("EXEC"), ["OK", "OK"])
+            self.assertEqual(a.cmd("GET", "p:k"), "v1")
+            # A dirty watch aborts with a nil array.
+            self.assertEqual(a.cmd("WATCH", "p:k"), "OK")
+            self.assertEqual(b.cmd("SET", "p:k", "v2"), "OK")
+            self.assertEqual(a.cmd("MULTI"), "OK")
+            self.assertEqual(a.cmd("SET", "p:k", "v3"), "QUEUED")
+            self.assertIsNone(a.cmd("EXEC"))
+            self.assertEqual(a.cmd("GET", "p:k"), "v2")
+            # DISCARD clears the watch set, so a later change does
+            # not abort the next transaction.
+            self.assertEqual(a.cmd("WATCH", "p:k"), "OK")
+            self.assertEqual(a.cmd("MULTI"), "OK")
+            self.assertEqual(a.cmd("DISCARD"), "OK")
+            self.assertEqual(b.cmd("SET", "p:k", "v4"), "OK")
+            self.assertEqual(a.cmd("MULTI"), "OK")
+            self.assertEqual(a.cmd("SET", "p:k", "v5"), "QUEUED")
+            self.assertEqual(a.cmd("EXEC"), ["OK"])
+            self.assertEqual(a.cmd("GET", "p:k"), "v5")
+            # UNWATCH clears the watch set too.
+            self.assertEqual(a.cmd("WATCH", "p:k"), "OK")
+            self.assertEqual(a.cmd("UNWATCH"), "OK")
+            self.assertEqual(b.cmd("SET", "p:k", "v6"), "OK")
+            self.assertEqual(a.cmd("MULTI"), "OK")
+            self.assertEqual(a.cmd("SET", "p:k", "v7"), "QUEUED")
+            self.assertEqual(a.cmd("EXEC"), ["OK"])
+            self.assertEqual(a.cmd("GET", "p:k"), "v7")
+        finally:
+            a.close()
+            b.close()
 
     def test_tools_call_batch_set_get_incr(self):
         reply = self._call("tools/call", 1, {
@@ -27308,6 +27748,75 @@ class LiveCinderMigrationTests(unittest.TestCase):
             "for new entries",
             text.split("Safe (")[1].split("\n\n")[0],
         )
+
+    def test_live_batch_watch(self):
+        # WATCH on an atomic kv_batch against real cinder: a clean
+        # watch commits, a change between WATCH and EXEC aborts
+        # without running anything, a create-plus-delete round trip
+        # on a watched missing key aborts (the 0.88.0 tombstone),
+        # and setting a string to the value it already holds counts
+        # as a change. The interference runs on a second client
+        # right after WATCH, so the race is deterministic.
+        other = RespClient("127.0.0.1", self.PORT)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "w:live", "value": "10"}),
+            "OK")
+        clean = self._tool("kv_batch", {
+            "atomic": True, "watch": ["w:live"],
+            "ops": [{"op": "kv_incr", "key": "w:live", "by": 5},
+                    {"op": "kv_get", "key": "w:live"}],
+        })
+        self.assertTrue(clean["atomic"])
+        self.assertNotIn("aborted", clean)
+        self.assertEqual(
+            [r["result"] for r in clean["results"]], [15, "15"])
+        restore = _watch_interference(
+            self.server.client,
+            lambda: other.command("SET", "w:live", "99"))
+        try:
+            aborted = self._tool("kv_batch", {
+                "atomic": True, "watch": ["w:live"],
+                "ops": [{"op": "kv_incr", "key": "w:live", "by": 5},
+                        {"op": "kv_get", "key": "w:live"}],
+            })
+        finally:
+            restore()
+        self.assertTrue(aborted["aborted"])
+        self.assertEqual(aborted["failed"], 2)
+        self.assertEqual(
+            self._tool("kv_get", {"key": "w:live"}), 99)
+
+        def round_trip():
+            other.command("SET", "w:gone", "x")
+            other.command("DEL", "w:gone")
+
+        restore = _watch_interference(self.server.client, round_trip)
+        try:
+            aborted = self._tool("kv_batch", {
+                "atomic": True, "watch": ["w:gone"],
+                "ops": [{"op": "kv_set", "key": "w:gone2",
+                         "value": "z"}],
+            })
+        finally:
+            restore()
+        self.assertTrue(aborted["aborted"])
+        self.assertIsNone(
+            self._tool("kv_get", {"key": "w:gone2"}))
+        # Setting a string to the value it already holds still
+        # aborts: cinder counts the SET as a change.
+        restore = _watch_interference(
+            self.server.client,
+            lambda: other.command("SET", "w:live", "99"))
+        try:
+            aborted = self._tool("kv_batch", {
+                "atomic": True, "watch": ["w:live"],
+                "ops": [{"op": "kv_incr", "key": "w:live", "by": 1}],
+            })
+        finally:
+            restore()
+        self.assertTrue(aborted["aborted"])
+        self.assertEqual(
+            self._tool("kv_get", {"key": "w:live"}), 99)
 
 
 if __name__ == "__main__":
