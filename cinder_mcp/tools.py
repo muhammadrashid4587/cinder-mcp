@@ -32,7 +32,7 @@ TOOLS = [
     },
     {
         "name": "kv_set",
-        "description": "Set a key to a string value, optionally with a TTL in seconds (ex) or milliseconds (px).",
+        "description": "Set a key to a string value, optionally with a TTL in seconds (ex) or milliseconds (px), and optionally only when the key does not exist yet (nx) or only when it already exists (xx). Returns \"OK\" when the value was set, null when nx or xx rejected the write. nx and xx cannot be combined; either combines with ex or px. Cinder has no GET or KEEPTTL option for SET, so neither is offered.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -40,6 +40,8 @@ TOOLS = [
                 "value": {"type": "string"},
                 "ex": {"type": "integer"},
                 "px": {"type": "integer"},
+                "nx": {"type": "boolean"},
+                "xx": {"type": "boolean"},
             },
             "required": ["key", "value"],
         },
@@ -2534,7 +2536,8 @@ def _op_argv(name, args):
     if name == "kv_get":
         return ["GET", _require(args, "key")]
     if name == "kv_set":
-        cmd = ["SET", _require(args, "key"), _require(args, "value")]
+        cmd = (["SET", _require(args, "key"), _require(args, "value")]
+               + _set_options(args))
         if args.get("ex") is not None:
             cmd += ["EX", args["ex"]]
         if args.get("px") is not None:
@@ -4751,6 +4754,25 @@ def _format_score(score):
     if isinstance(score, float) and score != score:
         raise ValueError("kv_zadd scores must not be NaN")
     return repr(score)
+
+
+def _set_options(args):
+    """The SET option flags for a kv_set call, as argv tokens in
+    cinder's order (NX | XX, before EX | PX). Each flag must be a
+    boolean when present. NX and XX cannot be combined: cinder
+    answers a combined call with nil instead of an error, which
+    would silently do nothing, so the combination fails here as
+    invalid params instead, as kv_zadd does for its flags."""
+    opts = []
+    for name in ("nx", "xx"):
+        value = args.get(name, False)
+        if not isinstance(value, bool):
+            raise ValueError("kv_set %s must be true or false" % name)
+        if value:
+            opts.append(name.upper())
+    if args.get("nx", False) and args.get("xx", False):
+        raise ValueError("kv_set nx and xx cannot be used together")
+    return opts
 
 
 def _zadd_options(args):

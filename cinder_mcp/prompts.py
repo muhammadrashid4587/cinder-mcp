@@ -1422,6 +1422,25 @@ def _getex_option(op):
     return ex, px, persist
 
 
+def _set_audit_flags(op):
+    """The (nx, xx) flags for a kv_set op in a write plan. Each
+    must be a boolean, and the two cannot be combined; anything
+    else raises ValueError, so the caller reports the op as not
+    audited instead of guessing."""
+    nx = op.get("nx", False)
+    xx = op.get("xx", False)
+    for name, value in (("nx", nx), ("xx", xx)):
+        if not isinstance(value, bool):
+            raise ValueError(
+                "kv_set %s must be true or false: %r" % (name, value)
+            )
+    if nx and xx:
+        raise ValueError(
+            "kv_set nx and xx cannot be used together: %r" % (op,)
+        )
+    return nx, xx
+
+
 def _setrange_audit_args(op):
     """The (offset, value) for a kv_setrange op in a write plan,
     validated like the tool's own arguments: the offset must be an
@@ -3928,6 +3947,12 @@ def _audit_write_op(client, op):
         raise ValueError("op is missing a key: %r" % (op,))
     if client.command("EXISTS", key) == 0:
         if name == "kv_set":
+            nx, xx = _set_audit_flags(op)
+            if xx:
+                return "safe", (
+                    "kv_set %r — no-op, xx only sets a key that "
+                    "already exists" % key
+                )
             ttl_arg = op.get("ex", op.get("px"))
             if ttl_arg is not None and not _is_int(ttl_arg):
                 return "risky", (
@@ -4277,6 +4302,12 @@ def _audit_write_op(client, op):
         or (kind != "string" and size_value >= HEALTH_BIG_CONTAINER_ELEMENTS)
     )
     if name == "kv_set":
+        nx, xx = _set_audit_flags(op)
+        if nx:
+            return "safe", (
+                "kv_set %r — no-op, nx only sets a key that does "
+                "not exist yet" % key
+            )
         ttl_arg = op.get("ex", op.get("px"))
         if ttl_arg is not None and not _is_int(ttl_arg):
             return "risky", (
@@ -4295,7 +4326,14 @@ def _audit_write_op(client, op):
         if large:
             flags.append("overwrites a large key (%s)" % size)
         if flags:
+            if xx:
+                flags.append("xx only, so the write goes ahead")
             return "risky", "kv_set %r — %s" % (key, "; ".join(flags))
+        if xx:
+            return "caution", (
+                "kv_set %r — overwrites a %s of %s that %s (xx only)"
+                % (key, kind, size, ttl_text)
+            )
         return "caution", (
             "kv_set %r — overwrites a %s of %s that %s"
             % (key, kind, size, ttl_text)

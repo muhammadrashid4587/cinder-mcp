@@ -789,6 +789,7 @@ class FakeCinder(threading.Thread):
         elif name == "SET" and len(args) >= 2:
             key, value = args[0], args[1]
             expires = None
+            nx = xx = False
             i = 2
             while i < len(args):
                 opt = args[i].upper()
@@ -798,8 +799,19 @@ class FakeCinder(threading.Thread):
                 elif opt == "PX":
                     expires = time.time() + int(args[i + 1]) / 1000.0
                     i += 2
+                elif opt == "NX":
+                    nx = True
+                    i += 1
+                elif opt == "XX":
+                    xx = True
+                    i += 1
                 else:
                     i += 1
+            exists = self._get(key) is not None
+            if nx and exists:
+                return self._bulk(None)
+            if xx and not exists:
+                return self._bulk(None)
             self.store[key] = (value, expires)
             return "+OK\r\n"
         elif name == "MSET" and len(args) >= 2 and len(args) % 2 == 0:
@@ -4643,6 +4655,133 @@ class McpTests(unittest.TestCase):
             "name": "kv_get", "arguments": {"key": "nope"},
         })
         self.assertEqual(missing["result"]["content"][0]["text"], "null")
+
+    def test_kv_set_nx_xx(self):
+        # cinder's SET has taken NX and XX for a long time, but
+        # kv_set only exposed ex/px: NX sets only a key that does
+        # not exist yet, XX only one that already does, and a
+        # rejected write answers null instead of OK.
+        nx_new = self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "nx:one", "value": "a", "nx": True},
+        })
+        self.assertEqual(nx_new["result"]["content"][0]["text"], "OK")
+        nx_again = self._call("tools/call", 2, {
+            "name": "kv_set",
+            "arguments": {"key": "nx:one", "value": "b", "nx": True},
+        })
+        self.assertEqual(nx_again["result"]["content"][0]["text"], "null")
+        self.assertEqual(
+            self._call("tools/call", 3, {
+                "name": "kv_get", "arguments": {"key": "nx:one"},
+            })["result"]["content"][0]["text"], "a")
+        xx_missing = self._call("tools/call", 4, {
+            "name": "kv_set",
+            "arguments": {"key": "nx:two", "value": "a", "xx": True},
+        })
+        self.assertEqual(xx_missing["result"]["content"][0]["text"], "null")
+        xx_set = self._call("tools/call", 5, {
+            "name": "kv_set",
+            "arguments": {"key": "nx:one", "value": "b", "xx": True},
+        })
+        self.assertEqual(xx_set["result"]["content"][0]["text"], "OK")
+        # NX with a TTL combines: the new key expires.
+        nx_ttl = self._call("tools/call", 6, {
+            "name": "kv_set",
+            "arguments": {"key": "nx:ttl", "value": "a", "nx": True,
+                          "ex": 1000},
+        })
+        self.assertEqual(nx_ttl["result"]["content"][0]["text"], "OK")
+        ttl = self._call("tools/call", 7, {
+            "name": "kv_ttl", "arguments": {"key": "nx:ttl"},
+        })
+        self.assertGreater(int(ttl["result"]["content"][0]["text"]), 0)
+        # A container key counts as existing for both flags: NX
+        # refuses it, XX overwrites it with a string.
+        self._call("tools/call", 8, {
+            "name": "kv_lpush",
+            "arguments": {"key": "nx:list", "elements": ["a"]},
+        })
+        nx_list = self._call("tools/call", 9, {
+            "name": "kv_set",
+            "arguments": {"key": "nx:list", "value": "v", "nx": True},
+        })
+        self.assertEqual(nx_list["result"]["content"][0]["text"], "null")
+        xx_list = self._call("tools/call", 10, {
+            "name": "kv_set",
+            "arguments": {"key": "nx:list", "value": "v", "xx": True},
+        })
+        self.assertEqual(xx_list["result"]["content"][0]["text"], "OK")
+        self.assertEqual(
+            self._call("tools/call", 11, {
+                "name": "kv_get", "arguments": {"key": "nx:list"},
+            })["result"]["content"][0]["text"], "v")
+
+    def test_kv_set_nx_xx_rejects_bad_arguments(self):
+        bad = [
+            {"key": "k", "value": "v", "nx": True, "xx": True},
+            {"key": "k", "value": "v", "nx": "yes"},
+            {"key": "k", "value": "v", "xx": 1},
+        ]
+        for arguments in bad:
+            reply = self._call("tools/call", 1, {
+                "name": "kv_set", "arguments": arguments,
+            })
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32602, arguments)
+
+    def test_kv_set_nx_xx_in_plain_and_atomic_batch(self):
+        # The flags travel in the queued SET, plain and atomic,
+        # and the fake's command log proves the atomic batch
+        # queues one SET per op.
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_set", "key": "b:nx", "value": "a",
+                 "nx": True},
+                {"op": "kv_set", "key": "b:nx", "value": "b",
+                 "nx": True},
+                {"op": "kv_set", "key": "b:nx", "value": "c",
+                 "xx": True},
+                {"op": "kv_set", "key": "b:xx", "value": "a",
+                 "xx": True},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(
+            [r["result"] for r in summary["results"]],
+            ["OK", None, "OK", None],
+        )
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "b:ax", "value": "a",
+                 "nx": True},
+                {"op": "kv_set", "key": "b:ax", "value": "b",
+                 "xx": True},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(
+            [r["result"] for r in summary["results"]],
+            ["OK", "OK"],
+        )
+        self.assertEqual(self.fake.commands,
+                         ["MULTI", "SET", "SET", "EXEC"])
+        # A bad combination fails an atomic batch up front.
+        bad = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "b:bad", "value": "a",
+                 "nx": True, "xx": True},
+            ]},
+        })
+        self.assertIn("error", bad)
+        self.assertEqual(bad["error"]["code"], -32602)
 
     def test_tools_call_batch_set_get_incr(self):
         reply = self._call("tools/call", 1, {
@@ -20255,6 +20394,61 @@ class McpTests(unittest.TestCase):
         )
         self.assertIn("kv_batch", text)
         self.assertIn("nothing in this audit changed the keyspace", text)
+
+    def test_prompts_get_write_safety_covers_kv_set_nx_xx(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "ws:kept", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set", "arguments": {
+                "key": "ws:expiring", "value": "v", "ex": 3600},
+        })
+        plan = [
+            {"op": "kv_set", "key": "ws:kept", "value": "new",
+             "nx": True},
+            {"op": "kv_set", "key": "ws:ghost", "value": "new",
+             "xx": True},
+            {"op": "kv_set", "key": "ws:ghost", "value": "new",
+             "nx": True},
+            {"op": "kv_set", "key": "ws:kept", "value": "new",
+             "xx": True},
+            {"op": "kv_set", "key": "ws:expiring", "value": "new",
+             "xx": True},
+            {"op": "kv_set", "key": "ws:kept", "value": "new",
+             "nx": True, "xx": True},
+            {"op": "kv_set", "key": "ws:kept", "value": "new",
+             "nx": "yes"},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 7 op(s), 5 audited, 2 not audited.", text)
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_set 'ws:kept' — no-op, nx only sets a key that "
+            "does not exist yet",
+            safe,
+        )
+        self.assertIn(
+            "op 1: kv_set 'ws:ghost' — no-op, xx only sets a key that "
+            "already exists",
+            safe,
+        )
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_set 'ws:kept' — overwrites a key that never "
+            "expires; xx only, so the write goes ahead",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 2: kv_set 'ws:ghost' — creates a new key with no expiry",
+            caution,
+        )
+        self.assertIn(
+            "op 4: kv_set 'ws:expiring' — overwrites a string of 1 "
+            "bytes that expires in ",
+            caution,
+        )
+        self.assertIn("(xx only)", caution)
 
     def test_prompts_get_write_safety_read_ops_not_audited(self):
         plan = [
