@@ -4415,6 +4415,173 @@ class FakeCinder(threading.Thread):
                 for item in flat:
                     reply += self._bulk(item)
             return reply
+        elif name == "XDEL":
+            # XDEL key id [id ...]: delete entries by ID,
+            # answering how many were deleted. IDs parse as
+            # XRANGE bounds ("-" the first ID, "+" the last, a
+            # bare ms the first sequence of that millisecond,
+            # "ms-seq" exact); ">" is not a stream ID. A repeated
+            # ID counts once, an ID not in the stream counts for
+            # nothing, and a missing key deletes nothing. Deleted
+            # entries stay in the groups' pending lists, as in
+            # real cinder, and the highest ID deleted becomes the
+            # stream's max-deleted-entry-id. Deleting the last
+            # entry leaves an empty stream behind — the key
+            # survives, with its top ID and groups intact.
+            if len(args) < 2:
+                return ("-ERR wrong number of arguments for 'xdel' "
+                        "command\r\n")
+            key = args[0]
+            bounds = []
+            for id_text in args[1:]:
+                bound = _stream_parse_bound(id_text, False)
+                if bound is None:
+                    return ("-ERR Invalid stream ID specified as stream "
+                            "command argument\r\n")
+                bounds.append(bound)
+            value = self._get(key)
+            if value is None:
+                return ":0\r\n"
+            if not isinstance(value, Stream):
+                return ("-WRONGTYPE Operation against a key holding "
+                        "the wrong kind of value\r\n")
+            deleted = 0
+            for bound in bounds:
+                for i, (ms, seq, _pairs) in enumerate(value.entries):
+                    if (ms, seq) == bound:
+                        if bound > value.max_deleted:
+                            value.max_deleted = bound
+                        del value.entries[i]
+                        deleted += 1
+                        break
+            return ":%d\r\n" % deleted
+        elif name == "XAUTOCLAIM":
+            # XAUTOCLAIM key group consumer min-idle-time start
+            # [COUNT count] [JUSTID]: sweep a group's pending list
+            # from `start`, claiming for this consumer the entries
+            # idle strictly longer than min-idle-time — up to
+            # COUNT of them (default 100, at most COUNT * 10
+            # pending entries examined) — and dropping pending
+            # entries whose stream entry is gone. The reply is
+            # [next-start, claimed, deleted]: claimed in XRANGE
+            # form (or only the IDs with JUSTID, which also
+            # leaves their delivery counts alone), deleted the
+            # dropped pending IDs, and next-start the first
+            # pending entry the sweep did not reach, or 0-0 at
+            # the end of the PEL. A claimed entry moves to this
+            # consumer, its delivery time set to now and its
+            # delivery count bumped (or left alone under JUSTID).
+            # The consumer joins the group only when at least one
+            # entry is claimed.
+            if len(args) < 5:
+                return ("-ERR wrong number of arguments for "
+                        "'xautoclaim' command\r\n")
+            key, group, consumer = args[0], args[1], args[2]
+            try:
+                min_idle = int(args[3])
+            except ValueError:
+                return "-ERR Invalid min-idle-time\r\n"
+            if min_idle < 0:
+                return "-ERR Invalid min-idle-time\r\n"
+            start = _stream_parse_bound(args[4], False)
+            if start is None:
+                return ("-ERR Invalid stream ID specified as stream "
+                        "command argument\r\n")
+            count = 100
+            justid = False
+            i = 5
+            while i < len(args):
+                opt = args[i].upper()
+                if opt == "COUNT":
+                    if i + 1 >= len(args):
+                        return ("-ERR wrong number of arguments for "
+                                "'xautoclaim' command\r\n")
+                    try:
+                        count = int(args[i + 1])
+                    except ValueError:
+                        return "-ERR COUNT must be a positive integer\r\n"
+                    if count < 1:
+                        return "-ERR COUNT must be a positive integer\r\n"
+                    i += 2
+                elif opt == "JUSTID":
+                    justid = True
+                    i += 1
+                else:
+                    return "-ERR syntax error\r\n"
+            value = self._get(key)
+            if value is not None and not isinstance(value, Stream):
+                return ("-WRONGTYPE Operation against a key holding "
+                        "the wrong kind of value\r\n")
+            grp = value.groups.get(group) if value is not None else None
+            if grp is None:
+                return ("-ERR NOGROUP No such key '%s' or consumer "
+                        "group '%s'\r\n" % (key, group))
+            now_ms = int(time.time() * 1000)
+            # The consumer attempted to interact — XINFO
+            # CONSUMERS reports the time since this as `idle`. A
+            # claim is not a read, so `inactive` (time since the
+            # last successful read) is left alone, as in real
+            # cinder. A consumer that does not exist yet is not
+            # touched: it joins only when at least one entry is
+            # claimed, below.
+            if consumer in grp["seen"]:
+                grp["seen"][consumer][0] = now_ms
+            by_id = {(ms, seq): pairs
+                     for ms, seq, pairs in value.entries}
+            claimed = []
+            deleted = []
+            scanned = 0
+            scan_cap = count * 10
+            next_start = (0, 0)
+            for bound in sorted(grp["pel"]):
+                if bound < start:
+                    continue
+                if scanned >= scan_cap or len(claimed) >= count:
+                    next_start = bound
+                    break
+                scanned += 1
+                pairs = by_id.get(bound)
+                if pairs is None:
+                    deleted.append(bound)
+                    continue
+                # Idle strictly longer than min-idle-time, as in
+                # real cinder: an entry idle exactly that long is
+                # filtered out.
+                if now_ms - grp["pel"][bound][1] <= min_idle:
+                    continue
+                claimed.append((bound[0], bound[1], pairs))
+            for bound in deleted:
+                del grp["pel"][bound]
+            for ms, seq, _pairs in claimed:
+                pel = grp["pel"][(ms, seq)]
+                pel[0] = consumer
+                pel[1] = now_ms
+                if not justid:
+                    pel[2] += 1
+            if claimed and consumer not in grp["consumers"]:
+                grp["consumers"].append(consumer)
+                # A consumer created by a claim starts with its
+                # seen and active times at now, as in real cinder.
+                grp["seen"][consumer] = [now_ms, now_ms]
+            reply = "*3\r\n"
+            reply += self._bulk("%d-%d" % next_start)
+            if justid:
+                reply += "*%d\r\n" % len(claimed)
+                for ms, seq, _pairs in claimed:
+                    reply += self._bulk("%d-%d" % (ms, seq))
+            else:
+                reply += "*%d\r\n" % len(claimed)
+                for ms, seq, pairs in claimed:
+                    reply += "*2\r\n"
+                    reply += self._bulk("%d-%d" % (ms, seq))
+                    flat = [item for pair in pairs for item in pair]
+                    reply += "*%d\r\n" % len(flat)
+                    for item in flat:
+                        reply += self._bulk(item)
+            reply += "*%d\r\n" % len(deleted)
+            for ms, seq in deleted:
+                reply += self._bulk("%d-%d" % (ms, seq))
+            return reply
         elif name == "XINFO":
             # XINFO STREAM key / GROUPS key / CONSUMERS key group /
             # HELP, as in real cinder: STREAM is a flat 14-element
@@ -4884,6 +5051,7 @@ class McpTests(unittest.TestCase):
                     "kv_xadd", "kv_xrange", "kv_xrevrange", "kv_xlen",
                     "kv_xread", "kv_xreadgroup", "kv_xpending",
                     "kv_xgroup_create", "kv_xack", "kv_xclaim",
+                    "kv_xdel", "kv_xautoclaim",
                     "kv_xgroup_setid", "kv_xgroup_destroy",
                     "kv_xgroup_delconsumer", "kv_xgroup_createconsumer",
                     "kv_xinfo_stream", "kv_xinfo_groups",
@@ -10918,6 +11086,20 @@ class McpTests(unittest.TestCase):
         self.assertNotIn("error", reply, arguments)
         return json.loads(reply["result"]["content"][0]["text"])
 
+    def _xdel_result(self, arguments):
+        reply = self._call("tools/call", 1, {
+            "name": "kv_xdel", "arguments": arguments,
+        })
+        self.assertNotIn("error", reply, arguments)
+        return json.loads(reply["result"]["content"][0]["text"])
+
+    def _xautoclaim_result(self, arguments):
+        reply = self._call("tools/call", 1, {
+            "name": "kv_xautoclaim", "arguments": arguments,
+        })
+        self.assertNotIn("error", reply, arguments)
+        return json.loads(reply["result"]["content"][0]["text"])
+
     def _raw(self):
         # A raw RESP client against the fake, for the commands no
         # MCP tool covers yet — XGROUP CREATE to make a group, XGROUP
@@ -12812,6 +12994,441 @@ class McpTests(unittest.TestCase):
         self.assertFalse(summary["results"][5]["ok"])
         self.assertIn("NOGROUP", summary["results"][5]["error"])
 
+    def test_kv_xdel_deletes_entries_by_id(self):
+        # Three entries, then a group from the beginning made with
+        # the tool itself: a ">" read delivers all three, so the
+        # deleted entries stay in the pending list afterwards.
+        for entry_id, fields in (("1000-0", {"name": "alice"}),
+                                 ("1000-1", {"name": "bob"}),
+                                 ("2000-0", {"name": "carol"})):
+            self.assertEqual(
+                self._xadd_result({"key": "xd:s", "id": entry_id,
+                                   "fields": fields}),
+                entry_id)
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "xd:s", "group": "grp", "id": "0"}),
+            "OK")
+        self.assertEqual(
+            self._xreadgroup_result({"group": "grp", "consumer": "c1",
+                                     "streams": {"xd:s": ">"}}),
+            [{"key": "xd:s",
+              "entries": [{"id": "1000-0", "fields": {"name": "alice"}},
+                          {"id": "1000-1", "fields": {"name": "bob"}},
+                          {"id": "2000-0", "fields": {"name": "carol"}}]}])
+        # A missing ID deletes nothing, and a repeated ID counts
+        # once.
+        self.assertEqual(
+            self._xdel_result({"key": "xd:s", "ids": ["9999-0"]}),
+            0)
+        self.assertEqual(
+            self._xdel_result({"key": "xd:s",
+                               "ids": ["1000-1", "1000-1"]}),
+            1)
+        self.assertEqual(
+            self._xdel_result({"key": "xd:s", "ids": ["1000-0"]}),
+            1)
+        self.assertEqual(self._xlen_result({"key": "xd:s"}), 1)
+        # The highest ID deleted is the stream's
+        # max-deleted-entry-id, and the deleted entries stay in
+        # the pending list.
+        self.assertEqual(
+            self._xinfo_stream_result({"key": "xd:s"})[
+                "max_deleted_entry_id"],
+            "1000-1")
+        self.assertEqual(
+            self._xpending_result({"key": "xd:s", "group": "grp"}),
+            {"total": 3, "min_id": "1000-0", "max_id": "2000-0",
+             "consumers": [{"consumer": "c1", "count": 3}]})
+        # A bare millisecond is the first sequence of that
+        # millisecond, and "-" / "+" are the first and last IDs.
+        self.assertEqual(
+            self._xdel_result({"key": "xd:s", "ids": ["2000"]}),
+            1)
+        self.assertEqual(
+            self._xdel_result({"key": "xd:s", "ids": ["-"]}),
+            0)
+        self.assertEqual(
+            self._xdel_result({"key": "xd:s", "ids": ["+"]}),
+            0)
+        # Deleting the last entry leaves an empty stream behind:
+        # the key survives, with its top ID and groups intact —
+        # and an explicit XADD at the old top ID is accepted
+        # again, since cinder only consults the top ID while the
+        # stream is non-empty (verified live against real cinder
+        # 0.94.0: XADD 2000-0 answers 2000-0 after the XDEL).
+        self.assertEqual(self._xlen_result({"key": "xd:s"}), 0)
+        self.assertEqual(
+            self._xrange_result({"key": "xd:s"}),
+            [])
+        self.assertEqual(
+            self._xinfo_stream_result({"key": "xd:s"})["length"], 0)
+        self.assertEqual(
+            self._xinfo_stream_result({"key": "xd:s"})["groups"], 1)
+        self.assertEqual(
+            self._xadd_result({"key": "xd:s", "id": "2000-0",
+                               "fields": {"name": "dan"}}),
+            "2000-0")
+        self.assertEqual(
+            self._xadd_result({"key": "xd:s", "id": "2000-1",
+                               "fields": {"name": "erin"}}),
+            "2000-1")
+        # A missing key deletes nothing and answers 0, and a
+        # non-stream key fails with WRONGTYPE, as a server error.
+        self.assertEqual(
+            self._xdel_result({"key": "xd:ghost", "ids": ["1-0"]}),
+            0)
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "xd:plain", "value": "v"},
+        })
+        reply = self._call("tools/call", 1, {
+            "name": "kv_xdel",
+            "arguments": {"key": "xd:plain", "ids": ["1-0"]},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+        self.assertIn("WRONGTYPE", reply["error"]["message"])
+
+    def test_kv_xdel_rejects_bad_arguments(self):
+        self.assertEqual(
+            self._xadd_result({"key": "xdr:s", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        base = {"key": "xdr:s", "ids": ["1-0"]}
+        bad = [{}, {"key": "xdr:s"}, {"ids": ["1-0"]},
+               {"key": 1, "ids": ["1-0"]},
+               dict(base, ids=[]),
+               dict(base, ids="1-0"),
+               dict(base, ids=[1]),
+               dict(base, ids=["abc"]),
+               dict(base, ids=["7-"]),
+               dict(base, ids=[">"]),
+               dict(base, ids=["1-0"] * 1001)]
+        for arguments in bad:
+            reply = self._call("tools/call", 1, {
+                "name": "kv_xdel", "arguments": arguments,
+            })
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32602, arguments)
+
+    def test_kv_xdel_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_xadd", "key": "xdb1", "id": "1-0",
+                 "fields": {"v": "a"}},
+                {"op": "kv_xadd", "key": "xdb1", "id": "2-0",
+                 "fields": {"v": "b"}},
+                {"op": "kv_xgroup_create", "key": "xdb1",
+                 "group": "grp", "id": "0"},
+                {"op": "kv_xreadgroup", "group": "grp",
+                 "consumer": "c1", "streams": {"xdb1": ">"}},
+                {"op": "kv_xdel", "key": "xdb1", "ids": ["1-0"]},
+                {"op": "kv_xlen", "key": "xdb1"},
+                {"op": "kv_xpending", "key": "xdb1", "group": "grp"},
+                {"op": "kv_xdel", "key": "xdb1",
+                 "ids": ["1-0", "2-0"]},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 8)
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual(summary["results"][4]["result"], 1)
+        self.assertEqual(summary["results"][5]["result"], 1)
+        self.assertEqual(summary["results"][6]["result"], {
+            "total": 2, "min_id": "1-0", "max_id": "2-0",
+            "consumers": [{"consumer": "c1", "count": 2}]})
+        self.assertEqual(summary["results"][7]["result"], 1)
+        # The atomic batch queues the delete and runs it at EXEC,
+        # and an EXEC-time WRONGTYPE is recorded in place.
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_xadd", "key": "xdb2", "id": "5-0",
+                 "fields": {"v": "x"}},
+                {"op": "kv_set", "key": "xdb2:plain", "value": "v"},
+                {"op": "kv_xdel", "key": "xdb2", "ids": ["5-0"]},
+                {"op": "kv_xdel", "key": "xdb2:plain",
+                 "ids": ["5-0"]},
+                {"op": "kv_xlen", "key": "xdb2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["results"][2]["result"], 1)
+        self.assertFalse(summary["results"][3]["ok"])
+        self.assertIn("WRONGTYPE", summary["results"][3]["error"])
+        self.assertEqual(summary["results"][4]["result"], 0)
+
+    def test_kv_xautoclaim_sweeps_a_group_pending_list(self):
+        # Three entries, then a group from the beginning: a ">"
+        # read delivers all three to c1, and a sweep after a short
+        # sleep claims them all for c2.
+        for entry_id, fields in (("1000-0", {"name": "alice"}),
+                                 ("1000-1", {"name": "bob"}),
+                                 ("2000-0", {"name": "carol"})):
+            self.assertEqual(
+                self._xadd_result({"key": "xa:s", "id": entry_id,
+                                   "fields": fields}),
+                entry_id)
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "xa:s", "group": "grp", "id": "0"}),
+            "OK")
+        self.assertEqual(
+            self._xreadgroup_result({"group": "grp", "consumer": "c1",
+                                     "streams": {"xa:s": ">"}}),
+            [{"key": "xa:s",
+              "entries": [{"id": "1000-0", "fields": {"name": "alice"}},
+                          {"id": "1000-1", "fields": {"name": "bob"}},
+                          {"id": "2000-0", "fields": {"name": "carol"}}]}])
+        time.sleep(0.05)
+        self.assertEqual(
+            self._xautoclaim_result({"key": "xa:s", "group": "grp",
+                                     "consumer": "c2",
+                                     "min_idle_ms": 0}),
+            {"next_start": "0-0",
+             "claimed": [{"id": "1000-0", "fields": {"name": "alice"}},
+                         {"id": "1000-1", "fields": {"name": "bob"}},
+                         {"id": "2000-0", "fields": {"name": "carol"}}],
+             "deleted": []})
+        self.assertEqual(
+            self._xpending_result({"key": "xa:s", "group": "grp"}),
+            {"total": 3, "min_id": "1000-0", "max_id": "2000-0",
+             "consumers": [{"consumer": "c2", "count": 3}]})
+        extended = self._xpending_result(
+            {"key": "xa:s", "group": "grp", "start": "-",
+             "end": "+", "count": 10})
+        self.assertEqual(
+            [(e["id"], e["consumer"], e["deliveries"]) for e in extended],
+            [("1000-0", "c2", 2), ("1000-1", "c2", 2),
+             ("2000-0", "c2", 2)])
+        # An entry claimed a moment ago is not idle enough for a
+        # 60-second minimum, so the sweep answers no claims and
+        # changes nothing.
+        self.assertEqual(
+            self._xautoclaim_result({"key": "xa:s", "group": "grp",
+                                     "consumer": "c3",
+                                     "min_idle_ms": 60000}),
+            {"next_start": "0-0", "claimed": [], "deleted": []})
+        # IDLE ages one entry's delivery time, so JUSTID claims
+        # only it — and leaves its delivery count alone.
+        self.assertEqual(
+            self._xclaim_result({"key": "xa:s", "group": "grp",
+                                 "consumer": "c1", "min_idle_ms": 0,
+                                 "ids": ["1000-0"], "idle_ms": 5000}),
+            [{"id": "1000-0", "fields": {"name": "alice"}}])
+        self.assertEqual(
+            self._xautoclaim_result({"key": "xa:s", "group": "grp",
+                                     "consumer": "c3",
+                                     "min_idle_ms": 1000,
+                                     "justid": True}),
+            {"next_start": "0-0", "claimed": ["1000-0"],
+             "deleted": []})
+        extended = self._xpending_result(
+            {"key": "xa:s", "group": "grp", "start": "-",
+             "end": "+", "count": 10})
+        self.assertEqual(
+            {e["id"]: e["deliveries"] for e in extended}["1000-0"], 3)
+        # COUNT 1 claims one entry and names the next start, and
+        # continuing from it claims the rest.
+        self.assertEqual(
+            self._xclaim_result({"key": "xa:s", "group": "grp",
+                                 "consumer": "c1", "min_idle_ms": 0,
+                                 "ids": ["1000-1", "2000-0"],
+                                 "idle_ms": 5000}),
+            [{"id": "1000-1", "fields": {"name": "bob"}},
+             {"id": "2000-0", "fields": {"name": "carol"}}])
+        self.assertEqual(
+            self._xautoclaim_result({"key": "xa:s", "group": "grp",
+                                     "consumer": "c3",
+                                     "min_idle_ms": 1000,
+                                     "count": 1}),
+            {"next_start": "2000-0",
+             "claimed": [{"id": "1000-1", "fields": {"name": "bob"}}],
+             "deleted": []})
+        self.assertEqual(
+            self._xautoclaim_result({"key": "xa:s", "group": "grp",
+                                     "consumer": "c3",
+                                     "min_idle_ms": 1000,
+                                     "start": "2000-0"}),
+            {"next_start": "0-0",
+             "claimed": [{"id": "2000-0", "fields": {"name": "carol"}}],
+             "deleted": []})
+        # A pending entry whose stream entry was XDELed is
+        # reported as deleted and dropped from the pending list.
+        self.assertEqual(
+            self._xadd_result({"key": "xa:s", "id": "3000-0",
+                               "fields": {"name": "dan"}}),
+            "3000-0")
+        self.assertEqual(
+            self._xreadgroup_result({"group": "grp", "consumer": "c1",
+                                     "streams": {"xa:s": ">"}}),
+            [{"key": "xa:s",
+              "entries": [{"id": "3000-0", "fields": {"name": "dan"}}]}])
+        self.assertEqual(
+            self._xdel_result({"key": "xa:s", "ids": ["3000-0"]}),
+            1)
+        self.assertEqual(
+            self._xautoclaim_result({"key": "xa:s", "group": "grp",
+                                     "consumer": "c3",
+                                     "min_idle_ms": 0,
+                                     "start": "3000-0"}),
+            {"next_start": "0-0", "claimed": [],
+             "deleted": ["3000-0"]})
+        self.assertEqual(
+            self._xpending_result({"key": "xa:s", "group": "grp"}),
+            {"total": 3, "min_id": "1000-0", "max_id": "2000-0",
+             "consumers": [{"consumer": "c3", "count": 3}]})
+        # A missing key or group fails with NOGROUP, and a
+        # non-stream key with WRONGTYPE, as server errors.
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "xa:plain", "value": "v"},
+        })
+        for name, arguments, marker in (
+                ("kv_xautoclaim",
+                 {"key": "xa:ghost", "group": "grp", "consumer": "c2",
+                  "min_idle_ms": 0},
+                 "NOGROUP"),
+                ("kv_xautoclaim",
+                 {"key": "xa:s", "group": "nope", "consumer": "c2",
+                  "min_idle_ms": 0},
+                 "NOGROUP"),
+                ("kv_xautoclaim",
+                 {"key": "xa:plain", "group": "grp", "consumer": "c2",
+                  "min_idle_ms": 0},
+                 "WRONGTYPE")):
+            reply = self._call("tools/call", 1, {
+                "name": name, "arguments": arguments,
+            })
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32000, arguments)
+            self.assertIn(marker, reply["error"]["message"], arguments)
+
+    def test_kv_xautoclaim_rejects_bad_arguments(self):
+        self.assertEqual(
+            self._xadd_result({"key": "xar:s", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "xar:s", "group": "grp", "id": "0"}),
+            "OK")
+        base = {"key": "xar:s", "group": "grp", "consumer": "c2",
+                "min_idle_ms": 0}
+        bad = [{}, {"key": "xar:s"}, {"group": "grp"},
+               {"consumer": "c2"}, {"min_idle_ms": 0},
+               {"key": 1, "group": "grp", "consumer": "c2",
+                "min_idle_ms": 0},
+               {"key": "xar:s", "group": 1, "consumer": "c2",
+                "min_idle_ms": 0},
+               {"key": "xar:s", "group": "grp", "consumer": 1,
+                "min_idle_ms": 0},
+               dict(base, min_idle_ms="0"),
+               dict(base, min_idle_ms=True),
+               dict(base, min_idle_ms=-1),
+               dict(base, start=1),
+               dict(base, start="abc"),
+               dict(base, start="7-"),
+               dict(base, start=">"),
+               dict(base, start="1-2-3"),
+               dict(base, start="18446744073709551616"),
+               dict(base, count="1"),
+               dict(base, count=True),
+               dict(base, count=0),
+               dict(base, count=-1),
+               dict(base, count=1001),
+               dict(base, justid=1),
+               dict(base, justid="yes")]
+        for arguments in bad:
+            reply = self._call("tools/call", 1, {
+                "name": "kv_xautoclaim", "arguments": arguments,
+            })
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32602, arguments)
+
+    def test_kv_xautoclaim_in_plain_and_atomic_batch(self):
+        # The claim ages one entry's delivery time, so the sweep
+        # that follows it has something idle enough to claim.
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_xadd", "key": "xab1", "id": "1-0",
+                 "fields": {"v": "a"}},
+                {"op": "kv_xadd", "key": "xab1", "id": "2-0",
+                 "fields": {"v": "b"}},
+                {"op": "kv_xgroup_create", "key": "xab1",
+                 "group": "grp", "id": "0"},
+                {"op": "kv_xreadgroup", "group": "grp",
+                 "consumer": "c1", "streams": {"xab1": ">"}},
+                {"op": "kv_xclaim", "key": "xab1", "group": "grp",
+                 "consumer": "c2", "min_idle_ms": 0,
+                 "ids": ["1-0"], "idle_ms": 5000},
+                {"op": "kv_xautoclaim", "key": "xab1", "group": "grp",
+                 "consumer": "c3", "min_idle_ms": 1000},
+                {"op": "kv_xautoclaim", "key": "xab1", "group": "grp",
+                 "consumer": "c3", "min_idle_ms": 1000,
+                 "justid": True},
+                {"op": "kv_xpending", "key": "xab1", "group": "grp"},
+                {"op": "kv_xautoclaim", "key": "xab1", "group": "nope",
+                 "consumer": "c3", "min_idle_ms": 0},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 8)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["results"][5]["result"], {
+            "next_start": "0-0",
+            "claimed": [{"id": "1-0", "fields": {"v": "a"}}],
+            "deleted": []})
+        self.assertEqual(summary["results"][6]["result"], {
+            "next_start": "0-0", "claimed": [], "deleted": []})
+        self.assertEqual(summary["results"][7]["result"], {
+            "total": 2, "min_id": "1-0", "max_id": "2-0",
+            "consumers": [{"consumer": "c1", "count": 1},
+                          {"consumer": "c3", "count": 1}]})
+        self.assertFalse(summary["results"][8]["ok"])
+        self.assertIn("NOGROUP", summary["results"][8]["error"])
+        # The atomic batch queues the sweep and runs it at EXEC,
+        # and the NOGROUP sweep is recorded in place.
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_xadd", "key": "xab2", "id": "5-0",
+                 "fields": {"v": "x"}},
+                {"op": "kv_xgroup_create", "key": "xab2",
+                 "group": "grp", "id": "0"},
+                {"op": "kv_xreadgroup", "group": "grp",
+                 "consumer": "c1", "streams": {"xab2": ">"}},
+                {"op": "kv_xclaim", "key": "xab2", "group": "grp",
+                 "consumer": "c2", "min_idle_ms": 0,
+                 "ids": ["5-0"], "idle_ms": 5000},
+                {"op": "kv_xautoclaim", "key": "xab2", "group": "grp",
+                 "consumer": "c3", "min_idle_ms": 1000},
+                {"op": "kv_xautoclaim", "key": "xab2", "group": "grp",
+                 "consumer": "c3", "min_idle_ms": 1000,
+                 "justid": True},
+                {"op": "kv_xautoclaim", "key": "xab2", "group": "nope",
+                 "consumer": "c3", "min_idle_ms": 0},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 6)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["results"][4]["result"], {
+            "next_start": "0-0",
+            "claimed": [{"id": "5-0", "fields": {"v": "x"}}],
+            "deleted": []})
+        self.assertEqual(summary["results"][5]["result"], {
+            "next_start": "0-0", "claimed": [], "deleted": []})
+        self.assertFalse(summary["results"][6]["ok"])
+        self.assertIn("NOGROUP", summary["results"][6]["error"])
+
     def test_kv_xgroup_setid_moves_the_group_cursor(self):
         # Three entries, then a group from the beginning made with
         # the tool itself: a ">" read delivers all three, and a
@@ -14465,6 +15082,197 @@ class McpTests(unittest.TestCase):
             "op 6: kv_xclaim — no-op, none of the 1 id can be "
             "claimed by consumer 'c2' in group 'grp' on stream "
             "'ws:c'",
+            safe,
+        )
+
+    def test_prompts_get_write_safety_covers_xdel(self):
+        self.assertEqual(
+            self._xadd_result({"key": "ws:d", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        self.assertEqual(
+            self._xadd_result({"key": "ws:d", "id": "2-0",
+                               "fields": {"v": "b"}}),
+            "2-0")
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "ws:d", "group": "grp", "id": "0"}),
+            "OK")
+        self.assertEqual(
+            self._xreadgroup_result({"group": "grp", "consumer": "c1",
+                                     "streams": {"ws:d": ">"}}),
+            [{"key": "ws:d",
+              "entries": [{"id": "1-0", "fields": {"v": "a"}},
+                          {"id": "2-0", "fields": {"v": "b"}}]}])
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "ws:plain", "value": "v"},
+        })
+        plan = [
+            {"op": "kv_xdel", "key": "ws:d", "ids": ["1-0"]},
+            {"op": "kv_xdel", "key": "ws:d", "ids": ["9-0"]},
+            {"op": "kv_xdel", "key": "ws:d",
+             "ids": ["1-0", "2-0"]},
+            {"op": "kv_xdel", "key": "ws:missing", "ids": ["1-0"]},
+            {"op": "kv_xdel", "key": "ws:plain", "ids": ["1-0"]},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 5 op(s), 5 audited, 0 not audited.", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 2: kv_xdel — deletes every entry of a stream of 2 "
+            "elements that never expires, leaving an empty stream "
+            "behind; the deleted entries stay in the consumer "
+            "groups' pending lists",
+            risky,
+        )
+        self.assertIn(
+            "op 4: kv_xdel — 'ws:plain' would fail with WRONGTYPE: "
+            "the key is a string of 1 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_xdel — deletes 1 entry of a stream of 2 "
+            "elements that never expires; the deleted entries stay "
+            "in the consumer groups' pending lists",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_xdel — no-op, none of the 1 id are in stream "
+            "'ws:d'",
+            safe,
+        )
+        self.assertIn(
+            "op 3: kv_xdel — no-op, the key does not exist",
+            safe,
+        )
+
+    def test_prompts_get_write_safety_covers_xautoclaim(self):
+        self.assertEqual(
+            self._xadd_result({"key": "ws:a", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        self.assertEqual(
+            self._xadd_result({"key": "ws:a", "id": "2-0",
+                               "fields": {"v": "b"}}),
+            "2-0")
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "ws:a", "group": "grp", "id": "0"}),
+            "OK")
+        self.assertEqual(
+            self._xreadgroup_result({"group": "grp", "consumer": "c1",
+                                     "streams": {"ws:a": ">"}}),
+            [{"key": "ws:a",
+              "entries": [{"id": "1-0", "fields": {"v": "a"}},
+                          {"id": "2-0", "fields": {"v": "b"}}]}])
+        # Age both deliveries, so a sweep with a 1-second minimum
+        # claims them and one with a 60-second minimum does not.
+        self.assertEqual(
+            self._xclaim_result({"key": "ws:a", "group": "grp",
+                                 "consumer": "c1", "min_idle_ms": 0,
+                                 "ids": ["1-0", "2-0"],
+                                 "idle_ms": 5000}),
+            [{"id": "1-0", "fields": {"v": "a"}},
+             {"id": "2-0", "fields": {"v": "b"}}])
+        # A second stream with one entry XDELed out from under
+        # its pending list, so the sweep drops it as deleted.
+        self.assertEqual(
+            self._xadd_result({"key": "ws:ad", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        self.assertEqual(
+            self._xadd_result({"key": "ws:ad", "id": "2-0",
+                               "fields": {"v": "b"}}),
+            "2-0")
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "ws:ad", "group": "grp", "id": "0"}),
+            "OK")
+        self.assertEqual(
+            self._xreadgroup_result({"group": "grp", "consumer": "c1",
+                                     "streams": {"ws:ad": ">"}}),
+            [{"key": "ws:ad",
+              "entries": [{"id": "1-0", "fields": {"v": "a"}},
+                          {"id": "2-0", "fields": {"v": "b"}}]}])
+        self.assertEqual(
+            self._xclaim_result({"key": "ws:ad", "group": "grp",
+                                 "consumer": "c1", "min_idle_ms": 0,
+                                 "ids": ["1-0"], "idle_ms": 5000}),
+            [{"id": "1-0", "fields": {"v": "a"}}])
+        self.assertEqual(
+            self._xdel_result({"key": "ws:ad", "ids": ["2-0"]}),
+            1)
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "ws:plain", "value": "v"},
+        })
+        plan = [
+            {"op": "kv_xautoclaim", "key": "ws:a", "group": "grp",
+             "consumer": "c2", "min_idle_ms": 1000},
+            {"op": "kv_xautoclaim", "key": "ws:a", "group": "grp",
+             "consumer": "c2", "min_idle_ms": 60000},
+            {"op": "kv_xautoclaim", "key": "ws:a", "group": "nope",
+             "consumer": "c2", "min_idle_ms": 0},
+            {"op": "kv_xautoclaim", "key": "ws:ghost", "group": "grp",
+             "consumer": "c2", "min_idle_ms": 0},
+            {"op": "kv_xautoclaim", "key": "ws:plain", "group": "grp",
+             "consumer": "c2", "min_idle_ms": 0},
+            {"op": "kv_xautoclaim", "key": "ws:a", "group": "grp",
+             "consumer": "c2", "min_idle_ms": 1000,
+             "justid": True},
+            {"op": "kv_xautoclaim", "key": "ws:ad", "group": "grp",
+             "consumer": "c2", "min_idle_ms": 1000},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 7 op(s), 7 audited, 0 not audited.", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 2: kv_xautoclaim — 'ws:a' would fail: no such "
+            "consumer group 'nope'",
+            risky,
+        )
+        self.assertIn(
+            "op 3: kv_xautoclaim — 'ws:ghost' would fail: no such "
+            "key or consumer group 'grp'",
+            risky,
+        )
+        self.assertIn(
+            "op 4: kv_xautoclaim — 'ws:plain' would fail with "
+            "WRONGTYPE: the key is a string of 1 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_xautoclaim — claims 2 pending entries for "
+            "consumer 'c2' in group 'grp' on stream 'ws:a' from "
+            "'0-0'; the claimed entries stay pending until XACK, "
+            "on a stream that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 5: kv_xautoclaim — claims 2 pending entries for "
+            "consumer 'c2' in group 'grp' on stream 'ws:a' from "
+            "'0-0'; the claimed entries stay pending until XACK; "
+            "JUSTID leaves the delivery counts alone, on a stream "
+            "that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 6: kv_xautoclaim — claims 1 pending entry for "
+            "consumer 'c2'; drops 1 deleted entry from the "
+            "pending list in group 'grp' on stream 'ws:ad' from "
+            "'0-0'; the claimed entries stay pending until XACK, "
+            "on a stream that never expires",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_xautoclaim — no-op, none of the pending "
+            "entries in consumer group 'grp' on stream 'ws:a' are "
+            "idle enough to claim from '0-0'",
             safe,
         )
 

@@ -810,6 +810,35 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_xdel",
+        "description": "Delete entries from a stream by ID: XDEL key id [id ...]. Takes `key` and `ids` as a list of entry IDs (\"ms-seq\", a bare millisecond for the first sequence of that millisecond, \"-\" for the first ID or \"+\" for the last; \">\" is not a stream ID and fails as invalid params), at least one, at most 1000, and returns how many were deleted — a repeated ID counts once, an ID that is not in the stream counts 0, and a missing key deletes nothing and answers 0. The deleted entries stay in the consumer groups' pending lists, as in Redis, so XPENDING still reports them and a later XAUTOCLAIM sweep reports them as deleted; the highest ID deleted becomes the stream's max-deleted-entry-id, as XINFO STREAM reports it. Deleting the last entry leaves an empty stream behind — the key survives, with its top ID and groups intact, so a later XADD keeps sequencing from the same top ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "ids": {"type": "array"},
+            },
+            "required": ["key", "ids"],
+        },
+    },
+    {
+        "name": "kv_xautoclaim",
+        "description": "Sweep a consumer group's pending list, claiming the entries idle longer than a minimum for another consumer: XAUTOCLAIM key group consumer min-idle-time start [COUNT count] [JUSTID]. Takes `key`, `group` and `consumer` as strings, `min_idle_ms` as the milliseconds an entry must have been idle since its last delivery before it can be claimed (0 claims at once — idle strictly longer than that long, so an entry idle exactly that long is filtered out), and `start` as the stream ID the sweep starts at (\"0-0\" by default — the pending entries with an ID at or above it, in ID order). Returns {\"next_start\": ..., \"claimed\": [...], \"deleted\": [...]}: `claimed` is the claimed entries as [{\"id\": ..., \"fields\": {...}}] in ID order, or only their IDs with `justid: true` (which also leaves their delivery counts alone), `deleted` is the pending entries whose stream entry is gone (trimmed or XDELed), dropped from the pending list as they are found, and `next_start` is the first pending entry the sweep did not reach, or \"0-0\" when it walked to the end of the pending list — pass it back as `start` to continue the scan, and run the scan again from \"0-0\" later to pick up entries that were not idle yet, since entries skipped before the cursor are not revisited by continuing it. `count` takes at most that many claimed entries (1 to 1000; 100 by default — at most COUNT * 10 pending entries are examined, as in Redis, so a call may claim fewer than COUNT when most of what it saw was not idle yet). A claimed entry is moved to this consumer, its delivery time set to now and its delivery count bumped (or left alone under JUSTID), and stays pending until XACK. A missing key or a group that does not exist fails with NOGROUP.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "group": {"type": "string"},
+                "consumer": {"type": "string"},
+                "min_idle_ms": {"type": "integer"},
+                "start": {"type": "string"},
+                "count": {"type": "integer"},
+                "justid": {"type": "boolean"},
+            },
+            "required": ["key", "group", "consumer", "min_idle_ms"],
+        },
+    },
+    {
         "name": "kv_xgroup_setid",
         "description": "Move a consumer group's last-delivered ID: XGROUP SETID key group id [ENTRIESREAD n]. Takes `key` and `group` as strings and `id` as the ID the group moves to (\"$\" by default — the top ID at call time, so the next \">\" read delivers only entries added after it, \"0\" for every entry from the beginning, or an explicit ID like \"ms-seq\"). Returns \"OK\". The next \">\" read delivers the entries after the new ID, and entries already pending stay pending for their consumers — the pending list is untouched. `entries_read` (0 or more, optional) sets the group's entries-read counter at the same time, so the next \">\" read counts from there instead of from the group's old total; omitted, the counter is left alone. A missing key or a group that does not exist fails with NOGROUP, and a key that is not a stream fails with WRONGTYPE.",
         "inputSchema": {
@@ -1728,7 +1757,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem or kv_sismember plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem or kv_sismember plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1866,7 +1895,7 @@ BATCHABLE_TOOLS = {
     "kv_httl", "kv_hpttl", "kv_hpersist",
     "kv_xadd", "kv_xrange", "kv_xrevrange", "kv_xlen", "kv_xread",
     "kv_xreadgroup", "kv_xpending", "kv_xgroup_create", "kv_xack",
-    "kv_xclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
+    "kv_xclaim", "kv_xdel", "kv_xautoclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
     "kv_xgroup_delconsumer", "kv_xgroup_createconsumer",
     "kv_xinfo_stream", "kv_xinfo_groups", "kv_xinfo_consumers",
     "kv_xtrim",
@@ -1994,7 +2023,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_httl", "kv_hpttl", "kv_hpersist",
     "kv_xadd", "kv_xrange", "kv_xrevrange", "kv_xlen", "kv_xread",
     "kv_xreadgroup", "kv_xpending", "kv_xgroup_create", "kv_xack",
-    "kv_xclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
+    "kv_xclaim", "kv_xdel", "kv_xautoclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
     "kv_xgroup_delconsumer", "kv_xgroup_createconsumer",
     "kv_xinfo_stream", "kv_xinfo_groups", "kv_xinfo_consumers",
     "kv_xtrim",
@@ -2338,6 +2367,15 @@ def _call_batch_atomic(client, ops, watch=None):
             # given. An EXEC-time NOGROUP or WRONGTYPE is recorded
             # in place, like any other EXEC-time failure.
             value = _xclaim_result(reply, _xclaim_args(op)[9])
+        elif op_name == "kv_xautoclaim":
+            # XAUTOCLAIM came back as [next-start, claimed,
+            # deleted] inside the transaction — claimed as [[id,
+            # [field, value, ...]], ...], or only the IDs with
+            # JUSTID; shape it like the standalone tool does,
+            # into a next_start / claimed / deleted object. An
+            # EXEC-time NOGROUP or WRONGTYPE is recorded in place,
+            # like any other EXEC-time failure.
+            value = _xautoclaim_result(reply, _xautoclaim_args(op)[6])
         elif op_name in ("kv_zpopmin", "kv_zpopmax"):
             # ZPOPMIN/ZPOPMAX came back as a flat list inside the
             # transaction; shape it like the standalone tool does,
@@ -2932,6 +2970,24 @@ def _op_argv(name, args):
             cmd += ["RETRYCOUNT", retrycount]
         if force:
             cmd.append("FORCE")
+        if justid:
+            cmd.append("JUSTID")
+        return cmd
+    if name == "kv_xdel":
+        # XDEL key id [id ...] — the count of entries deleted.
+        key, ids = _xdel_args(args)
+        return ["XDEL", key] + ids
+    if name == "kv_xautoclaim":
+        # XAUTOCLAIM key group consumer min-idle-time start [COUNT
+        # count] [JUSTID] — COUNT is left out when the caller did
+        # not give one, so cinder's default of 100 applies; JUSTID
+        # answers only the claimed IDs and leaves their delivery
+        # counts alone.
+        (key, group, consumer, min_idle_ms, start, count,
+         justid) = _xautoclaim_args(args)
+        cmd = ["XAUTOCLAIM", key, group, consumer, min_idle_ms, start]
+        if count is not None:
+            cmd += ["COUNT", count]
         if justid:
             cmd.append("JUSTID")
         return cmd
@@ -4638,6 +4694,129 @@ def _call_xclaim(client, args):
      retrycount, force, justid) = _xclaim_args(args)
     reply = client.command(*_op_argv("kv_xclaim", args))
     return _xclaim_result(reply, justid)
+
+
+# The most entry IDs one kv_xdel call deletes; a wider call
+# fails instead of sending a huge delete.
+MAX_XDEL_IDS = 1000
+
+
+def _xdel_args(args):
+    """Validate a kv_xdel call: (key, ids). `key` must be a
+    string. `ids` must be a non-empty list of entry IDs, at most
+    MAX_XDEL_IDS, each validated like kv_xack's — "ms-seq", a
+    bare millisecond (the first sequence of that millisecond),
+    "-" (the first ID) or "+" (the last ID). ">" is not a stream
+    ID, so it fails here as invalid params instead of as a server
+    error, as in Redis."""
+    key = _require(args, "key")
+    if not isinstance(key, str):
+        raise ValueError("kv_xdel key must be a string")
+    ids = args.get("ids")
+    if not isinstance(ids, list) or not ids:
+        raise ValueError("kv_xdel ids must be a non-empty list")
+    if len(ids) > MAX_XDEL_IDS:
+        raise ValueError(
+            "kv_xdel deletes at most %d entries; narrow the list"
+            % MAX_XDEL_IDS
+        )
+    checked = []
+    for id_value in ids:
+        checked.append(_stream_bound(id_value, "kv_xdel"))
+    return key, checked
+
+
+def _call_xdel(client, args):
+    """kv_xdel: delete entries from a stream by ID, answering how
+    many were deleted. A repeated ID counts once, an ID that is
+    not in the stream counts 0, and a missing key deletes nothing
+    and answers 0."""
+    reply = client.command(*_op_argv("kv_xdel", args))
+    return reply
+
+
+# The most entries one kv_xautoclaim call claims; a wider sweep
+# fails instead of asking cinder to build a huge reply.
+MAX_XAUTOCLAIM_COUNT = 1000
+
+
+def _xautoclaim_args(args):
+    """Validate a kv_xautoclaim call: (key, group, consumer,
+    min_idle_ms, start, count, justid). `key`, `group` and
+    `consumer` must be strings. `min_idle_ms` is the
+    milliseconds an entry must have been idle since its last
+    delivery, 0 or more — an entry is claimed only when it has
+    been idle strictly longer than that long. `start` is the
+    stream ID the sweep starts at, "0-0" by default, validated
+    like kv_xrange's bounds — "ms-seq", a bare millisecond for
+    the first sequence of that millisecond, "-" or "+"; ">" is
+    not a stream ID, so it fails here as invalid params instead
+    of as a server error. `count` is the entries claimed, 1 to
+    MAX_XAUTOCLAIM_COUNT when given — omitted, cinder's default
+    of 100 applies. `justid` must be a boolean when given."""
+    key = _require(args, "key")
+    if not isinstance(key, str):
+        raise ValueError("kv_xautoclaim key must be a string")
+    group = _require(args, "group")
+    if not isinstance(group, str):
+        raise ValueError("kv_xautoclaim group must be a string")
+    consumer = _require(args, "consumer")
+    if not isinstance(consumer, str):
+        raise ValueError("kv_xautoclaim consumer must be a string")
+    min_idle_ms = _require(args, "min_idle_ms")
+    if isinstance(min_idle_ms, bool) or not isinstance(min_idle_ms, int):
+        raise ValueError("kv_xautoclaim min_idle_ms must be an integer")
+    if min_idle_ms < 0:
+        raise ValueError(
+            "kv_xautoclaim min_idle_ms must be 0 or more, got %d"
+            % min_idle_ms
+        )
+    start = _stream_bound(args.get("start", "0-0"), "kv_xautoclaim")
+    count = args.get("count")
+    if count is not None:
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise ValueError("kv_xautoclaim count must be an integer")
+        if count < 1 or count > MAX_XAUTOCLAIM_COUNT:
+            raise ValueError(
+                "kv_xautoclaim count must be between 1 and %d, got %d"
+                % (MAX_XAUTOCLAIM_COUNT, count)
+            )
+    justid = args.get("justid", False)
+    if not isinstance(justid, bool):
+        raise ValueError("kv_xautoclaim justid must be true or false")
+    return key, group, consumer, min_idle_ms, start, count, justid
+
+
+def _xautoclaim_result(reply, justid):
+    """Shape an XAUTOCLAIM reply [next-start, claimed, deleted]
+    into {"next_start": ..., "claimed": ..., "deleted": [...]}.
+    The claimed entries become id/fields objects in ID order,
+    like kv_xrange's — or only the IDs with JUSTID — and the
+    deleted pending IDs stay a list of strings. An empty sweep
+    answers next_start "0-0" with both lists empty."""
+    next_start, claimed, deleted = reply
+    if justid:
+        claimed = claimed or []
+    else:
+        claimed = _xrange_result(claimed or [])
+    return {
+        "next_start": next_start,
+        "claimed": claimed,
+        "deleted": deleted or [],
+    }
+
+
+def _call_xautoclaim(client, args):
+    """kv_xautoclaim: sweep a consumer group's pending list from
+    `start`, claiming the entries idle longer than
+    `min_idle_ms` for another consumer, and dropping the pending
+    entries whose stream entry is gone — answering the next
+    start, the claimed entries (or only their IDs with justid),
+    and the deleted IDs."""
+    (key, group, consumer, min_idle_ms, start, count,
+     justid) = _xautoclaim_args(args)
+    reply = client.command(*_op_argv("kv_xautoclaim", args))
+    return _xautoclaim_result(reply, justid)
 
 
 def _xgroup_setid_args(args):
@@ -6746,6 +6925,10 @@ def _call_single(client, name, args):
         return _call_xack(client, args)
     if name == "kv_xclaim":
         return _call_xclaim(client, args)
+    if name == "kv_xdel":
+        return _call_xdel(client, args)
+    if name == "kv_xautoclaim":
+        return _call_xautoclaim(client, args)
     if name == "kv_xgroup_setid":
         return _call_xgroup_setid(client, args)
     if name == "kv_xgroup_destroy":

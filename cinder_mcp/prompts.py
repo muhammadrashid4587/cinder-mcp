@@ -64,7 +64,7 @@ from .resp import RespError
 from .scan import DEFAULT_SCAN_BATCH_SIZE, iter_keys
 from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_XPENDING_ENTRIES,
                     _del_exists_keys_args, _xack_args, _xadd_args,
-                    _xclaim_args,
+                    _xautoclaim_args, _xclaim_args, _xdel_args,
                     _xgroup_create_args, _xgroup_createconsumer_args,
                     _xgroup_delconsumer_args,
                     _xgroup_destroy_args, _xgroup_setid_args,
@@ -159,7 +159,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_lset", "kv_linsert",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
     "kv_xadd", "kv_xreadgroup", "kv_xgroup_create", "kv_xack",
-    "kv_xclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
+    "kv_xclaim", "kv_xdel", "kv_xautoclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
     "kv_xgroup_delconsumer", "kv_xgroup_createconsumer",
     "kv_xtrim",
 )
@@ -324,7 +324,11 @@ PROMPTS = [
             "or deliver new entries into a group's pending list, "
             "XGROUP CREATEs that would fail on a missing key or a "
             "group that already exists, XACKs that would fail on a "
-            "missing key or group, XTRIMs that would fail on a "
+            "missing key or group, XDELs that would delete entries "
+            "of a stream, XCLAIMs that would fail on a missing key "
+            "or group, XAUTOCLAIMs that would fail on a missing key "
+            "or group or move pending entries to another consumer, "
+            "XTRIMs that would fail on a "
             "container or delete a stream outright, "
             "and EXPIREs with "
             "a bad timeout, and give a go/no-go per risky op. Read "
@@ -2262,6 +2266,281 @@ def _audit_xclaim(client, op):
     return "safe", line
 
 
+def _xdel_normalised_id(id_value, top_id):
+    """One kv_xdel id as the stream spells it: "-" is the first
+    ID (0-0), "+" the top ID, a bare millisecond the first
+    sequence of that millisecond; "ms-seq" is already spelled
+    that way."""
+    if id_value == "-":
+        return "0-0"
+    if id_value == "+":
+        return top_id
+    if "-" not in id_value:
+        return "%s-0" % id_value
+    return id_value
+
+
+def _audit_xdel(client, op):
+    """Audit one kv_xdel op: the stream is probed live, and its
+    entries are read with XRANGE so the ids that are actually in
+    the stream are known — deleting them removes the entries but
+    leaves the key behind, even when the stream is emptied, and
+    the deleted entries stay in the consumer groups' pending
+    lists, so XPENDING still reports them and a later XAUTOCLAIM
+    sweep reports them as deleted. A missing key deletes nothing.
+    Returns (verdict, line)."""
+    key, ids = _xdel_args(op)
+    if client.command("EXISTS", key) == 0:
+        return "safe", (
+            "kv_xdel — no-op, the key does not exist"
+        )
+    ttl = client.command("TTL", key)
+    if ttl == -2:
+        # The key expired while auditing; the delete would
+        # answer 0.
+        return "safe", (
+            "kv_xdel — no-op, the key expired while auditing"
+        )
+    try:
+        kind, _size_value, size, _sample = _inspect_key(client, key)
+    except ValueError:
+        # The key expired between the TTL read and the probe.
+        return "safe", (
+            "kv_xdel — no-op, the key expired while auditing"
+        )
+    if kind != "stream":
+        return "risky", (
+            "kv_xdel — %r would fail with WRONGTYPE: the key is a "
+            "%s of %s" % (key, kind, size)
+        )
+    length = client.command("XLEN", key)
+    if length == 0:
+        return "safe", (
+            "kv_xdel — no-op, the stream is empty"
+        )
+    # XRANGE with one entry past the audit's read bound: a wider
+    # stream is still audited, but only its first 1000 entries
+    # are known.
+    entries = client.command(
+        "XRANGE", key, "-", "+", "COUNT", MAX_XPENDING_ENTRIES + 1)
+    entry_ids = {entry[0] for entry in entries}
+    top_id = entries[-1][0] if entries else "0-0"
+    wanted = []
+    for id_value in ids:
+        normalised = _xdel_normalised_id(id_value, top_id)
+        if normalised not in wanted:
+            wanted.append(normalised)
+    deleted = [i for i in wanted if i in entry_ids]
+    missed = [i for i in wanted if i not in entry_ids]
+    if len(entries) > MAX_XPENDING_ENTRIES and missed:
+        # Only the first 1000 entries were read, so an id outside
+        # them may still be in the stream.
+        return "caution", (
+            "kv_xdel — deletes %d %s from stream %r, but only the "
+            "first %d of %d entries were read, so the other %d %s "
+            "may still be deleted"
+            % (len(deleted), "entry" if len(deleted) == 1
+               else "entries", key, MAX_XPENDING_ENTRIES, length,
+               len(missed), "id" if len(missed) == 1 else "ids")
+        )
+    if not deleted:
+        return "safe", (
+            "kv_xdel — no-op, none of the %d %s are in stream %r"
+            % (len(wanted), "id" if len(wanted) == 1 else "ids", key)
+        )
+    pending_note = ("; the deleted entries stay in the consumer "
+                    "groups' pending lists")
+    if len(deleted) == length:
+        # Every entry goes, but the key survives: an empty stream
+        # with its top ID and groups intact.
+        if ttl == -1:
+            return "risky", (
+                "kv_xdel — deletes every entry of a stream of %s "
+                "that never expires, leaving an empty stream behind"
+                "%s" % (size, pending_note)
+            )
+        return "caution", (
+            "kv_xdel — deletes every entry of a stream of %s that "
+            "%s, leaving an empty stream behind%s"
+            % (size, "expires in %s" % _format_ttl(ttl)
+               if ttl != -1 else "never expires", pending_note)
+        )
+    if ttl == -1:
+        line = (
+            "kv_xdel — deletes %d %s of a stream of %s that never "
+            "expires%s"
+            % (len(deleted), "entry" if len(deleted) == 1
+               else "entries", size, pending_note)
+        )
+    else:
+        line = (
+            "kv_xdel — deletes %d %s of a stream of %s that %s%s"
+            % (len(deleted), "entry" if len(deleted) == 1
+               else "entries", size,
+               "expires in %s" % _format_ttl(ttl), pending_note)
+        )
+    if missed:
+        line += ("; %d %s change nothing, since they are not in "
+                 "the stream"
+                 % (len(missed), "id" if len(missed) == 1 else "ids"))
+    if ttl == -1:
+        return "caution", line
+    return "safe", line
+
+
+def _audit_xautoclaim(client, op):
+    """Audit one kv_xautoclaim op: the stream and the group are
+    probed live, the pending list is read with the extended
+    XPENDING form and the stream's entries with XRANGE, so the
+    entries the sweep would claim — idle strictly longer than
+    min-idle-time, from `start` on — and the pending entries
+    whose stream entry is gone are known. A sweep claims at most
+    COUNT entries and examines at most COUNT * 10 pending
+    entries, so the audit simulates the same walk: entries
+    skipped as not idle yet are not revisited by continuing the
+    cursor, and the next start is the first pending entry the
+    sweep did not reach. A claimed entry moves to this consumer
+    and stays pending until XACK; a deleted entry is dropped
+    from the pending list. Returns (verdict, line)."""
+    (key, group, consumer, min_idle_ms, start, count,
+     justid) = _xautoclaim_args(op)
+    if client.command("EXISTS", key) == 0:
+        return "risky", (
+            "kv_xautoclaim — %r would fail: no such key or "
+            "consumer group %r" % (key, group)
+        )
+    ttl = client.command("TTL", key)
+    if ttl == -2:
+        # The key expired while auditing; the sweep would fail.
+        return "risky", (
+            "kv_xautoclaim — %r would fail: no such key or "
+            "consumer group %r" % (key, group)
+        )
+    try:
+        kind, _size_value, size, _sample = _inspect_key(client, key)
+    except ValueError:
+        # The key expired between the TTL read and the probe.
+        return "risky", (
+            "kv_xautoclaim — %r would fail: no such key or "
+            "consumer group %r" % (key, group)
+        )
+    if kind != "stream":
+        return "risky", (
+            "kv_xautoclaim — %r would fail with WRONGTYPE: the "
+            "key is a %s of %s" % (key, kind, size)
+        )
+    try:
+        total = client.command("XPENDING", key, group)[0]
+    except RespError as exc:
+        if "NOGROUP" in str(exc):
+            return "risky", (
+                "kv_xautoclaim — %r would fail: no such consumer "
+                "group %r" % (key, group)
+            )
+        raise
+    if total == 0:
+        return "safe", (
+            "kv_xautoclaim — no-op, nothing is pending in consumer "
+            "group %r on stream %r" % (group, key)
+        )
+    checked = min(total, MAX_XPENDING_ENTRIES)
+    pending = client.command("XPENDING", key, group, "-", "+", checked)
+    # The stream's entries, one past the audit's read bound: a
+    # wider stream is still audited, but only its first 1000
+    # entries are known, so a pending id outside them cannot be
+    # told from a deleted one.
+    entries = client.command(
+        "XRANGE", key, "-", "+", "COUNT", MAX_XPENDING_ENTRIES + 1)
+    entry_ids = {entry[0] for entry in entries}
+    stream_wide = len(entries) > MAX_XPENDING_ENTRIES
+    want = count if count is not None else 100
+    scan_cap = want * 10
+    start_parts = _stream_id_parts(start)
+    claimed = []
+    deleted = []
+    unknown = []
+    scanned = 0
+    next_start = "0-0"
+    for entry_id, _entry_consumer, idle_ms, _deliveries in pending:
+        if _stream_id_parts(entry_id) < start_parts:
+            continue
+        if scanned >= scan_cap or len(claimed) >= want:
+            next_start = entry_id
+            break
+        scanned += 1
+        if entry_id not in entry_ids:
+            if stream_wide:
+                unknown.append(entry_id)
+            else:
+                deleted.append(entry_id)
+            continue
+        if idle_ms <= min_idle_ms:
+            continue
+        claimed.append(entry_id)
+    if total > MAX_XPENDING_ENTRIES and (claimed or deleted or unknown):
+        # Only the first 1000 pending entries were checked, so
+        # the ones past them may still be claimed or deleted.
+        return "caution", (
+            "kv_xautoclaim — claims %d pending %s for consumer %r "
+            "in group %r on stream %r and drops %d deleted %s "
+            "from the pending list, but only the first %d of %d "
+            "pending entries were checked, so the rest may still "
+            "be claimed or dropped"
+            % (len(claimed), "entry" if len(claimed) == 1
+               else "entries", consumer, group, key, len(deleted),
+               "entry" if len(deleted) == 1 else "entries",
+               MAX_XPENDING_ENTRIES, total)
+        )
+    if unknown:
+        # A pending id outside the entries that were read: it may
+        # be a live entry or a deleted one, and the audit cannot
+        # tell which.
+        return "caution", (
+            "kv_xautoclaim — claims %d pending %s for consumer %r "
+            "in group %r on stream %r and drops %d deleted %s "
+            "from the pending list, but %d pending %s are past "
+            "the entries that were read, so they may be claimed "
+            "or dropped too"
+            % (len(claimed), "entry" if len(claimed) == 1
+               else "entries", consumer, group, key, len(deleted),
+               "entry" if len(deleted) == 1 else "entries",
+               len(unknown), "id" if len(unknown) == 1 else "ids")
+        )
+    if not claimed and not deleted:
+        return "safe", (
+            "kv_xautoclaim — no-op, none of the pending entries "
+            "in consumer group %r on stream %r are idle enough "
+            "to claim from %r" % (group, key, start)
+        )
+    parts = []
+    if claimed:
+        parts.append(
+            "claims %d pending %s for consumer %r"
+            % (len(claimed),
+               "entry" if len(claimed) == 1 else "entries", consumer)
+        )
+    if deleted:
+        parts.append(
+            "drops %d deleted %s from the pending list"
+            % (len(deleted),
+               "entry" if len(deleted) == 1 else "entries")
+        )
+    if next_start != "0-0":
+        parts.append(
+            "continues from %r next time" % next_start
+        )
+    line = ("kv_xautoclaim — %s in group %r on stream %r from %r; "
+            "the claimed entries stay pending until XACK"
+            % ("; ".join(parts), group, key, start))
+    if justid:
+        line += "; JUSTID leaves the delivery counts alone"
+    if claimed and ttl == -1:
+        return "caution", (
+            "%s, on a stream that never expires" % line
+        )
+    return "safe", line
+
+
 def _stream_id_parts(id_text):
     """One validated stream ID as an (ms, seq) pair for comparing
     IDs: "ms-seq" is exact, a bare millisecond is the first
@@ -3926,7 +4205,9 @@ def _audit_write_op(client, op):
     delete a stream outright, an XREADGROUP on a missing key or a
     missing group, an XGROUP CREATE on a missing key or a group
     that already exists, an XACK on a missing key or group, or an
-    XCLAIM on a missing key or group, or an EXPIRE,
+    XCLAIM on a missing key or group, an XDEL that would delete
+    every entry of a never-expiring stream, an XAUTOCLAIM on a
+    missing key or group, or an EXPIRE,
     SETEX or GETEX with a bad timeout. "caution" changes
     something but the damage is bounded — an overwrite or delete
     of a key that expires soon anyway, a SET, MSET, SETNX, APPEND,
@@ -3941,7 +4222,11 @@ def _audit_write_op(client, op):
     a new stream with no expiry, an XACK whose pending list is
     wider than the audit can read, an XCLAIM that moves pending
     entries to another consumer on a stream that never expires, or
-    whose pending list is wider than the audit can read, a HSETNX
+    whose pending list is wider than the audit can read, an XDEL
+    that deletes entries of a stream that never expires, an
+    XAUTOCLAIM that moves pending entries to another consumer on
+    a stream that never expires, or whose pending list is wider
+    than the audit can read, a HSETNX
     that creates a hash with no expiry or adds a field to a hash
     that never expires, a GETEX that gives a never-expiring key
     an expiry or removes one, a ZPOP that takes some but not all
@@ -4040,6 +4325,15 @@ def _audit_write_op(client, op):
         # XCLAIM moves pending entries of one group's pending list
         # to another consumer, so it is audited on its own.
         return _audit_xclaim(client, op)
+    if name == "kv_xdel":
+        # XDEL deletes entries from one stream, so it is audited
+        # on its own.
+        return _audit_xdel(client, op)
+    if name == "kv_xautoclaim":
+        # XAUTOCLAIM sweeps one group's pending list, claiming
+        # idle entries for another consumer and dropping deleted
+        # ones, so it is audited on its own.
+        return _audit_xautoclaim(client, op)
     if name == "kv_xgroup_setid":
         # XGROUP SETID moves one group's last-delivered ID, so it
         # is audited on its own.
