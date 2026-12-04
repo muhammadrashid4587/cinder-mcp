@@ -18429,7 +18429,7 @@ class McpTests(unittest.TestCase):
     def test_resources_list_returns_info_metrics_changes_and_key_template(self):
         listed = self._call("resources/list", 1)
         resources = listed["result"]["resources"]
-        self.assertEqual(len(resources), 5)
+        self.assertEqual(len(resources), 6)
         self.assertEqual(resources[0]["uri"], "cinder://info")
         self.assertEqual(resources[0]["mimeType"], "text/plain")
         self.assertEqual(resources[1]["uri"], "cinder://metrics")
@@ -18440,6 +18440,9 @@ class McpTests(unittest.TestCase):
         self.assertEqual(resources[3]["mimeType"], "application/json")
         self.assertEqual(resources[4]["uriTemplate"], "cinder://stream/{key}")
         self.assertEqual(resources[4]["mimeType"], "application/json")
+        self.assertEqual(resources[5]["uriTemplate"],
+                         "cinder://pending/{key}/{group}")
+        self.assertEqual(resources[5]["mimeType"], "application/json")
 
     def test_resources_read_key_string_returns_value_and_type(self):
         self._call("tools/call", 1, {
@@ -18607,6 +18610,148 @@ class McpTests(unittest.TestCase):
             "entries_added": 0, "groups": 1,
             "first_entry": None, "last_entry": None, "entries": [],
         })
+
+    def test_resources_read_pending_returns_summary_and_entries(self):
+        for entry_id in ("1-0", "2-0", "3-0"):
+            self.assertEqual(
+                self._xadd_result({"key": "log", "id": entry_id,
+                                   "fields": {"v": entry_id}}),
+                entry_id)
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "log", "group": "g", "id": "0"}),
+            "OK")
+        self.assertEqual(
+            self._xreadgroup_result({"group": "g", "consumer": "c1",
+                                     "streams": {"log": ">"}}),
+            [{"key": "log",
+              "entries": [{"id": "1-0", "fields": {"v": "1-0"}},
+                          {"id": "2-0", "fields": {"v": "2-0"}},
+                          {"id": "3-0", "fields": {"v": "3-0"}}]}])
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://pending/log/g"})
+        contents = reply["result"]["contents"]
+        self.assertEqual(len(contents), 1)
+        self.assertEqual(contents[0]["uri"], "cinder://pending/log/g")
+        self.assertEqual(contents[0]["mimeType"], "application/json")
+        payload = json.loads(contents[0]["text"])
+        self.assertEqual(payload["key"], "log")
+        self.assertEqual(payload["group"], "g")
+        self.assertEqual(payload["total"], 3)
+        self.assertEqual(payload["min_id"], "1-0")
+        self.assertEqual(payload["max_id"], "3-0")
+        self.assertEqual(payload["consumers"],
+                         [{"consumer": "c1", "count": 3}])
+        self.assertEqual(len(payload["entries"]), 3)
+        self.assertEqual([e["id"] for e in payload["entries"]],
+                         ["1-0", "2-0", "3-0"])
+        for entry in payload["entries"]:
+            self.assertEqual(entry["consumer"], "c1")
+            self.assertEqual(entry["deliveries"], 1)
+            self.assertGreaterEqual(entry["idle_ms"], 0)
+
+    def test_resources_read_pending_count_limits_entries(self):
+        for entry_id in ("1-0", "2-0", "3-0"):
+            self.assertEqual(
+                self._xadd_result({"key": "log", "id": entry_id,
+                                   "fields": {"v": entry_id}}),
+                entry_id)
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "log", "group": "g", "id": "0"}),
+            "OK")
+        self._xreadgroup_result({"group": "g", "consumer": "c1",
+                                 "streams": {"log": ">"}})
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://pending/log/g?count=2"})
+        payload = json.loads(reply["result"]["contents"][0]["text"])
+        self.assertEqual(payload["total"], 3)
+        self.assertEqual([e["id"] for e in payload["entries"]],
+                         ["1-0", "2-0"])
+
+    def test_resources_read_pending_empty_group_returns_empty_lists(self):
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "empty", "group": "g", "mkstream": True}),
+            "OK")
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://pending/empty/g"})
+        self.assertEqual(json.loads(reply["result"]["contents"][0]["text"]), {
+            "key": "empty", "group": "g", "total": 0,
+            "min_id": None, "max_id": None, "consumers": [],
+            "entries": [],
+        })
+
+    def test_resources_read_pending_missing_key_or_group_returns_error(self):
+        self.assertEqual(
+            self._xadd_result({"key": "log", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "log", "group": "g", "id": "0"}),
+            "OK")
+        for uri in ("cinder://pending/ghost/g",
+                    "cinder://pending/log/nope"):
+            reply = self._call("resources/read", 1, {"uri": uri})
+            self.assertIn("error", reply, uri)
+            self.assertEqual(reply["error"]["code"], -32000, uri)
+            self.assertIn("NOGROUP", reply["error"]["message"], uri)
+
+    def test_resources_read_pending_wrongtype_returns_error(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "plain", "value": "v"},
+        })
+        reply = self._call("resources/read", 2,
+                           {"uri": "cinder://pending/plain/g"})
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+        self.assertIn("WRONGTYPE", reply["error"]["message"])
+
+    def test_resources_read_pending_missing_key_or_group_in_uri(self):
+        for uri in ("cinder://pending/",
+                    "cinder://pending/log",
+                    "cinder://pending/log/",
+                    "cinder://pending//g"):
+            reply = self._call("resources/read", 1, {"uri": uri})
+            self.assertIn("error", reply, uri)
+            self.assertEqual(reply["error"]["code"], -32602, uri)
+
+    def test_resources_read_pending_count_must_be_valid(self):
+        self.assertEqual(
+            self._xadd_result({"key": "log", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "log", "group": "g", "id": "0"}),
+            "OK")
+        self._xreadgroup_result({"group": "g", "consumer": "c1",
+                                 "streams": {"log": ">"}})
+        for bad in ("0", "1001", "abc"):
+            reply = self._call("resources/read", 1, {
+                "uri": "cinder://pending/log/g?count=%s" % bad,
+            })
+            self.assertIn("error", reply, bad)
+            self.assertEqual(reply["error"]["code"], -32602, bad)
+
+    def test_resources_read_pending_url_decodes_key_and_group(self):
+        self.assertEqual(
+            self._xadd_result({"key": "a b", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "a b", "group": "g 1", "id": "0"}),
+            "OK")
+        self._xreadgroup_result({"group": "g 1", "consumer": "c1",
+                                 "streams": {"a b": ">"}})
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://pending/a%20b/g%201"})
+        payload = json.loads(reply["result"]["contents"][0]["text"])
+        self.assertEqual(payload["key"], "a b")
+        self.assertEqual(payload["group"], "g 1")
+        self.assertEqual(payload["total"], 1)
 
     def test_resources_read_info_returns_server_info(self):
         reply = self._call("resources/read", 1, {"uri": "cinder://info"})

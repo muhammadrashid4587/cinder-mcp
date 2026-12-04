@@ -5,7 +5,8 @@ tools which are actions. Each resource maps to a cinder command whose
 output is returned as text. cinder://info samples cinder's INFO output;
 cinder://key/<key> exposes one key's value and type as JSON;
 cinder://stream/<key> exposes one stream's summary and newest
-entries as JSON.
+entries as JSON; cinder://pending/<key>/<group> exposes one
+consumer group's pending entries as JSON.
 
 Cinder has no TYPE command, so the key resource works out the type by
 probing: GET succeeds for strings, otherwise LLEN / SCARD / HLEN /
@@ -19,7 +20,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .metrics import ToolMetrics
 from .resp import RespError
-from .tools import _xinfo_stream_result, _xrange_result
+from .tools import _xinfo_stream_result, _xpending_result, _xrange_result
 from .watch import KeyspaceWatch
 
 INFO_URI = "cinder://info"
@@ -27,6 +28,7 @@ METRICS_URI = "cinder://metrics"
 CHANGES_URI = "cinder://changes"
 KEY_URI_PREFIX = "cinder://key/"
 STREAM_URI_PREFIX = "cinder://stream/"
+PENDING_URI_PREFIX = "cinder://pending/"
 
 # The most entries one cinder://stream/<key> read returns, newest
 # first. A stream can be far longer than a resource read should
@@ -94,6 +96,23 @@ RESOURCES = [
         ),
         "mimeType": "application/json",
     },
+    {
+        "uriTemplate": PENDING_URI_PREFIX + "{key}/{group}",
+        "name": "Pending entries",
+        "description": (
+            "One consumer group's pending entries, as JSON: the "
+            "pending count, lowest and highest pending IDs, one "
+            "count per consumer that has anything pending, and "
+            "the pending entries themselves in ID order "
+            "(at most 100 by default; pass ?count=n, 1 to 1000, "
+            "for more or fewer). A missing key or a group that "
+            "does not exist fails with NOGROUP, and a key that "
+            "is not a stream fails with WRONGTYPE. A slash "
+            "inside the key or the group must be %2F-encoded, "
+            "since the first unencoded slash separates the two."
+        ),
+        "mimeType": "application/json",
+    },
 ]
 
 
@@ -131,6 +150,8 @@ def read_resource(client, uri, metrics=None, watch=None):
         return _read_key_resource(client, uri)
     if uri.startswith(STREAM_URI_PREFIX):
         return _read_stream_resource(client, uri)
+    if uri.startswith(PENDING_URI_PREFIX):
+        return _read_pending_resource(client, uri)
     raise ValueError("unknown resource: %s" % uri)
 
 
@@ -218,6 +239,64 @@ def _read_stream_resource(client, uri):
         or [])
     payload = {"key": key, "type": "stream"}
     payload.update(info)
+    payload["entries"] = entries
+    return {
+        "uri": uri,
+        "mimeType": "application/json",
+        "text": json.dumps(payload),
+    }
+
+
+def _pending_count(uri):
+    """The ?count=n of a cinder://pending/<key>/<group> URI,
+    defaulting to DEFAULT_STREAM_ENTRIES — the same bound as
+    the stream resource's tail, so a resource read never dumps
+    an unbounded slice of a pending list."""
+    query = urlparse(uri).query
+    raw = parse_qs(query).get("count")
+    if not raw:
+        return DEFAULT_STREAM_ENTRIES
+    try:
+        count = int(raw[0])
+    except ValueError:
+        raise ValueError(
+            "cinder://pending count must be an integer: %s" % raw[0])
+    if count < 1 or count > MAX_STREAM_ENTRIES:
+        raise ValueError(
+            "cinder://pending count must be between 1 and %d, got %d"
+            % (MAX_STREAM_ENTRIES, count))
+    return count
+
+
+def _read_pending_resource(client, uri):
+    """cinder://pending/<key>/<group>[?count=n]: the XPENDING
+    summary for one consumer group plus its pending entries in
+    ID order, as JSON. A missing key or a group that does not
+    exist fails with NOGROUP from XPENDING itself, and a key
+    that is not a stream fails with WRONGTYPE. The key and the
+    group are split on the first unencoded slash and each is
+    URL-decoded, so a slash inside either must be %2F-encoded.
+    Read-only, so it changes nothing — the idle times are read
+    live, so they grow between reads."""
+    rest = uri[len(PENDING_URI_PREFIX):]
+    path, _, _query = rest.partition("?")
+    key_part, sep, group_part = path.partition("/")
+    if not sep or not key_part or not group_part:
+        raise ValueError(
+            "cinder://pending/ requires a key and a group")
+    key = unquote(key_part)
+    group = unquote(group_part)
+    if not key or not group:
+        raise ValueError(
+            "cinder://pending/ requires a key and a group")
+    count = _pending_count(uri)
+    summary = _xpending_result(
+        client.command("XPENDING", key, group), False)
+    entries = _xpending_result(
+        client.command("XPENDING", key, group, "-", "+", str(count))
+        or [], True)
+    payload = {"key": key, "group": group}
+    payload.update(summary)
     payload["entries"] = entries
     return {
         "uri": uri,
