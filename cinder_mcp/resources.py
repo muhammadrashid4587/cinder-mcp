@@ -6,7 +6,9 @@ output is returned as text. cinder://info samples cinder's INFO output;
 cinder://key/<key> exposes one key's value and type as JSON;
 cinder://stream/<key> exposes one stream's summary and newest
 entries as JSON; cinder://pending/<key>/<group> exposes one
-consumer group's pending entries as JSON.
+consumer group's pending entries as JSON; cinder://group/<key>/<group>
+exposes one consumer group at a glance — its XINFO GROUPS summary,
+its consumers from XINFO CONSUMERS, and its pending entries — as JSON.
 
 Cinder has no TYPE command, so the key resource works out the type by
 probing: GET succeeds for strings, otherwise LLEN / SCARD / HLEN /
@@ -20,7 +22,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .metrics import ToolMetrics
 from .resp import RespError
-from .tools import _xinfo_stream_result, _xpending_result, _xrange_result
+from .tools import (_xinfo_consumers_result, _xinfo_groups_result,
+                    _xinfo_stream_result, _xpending_result, _xrange_result)
 from .watch import KeyspaceWatch
 
 INFO_URI = "cinder://info"
@@ -29,6 +32,7 @@ CHANGES_URI = "cinder://changes"
 KEY_URI_PREFIX = "cinder://key/"
 STREAM_URI_PREFIX = "cinder://stream/"
 PENDING_URI_PREFIX = "cinder://pending/"
+GROUP_URI_PREFIX = "cinder://group/"
 
 # The most entries one cinder://stream/<key> read returns, newest
 # first. A stream can be far longer than a resource read should
@@ -113,6 +117,25 @@ RESOURCES = [
         ),
         "mimeType": "application/json",
     },
+    {
+        "uriTemplate": GROUP_URI_PREFIX + "{key}/{group}",
+        "name": "Consumer group",
+        "description": (
+            "One consumer group at a glance, as JSON: its XINFO "
+            "GROUPS summary (consumer count, pending count, last "
+            "delivered ID, entries read), its consumers from XINFO "
+            "CONSUMERS (name, pending count, live idle and inactive "
+            "times in milliseconds), the lowest and highest pending "
+            "IDs, and the pending entries themselves in ID order "
+            "(at most 100 by default; pass ?count=n, 1 to 1000, "
+            "for more or fewer). A missing key or a group that "
+            "does not exist fails with NOGROUP, and a key that "
+            "is not a stream fails with WRONGTYPE. A slash "
+            "inside the key or the group must be %2F-encoded, "
+            "since the first unencoded slash separates the two."
+        ),
+        "mimeType": "application/json",
+    },
 ]
 
 
@@ -152,6 +175,8 @@ def read_resource(client, uri, metrics=None, watch=None):
         return _read_stream_resource(client, uri)
     if uri.startswith(PENDING_URI_PREFIX):
         return _read_pending_resource(client, uri)
+    if uri.startswith(GROUP_URI_PREFIX):
+        return _read_group_resource(client, uri)
     raise ValueError("unknown resource: %s" % uri)
 
 
@@ -297,6 +322,88 @@ def _read_pending_resource(client, uri):
         or [], True)
     payload = {"key": key, "group": group}
     payload.update(summary)
+    payload["entries"] = entries
+    return {
+        "uri": uri,
+        "mimeType": "application/json",
+        "text": json.dumps(payload),
+    }
+
+
+def _group_count(uri):
+    """The ?count=n of a cinder://group/<key>/<group> URI,
+    defaulting to DEFAULT_STREAM_ENTRIES — the same bound as
+    the pending resource's entries, so a resource read never
+    dumps an unbounded slice of a pending list."""
+    query = urlparse(uri).query
+    raw = parse_qs(query).get("count")
+    if not raw:
+        return DEFAULT_STREAM_ENTRIES
+    try:
+        count = int(raw[0])
+    except ValueError:
+        raise ValueError(
+            "cinder://group count must be an integer: %s" % raw[0])
+    if count < 1 or count > MAX_STREAM_ENTRIES:
+        raise ValueError(
+            "cinder://group count must be between 1 and %d, got %d"
+            % (MAX_STREAM_ENTRIES, count))
+    return count
+
+
+def _read_group_resource(client, uri):
+    """cinder://group/<key>/<group>[?count=n]: one consumer group
+    at a glance, as JSON — its XINFO GROUPS summary, its
+    consumers from XINFO CONSUMERS, and its pending entries in
+    ID order from the extended XPENDING form. The XPENDING
+    summary goes first: it fails with NOGROUP for a missing key
+    or group and with WRONGTYPE for a key that is not a stream,
+    and it supplies the lowest and highest pending IDs; XINFO
+    GROUPS answers an empty list for a missing key, so it cannot
+    do that check itself. The key and the group are split on the
+    first unencoded slash and each is URL-decoded, so a slash
+    inside either must be %2F-encoded. Read-only, so it changes
+    nothing — the idle times are read live, so they grow
+    between reads."""
+    rest = uri[len(GROUP_URI_PREFIX):]
+    path, _, _query = rest.partition("?")
+    key_part, sep, group_part = path.partition("/")
+    if not sep or not key_part or not group_part:
+        raise ValueError(
+            "cinder://group/ requires a key and a group")
+    key = unquote(key_part)
+    group = unquote(group_part)
+    if not key or not group:
+        raise ValueError(
+            "cinder://group/ requires a key and a group")
+    count = _group_count(uri)
+    pending = _xpending_result(
+        client.command("XPENDING", key, group), False)
+    groups = _xinfo_groups_result(
+        client.command("XINFO", "GROUPS", key) or [])
+    summary = None
+    for candidate in groups:
+        if candidate["name"] == group:
+            summary = candidate
+            break
+    if summary is None:
+        # XPENDING already proved the group exists, so this
+        # should not happen; treat it as the group being gone.
+        raise ValueError(
+            "cinder://group/ no such consumer group: %s" % group)
+    consumers = _xinfo_consumers_result(
+        client.command("XINFO", "CONSUMERS", key, group) or [])
+    entries = _xpending_result(
+        client.command("XPENDING", key, group, "-", "+", str(count))
+        or [], True)
+    payload = {"key": key, "group": group}
+    # The XINFO GROUPS object names the group "name"; the payload
+    # already carries it as "group", so drop the duplicate.
+    summary = {k: v for k, v in summary.items() if k != "name"}
+    payload.update(summary)
+    payload["consumer_details"] = consumers
+    payload["pending_min_id"] = pending["min_id"]
+    payload["pending_max_id"] = pending["max_id"]
     payload["entries"] = entries
     return {
         "uri": uri,

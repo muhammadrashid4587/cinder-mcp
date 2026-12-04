@@ -1,3 +1,3 @@
 """cinder-mcp: an MCP server that exposes cinder as tools for AI agents."""
 
-__version__ = "0.83.0"
+__version__ = "0.84.0"
