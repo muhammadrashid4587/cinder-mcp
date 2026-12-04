@@ -67,7 +67,7 @@ from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_XPENDING_ENTRIES,
                     _xgroup_create_args, _xgroup_createconsumer_args,
                     _xgroup_delconsumer_args,
                     _xgroup_destroy_args, _xgroup_setid_args,
-                    _xreadgroup_args)
+                    _xreadgroup_args, _xtrim_args)
 
 # Keys per batch when ttl-audit and cleanup-plan scan the keyspace.
 # The prompts process one batch at a time and keep only bounded
@@ -158,6 +158,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_xadd", "kv_xreadgroup", "kv_xgroup_create", "kv_xack",
     "kv_xclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
     "kv_xgroup_delconsumer", "kv_xgroup_createconsumer",
+    "kv_xtrim",
 )
 WRITE_SAFETY_READ_OPS = ("kv_get", "kv_keys", "kv_dbsize", "kv_ttl",
                          "kv_exists",
@@ -319,7 +320,8 @@ PROMPTS = [
             "or deliver new entries into a group's pending list, "
             "XGROUP CREATEs that would fail on a missing key or a "
             "group that already exists, XACKs that would fail on a "
-            "missing key or group, "
+            "missing key or group, XTRIMs that would fail on a "
+            "container or delete a stream outright, "
             "and EXPIREs with "
             "a bad timeout, and give a go/no-go per risky op. Read "
             "ops in the plan are not audited — XRANGE, XREVRANGE, "
@@ -3752,7 +3754,8 @@ def _audit_write_op(client, op):
     on a container, an LSET or LINSERT
     on a container, an LSET on a missing key or with an index out
     of range, an LPUSHX or RPUSHX on a container, an LTRIM that
-    would delete a never-expiring or large list outright, an
+    would delete a never-expiring or large list outright, an XTRIM
+    that would delete a never-expiring or large stream outright, an
     LMOVE out of a container, into a container, or that would
     delete a never-expiring source by taking its only element,
     a ZPOP that would drain a never-expiring or large
@@ -3787,7 +3790,9 @@ def _audit_write_op(client, op):
     LINSERT that adds one element to a list, an LPUSHX or RPUSHX
     that adds elements to a list that never expires, an LTRIM
     that shortens a list that never expires or deletes a list
-    that expires soon, a SETRANGE that overwrites part of a large
+    that expires soon, an XTRIM that shortens a stream that never
+    expires or deletes a stream that expires soon, a SETRANGE that
+    overwrites part of a large
     string, or an LMOVE that moves one element out of a list with
     more to spare or empties a source that expires soon, a GEOADD
     that creates a geo set with no expiry or moves members of an
@@ -4190,6 +4195,13 @@ def _audit_write_op(client, op):
             _ltrim_audit_args(op)
             return "safe", (
                 "kv_ltrim %r — no-op, the key does not exist" % key
+            )
+        if name == "kv_xtrim":
+            # XTRIM on a missing key answers 0 and changes
+            # nothing, as in Redis.
+            _xtrim_args(op)
+            return "safe", (
+                "kv_xtrim %r — no-op, the key does not exist" % key
             )
         if name in ("kv_hexpire", "kv_hpexpire", "kv_hexpireat",
                     "kv_hpexpireat", "kv_hpersist"):
@@ -4899,6 +4911,47 @@ def _audit_write_op(client, op):
         return "safe", (
             "kv_ltrim %r — trims a list of %s that %s to %d elements"
             % (key, size, ttl_text, kept)
+        )
+    if name == "kv_xtrim":
+        _key, maxlen, _approximate = _xtrim_args(op)
+        if kind != "stream":
+            return "risky", (
+                "kv_xtrim %r — would fail with WRONGTYPE: the key "
+                "is a %s of %s" % (key, kind, size)
+            )
+        if maxlen >= size_value:
+            # The stream already holds at most maxlen entries:
+            # nothing is trimmed.
+            return "safe", (
+                "kv_xtrim %r — no-op, the stream holds %s already"
+                % (key, size)
+            )
+        if maxlen == 0:
+            # A trim to 0 deletes the key, as in Redis.
+            flags = []
+            if ttl == -1:
+                flags.append(
+                    "trims away the whole stream, deleting a key "
+                    "that never expires"
+                )
+            if large:
+                flags.append(
+                    "trims away a large stream (%s)" % size
+                )
+            if flags:
+                return "risky", "kv_xtrim %r — %s" % (key, "; ".join(flags))
+            return "caution", (
+                "kv_xtrim %r — trims away the whole stream, deleting "
+                "the key" % key
+            )
+        if ttl == -1:
+            return "caution", (
+                "kv_xtrim %r — trims a stream that never expires from "
+                "%s to %d entries" % (key, size, maxlen)
+            )
+        return "safe", (
+            "kv_xtrim %r — trims a stream of %s that %s to %d entries"
+            % (key, size, ttl_text, maxlen)
         )
     if name in ("kv_zpopmin", "kv_zpopmax"):
         count = op.get("count", 1)

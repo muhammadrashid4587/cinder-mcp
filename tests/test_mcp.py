@@ -4306,6 +4306,45 @@ class FakeCinder(threading.Thread):
                 reply += ":%d\r\n" % idle
                 reply += ":%d\r\n" % deliveries
             return reply
+        elif name == "XTRIM":
+            # XTRIM key MAXLEN [~] threshold: trim the oldest
+            # entries until at most threshold remain, as in real
+            # cinder 0.79.0. Only the MAXLEN strategy is
+            # implemented; MINID is a syntax error there too, and
+            # "~" trims exactly the same way. A trim that empties
+            # the stream deletes the key, as in real cinder, and
+            # the highest ID trimmed away is what XINFO STREAM
+            # reports as max-deleted-entry-id.
+            if len(args) < 3 or len(args) > 4:
+                return ("-ERR wrong number of arguments for 'xtrim' "
+                        "command\r\n")
+            if args[1].upper() != "MAXLEN":
+                return "-ERR syntax error\r\n"
+            i = 2
+            if len(args) == 4:
+                if args[2] != "~":
+                    return "-ERR syntax error\r\n"
+                i = 3
+            try:
+                maxlen = int(args[i])
+            except ValueError:
+                return "-ERR invalid MAXLEN\r\n"
+            if maxlen < 0:
+                return "-ERR invalid MAXLEN\r\n"
+            value = self._get(args[0])
+            if value is None:
+                return ":0\r\n"
+            if not isinstance(value, Stream):
+                return ("-WRONGTYPE Operation against a key holding "
+                        "the wrong kind of value\r\n")
+            trimmed = 0
+            while len(value.entries) > maxlen:
+                dropped = value.entries.pop(0)
+                value.max_deleted = (dropped[0], dropped[1])
+                trimmed += 1
+            if trimmed and not value.entries:
+                del self.store[args[0]]
+            return ":%d\r\n" % trimmed
         elif name == "XLEN" and len(args) == 1:
             value = self._get(args[0])
             if value is not None and not isinstance(value, Stream):
@@ -4427,7 +4466,7 @@ class McpTests(unittest.TestCase):
                     "kv_xgroup_setid", "kv_xgroup_destroy",
                     "kv_xgroup_delconsumer", "kv_xgroup_createconsumer",
                     "kv_xinfo_stream", "kv_xinfo_groups",
-                    "kv_xinfo_consumers",
+                    "kv_xinfo_consumers", "kv_xtrim",
                     "kv_zadd", "kv_zrange", "kv_zrevrange",
                     "kv_zrangebyscore", "kv_zrevrangebyscore",
                     "kv_zrangebylex", "kv_zlexcount", "kv_zcount",
@@ -9541,6 +9580,13 @@ class McpTests(unittest.TestCase):
         self.assertNotIn("error", reply, arguments)
         return json.loads(reply["result"]["content"][0]["text"])
 
+    def _xtrim_result(self, arguments):
+        reply = self._call("tools/call", 1, {
+            "name": "kv_xtrim", "arguments": arguments,
+        })
+        self.assertNotIn("error", reply, arguments)
+        return json.loads(reply["result"]["content"][0]["text"])
+
     def _xack_result(self, arguments):
         reply = self._call("tools/call", 1, {
             "name": "kv_xack", "arguments": arguments,
@@ -12230,6 +12276,126 @@ class McpTests(unittest.TestCase):
         self.assertFalse(summary["results"][6]["ok"])
         self.assertIn("NOGROUP", summary["results"][6]["error"])
 
+    def test_kv_xtrim_trims_a_stream(self):
+        # Three entries, trimmed to two: the oldest entry goes,
+        # the two newest survive, and XINFO STREAM reports the
+        # trimmed entry as the highest deleted ID.
+        for entry_id in ("1000-0", "2000-0", "3000-0"):
+            self.assertEqual(
+                self._xadd_result({"key": "xt:s", "id": entry_id,
+                                   "fields": {"v": entry_id}}),
+                entry_id)
+        self.assertEqual(
+            self._xtrim_result({"key": "xt:s", "maxlen": 2}), 1)
+        self.assertEqual(
+            self._xrange_result({"key": "xt:s"}),
+            [{"id": "2000-0", "fields": {"v": "2000-0"}},
+             {"id": "3000-0", "fields": {"v": "3000-0"}}])
+        self.assertEqual(
+            self._xinfo_stream_result({"key": "xt:s"})[
+                "max_deleted_entry_id"],
+            "1000-0")
+        # The ~ form trims exactly the same way in cinder, and a
+        # maxlen past the length trims nothing.
+        self.assertEqual(
+            self._xtrim_result({"key": "xt:s", "maxlen": 1,
+                                "approximate": True}), 1)
+        self.assertEqual(
+            self._xtrim_result({"key": "xt:s", "maxlen": 5}), 0)
+        # Trimming to 0 deletes the key outright, as in Redis.
+        self.assertEqual(
+            self._xtrim_result({"key": "xt:s", "maxlen": 0}), 1)
+        self.assertEqual(self._raw().command("EXISTS", "xt:s"), 0)
+        # A missing key trims nothing and answers 0, and a
+        # non-stream key fails with WRONGTYPE, as server errors.
+        self.assertEqual(
+            self._xtrim_result({"key": "xt:ghost", "maxlen": 5}), 0)
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "xt:plain", "value": "v"},
+        })
+        reply = self._call("tools/call", 1, {
+            "name": "kv_xtrim",
+            "arguments": {"key": "xt:plain", "maxlen": 1},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+        self.assertIn("WRONGTYPE", reply["error"]["message"])
+
+    def test_kv_xtrim_rejects_bad_arguments(self):
+        self.assertEqual(
+            self._xadd_result({"key": "xtr:s", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        bad = [{}, {"key": "xtr:s"}, {"key": "xtr:s", "maxlen": "2"},
+               {"key": "xtr:s", "maxlen": 2.5},
+               {"key": "xtr:s", "maxlen": -1},
+               {"key": "xtr:s", "maxlen": True},
+               {"key": "xtr:s", "maxlen": 1, "approximate": "yes"},
+               {"key": 1, "maxlen": 1}]
+        for arguments in bad:
+            reply = self._call("tools/call", 1, {
+                "name": "kv_xtrim", "arguments": arguments,
+            })
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32602, arguments)
+
+    def test_kv_xtrim_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_xadd", "key": "xtb:s", "id": "1-0",
+                 "fields": {"v": "a"}},
+                {"op": "kv_xadd", "key": "xtb:s", "id": "2-0",
+                 "fields": {"v": "b"}},
+                {"op": "kv_xadd", "key": "xtb:s", "id": "3-0",
+                 "fields": {"v": "c"}},
+                {"op": "kv_xtrim", "key": "xtb:s", "maxlen": 2},
+                {"op": "kv_xlen", "key": "xtb:s"},
+                {"op": "kv_xtrim", "key": "xtb:ghost", "maxlen": 5},
+                {"op": "kv_xtrim", "key": "xtb:s", "maxlen": 0},
+                {"op": "kv_xlen", "key": "xtb:s"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 8)
+        self.assertEqual(summary["failed"], 0)
+        # The trim answers 1 and leaves two entries; trimming a
+        # missing key answers 0, and trimming to 0 drains the
+        # stream and deletes the key.
+        self.assertEqual(summary["results"][3]["result"], 1)
+        self.assertEqual(summary["results"][4]["result"], 2)
+        self.assertEqual(summary["results"][5]["result"], 0)
+        self.assertEqual(summary["results"][6]["result"], 2)
+        self.assertEqual(summary["results"][7]["result"], 0)
+        # The atomic batch queues the trim and runs it at EXEC:
+        # the stream shrinks, and an EXEC-time WRONGTYPE is
+        # recorded in place.
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "xtb:plain", "value": "v"},
+        })
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_xadd", "key": "xtb2:s", "id": "5-0",
+                 "fields": {"v": "x"}},
+                {"op": "kv_xadd", "key": "xtb2:s", "id": "6-0",
+                 "fields": {"v": "y"}},
+                {"op": "kv_xtrim", "key": "xtb2:s", "maxlen": 1},
+                {"op": "kv_xlen", "key": "xtb2:s"},
+                {"op": "kv_xtrim", "key": "xtb:plain", "maxlen": 1},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["results"][2]["result"], 1)
+        self.assertEqual(summary["results"][3]["result"], 1)
+        self.assertFalse(summary["results"][4]["ok"])
+        self.assertIn("WRONGTYPE", summary["results"][4]["error"])
+
     def test_prompts_get_write_safety_covers_xgroup_create_and_xack(self):
         self.assertEqual(
             self._xadd_result({"key": "ws:g2", "id": "1-0",
@@ -12786,6 +12952,85 @@ class McpTests(unittest.TestCase):
             "which case the call answers 0; either way no delivery "
             "state changes",
             safe,
+        )
+
+    def test_prompts_get_write_safety_covers_xtrim(self):
+        for entry_id in ("1-0", "2-0", "3-0"):
+            self.assertEqual(
+                self._xadd_result({"key": "ws:xt", "id": entry_id,
+                                   "fields": {"v": "a"}}),
+                entry_id)
+            self.assertEqual(
+                self._xadd_result({"key": "ws:xt-exp", "id": entry_id,
+                                   "fields": {"v": "a"}}),
+                entry_id)
+        self._call("tools/call", 1, {
+            "name": "kv_expire",
+            "arguments": {"key": "ws:xt-exp", "seconds": 3600},
+        })
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "ws:plain", "value": "v"},
+        })
+        plan = [
+            {"op": "kv_xtrim", "key": "ws:ghost", "maxlen": 5},
+            {"op": "kv_xtrim", "key": "ws:xt", "maxlen": 5},
+            {"op": "kv_xtrim", "key": "ws:xt", "maxlen": 2},
+            {"op": "kv_xtrim", "key": "ws:xt", "maxlen": 0},
+            {"op": "kv_xtrim", "key": "ws:plain", "maxlen": 1},
+            {"op": "kv_xtrim", "key": "ws:xt-exp", "maxlen": 2},
+            {"op": "kv_xtrim", "key": "ws:xt-exp", "maxlen": 0},
+            {"op": "kv_xtrim", "key": "ws:xt", "maxlen": -1},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 8 op(s), 7 audited, 1 not audited.", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_xtrim 'ws:xt' — trims away the whole stream, "
+            "deleting a key that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 4: kv_xtrim 'ws:plain' — would fail with WRONGTYPE: "
+            "the key is a string of 1 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 2: kv_xtrim 'ws:xt' — trims a stream that never "
+            "expires from 3 elements to 2 entries",
+            caution,
+        )
+        self.assertIn(
+            "op 6: kv_xtrim 'ws:xt-exp' — trims away the whole "
+            "stream, deleting the key",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_xtrim 'ws:ghost' — no-op, the key does not "
+            "exist",
+            safe,
+        )
+        self.assertIn(
+            "op 1: kv_xtrim 'ws:xt' — no-op, the stream holds "
+            "3 elements already",
+            safe,
+        )
+        # The TTL is read live, so its rendering decays while the
+        # test runs ("1h 0m" becomes "59m" a second later): only
+        # the stable head and tail of the line are exact.
+        op5 = [line for line in safe.splitlines()
+               if line.startswith("op 5: ")]
+        self.assertEqual(len(op5), 1)
+        self.assertTrue(
+            op5[0].startswith(
+                "op 5: kv_xtrim 'ws:xt-exp' — trims a stream of "
+                "3 elements that expires in "))
+        self.assertTrue(op5[0].endswith(" to 2 entries"))
+        self.assertIn(
+            "op 7: kv_xtrim maxlen must be 0 or more, got -1",
+            text.split("Not audited (")[1].split("\n\n")[0],
         )
 
     def test_prompts_get_write_safety_covers_xreadgroup_and_xpending(self):
