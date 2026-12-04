@@ -17851,7 +17851,7 @@ class McpTests(unittest.TestCase):
     def test_resources_list_returns_info_metrics_changes_and_key_template(self):
         listed = self._call("resources/list", 1)
         resources = listed["result"]["resources"]
-        self.assertEqual(len(resources), 4)
+        self.assertEqual(len(resources), 5)
         self.assertEqual(resources[0]["uri"], "cinder://info")
         self.assertEqual(resources[0]["mimeType"], "text/plain")
         self.assertEqual(resources[1]["uri"], "cinder://metrics")
@@ -17860,6 +17860,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(resources[2]["mimeType"], "application/json")
         self.assertEqual(resources[3]["uriTemplate"], "cinder://key/{key}")
         self.assertEqual(resources[3]["mimeType"], "application/json")
+        self.assertEqual(resources[4]["uriTemplate"], "cinder://stream/{key}")
+        self.assertEqual(resources[4]["mimeType"], "application/json")
 
     def test_resources_read_key_string_returns_value_and_type(self):
         self._call("tools/call", 1, {
@@ -17921,6 +17923,112 @@ class McpTests(unittest.TestCase):
         reply = self._call("resources/read", 1, {"uri": "cinder://key/"})
         self.assertIn("error", reply)
         self.assertEqual(reply["error"]["code"], -32602)
+
+    def test_resources_read_stream_returns_summary_and_newest_entries(self):
+        self.assertEqual(
+            self._xadd_result({"key": "log", "id": "1-0",
+                               "fields": {"event": "start"}}),
+            "1-0")
+        self.assertEqual(
+            self._xadd_result({"key": "log", "id": "2-0",
+                               "fields": {"event": "stop"}}),
+            "2-0")
+        self.assertEqual(
+            self._xadd_result({"key": "log", "id": "3-0",
+                               "fields": {"event": "done", "n": "3"}}),
+            "3-0")
+        reply = self._call("resources/read", 1, {"uri": "cinder://stream/log"})
+        contents = reply["result"]["contents"]
+        self.assertEqual(len(contents), 1)
+        self.assertEqual(contents[0]["uri"], "cinder://stream/log")
+        self.assertEqual(contents[0]["mimeType"], "application/json")
+        self.assertEqual(json.loads(contents[0]["text"]), {
+            "key": "log", "type": "stream", "length": 3,
+            "last_generated_id": "3-0", "max_deleted_entry_id": "0-0",
+            "entries_added": 3, "groups": 0,
+            "first_entry": {"id": "1-0", "fields": {"event": "start"}},
+            "last_entry": {"id": "3-0",
+                           "fields": {"event": "done", "n": "3"}},
+            "entries": [
+                {"id": "3-0", "fields": {"event": "done", "n": "3"}},
+                {"id": "2-0", "fields": {"event": "stop"}},
+                {"id": "1-0", "fields": {"event": "start"}},
+            ],
+        })
+
+    def test_resources_read_stream_count_limits_entries(self):
+        for entry_id in ("1-0", "2-0", "3-0"):
+            self.assertEqual(
+                self._xadd_result({"key": "log", "id": entry_id,
+                                   "fields": {"v": entry_id}}),
+                entry_id)
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://stream/log?count=2"})
+        payload = json.loads(reply["result"]["contents"][0]["text"])
+        self.assertEqual(payload["length"], 3)
+        self.assertEqual(payload["entries"], [
+            {"id": "3-0", "fields": {"v": "3-0"}},
+            {"id": "2-0", "fields": {"v": "2-0"}},
+        ])
+
+    def test_resources_read_stream_missing_returns_not_found(self):
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://stream/ghost"})
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertIn("key not found: ghost", reply["error"]["message"])
+
+    def test_resources_read_stream_wrongtype_returns_error(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "plain", "value": "v"},
+        })
+        reply = self._call("resources/read", 2,
+                           {"uri": "cinder://stream/plain"})
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+        self.assertIn("WRONGTYPE", reply["error"]["message"])
+
+    def test_resources_read_stream_empty_key_returns_error(self):
+        reply = self._call("resources/read", 1, {"uri": "cinder://stream/"})
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32602)
+
+    def test_resources_read_stream_count_must_be_valid(self):
+        self.assertEqual(
+            self._xadd_result({"key": "log", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        for bad in ("0", "1001", "abc"):
+            reply = self._call("resources/read", 1, {
+                "uri": "cinder://stream/log?count=%s" % bad,
+            })
+            self.assertIn("error", reply, bad)
+            self.assertEqual(reply["error"]["code"], -32602)
+
+    def test_resources_read_stream_url_decodes_key(self):
+        self.assertEqual(
+            self._xadd_result({"key": "a b", "id": "1-0",
+                               "fields": {"v": "a"}}),
+            "1-0")
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://stream/a%20b"})
+        payload = json.loads(reply["result"]["contents"][0]["text"])
+        self.assertEqual(payload["key"], "a b")
+        self.assertEqual(payload["length"], 1)
+
+    def test_resources_read_stream_empty_stream_returns_null_ends(self):
+        self.assertEqual(
+            self._xgroup_create_result(
+                {"key": "empty", "group": "g", "mkstream": True}),
+            "OK")
+        reply = self._call("resources/read", 1,
+                           {"uri": "cinder://stream/empty"})
+        self.assertEqual(json.loads(reply["result"]["contents"][0]["text"]), {
+            "key": "empty", "type": "stream", "length": 0,
+            "last_generated_id": "0-0", "max_deleted_entry_id": "0-0",
+            "entries_added": 0, "groups": 1,
+            "first_entry": None, "last_entry": None, "entries": [],
+        })
 
     def test_resources_read_info_returns_server_info(self):
         reply = self._call("resources/read", 1, {"uri": "cinder://info"})

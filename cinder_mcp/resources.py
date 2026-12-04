@@ -3,7 +3,9 @@
 Resources are read-only URIs an MCP client can fetch, as opposed to
 tools which are actions. Each resource maps to a cinder command whose
 output is returned as text. cinder://info samples cinder's INFO output;
-cinder://key/<key> exposes one key's value and type as JSON.
+cinder://key/<key> exposes one key's value and type as JSON;
+cinder://stream/<key> exposes one stream's summary and newest
+entries as JSON.
 
 Cinder has no TYPE command, so the key resource works out the type by
 probing: GET succeeds for strings, otherwise LLEN / SCARD / HLEN /
@@ -17,12 +19,20 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .metrics import ToolMetrics
 from .resp import RespError
+from .tools import _xinfo_stream_result, _xrange_result
 from .watch import KeyspaceWatch
 
 INFO_URI = "cinder://info"
 METRICS_URI = "cinder://metrics"
 CHANGES_URI = "cinder://changes"
 KEY_URI_PREFIX = "cinder://key/"
+STREAM_URI_PREFIX = "cinder://stream/"
+
+# The most entries one cinder://stream/<key> read returns, newest
+# first. A stream can be far longer than a resource read should
+# dump, so the tail is bounded and the count is capped.
+DEFAULT_STREAM_ENTRIES = 100
+MAX_STREAM_ENTRIES = 1000
 
 RESOURCES = [
     {
@@ -70,6 +80,20 @@ RESOURCES = [
         ),
         "mimeType": "application/json",
     },
+    {
+        "uriTemplate": STREAM_URI_PREFIX + "{key}",
+        "name": "Stream",
+        "description": (
+            "A stream at a glance, as JSON: its length, top ID, "
+            "highest trimmed ID, entries ever added, group count, "
+            "first and last entries, and its newest entries first "
+            "(at most 100 by default; pass ?count=n, 1 to 1000, "
+            "for more or fewer). Returns a not-found error when "
+            "the key does not exist, and fails on a key that is "
+            "not a stream."
+        ),
+        "mimeType": "application/json",
+    },
 ]
 
 
@@ -105,6 +129,8 @@ def read_resource(client, uri, metrics=None, watch=None):
         }
     if uri.startswith(KEY_URI_PREFIX):
         return _read_key_resource(client, uri)
+    if uri.startswith(STREAM_URI_PREFIX):
+        return _read_stream_resource(client, uri)
     raise ValueError("unknown resource: %s" % uri)
 
 
@@ -148,6 +174,56 @@ def _read_key_resource(client, uri):
         # The key expired between EXISTS and GET.
         raise ValueError("key not found: %s" % key)
     return _key_content(uri, key, "string", value)
+
+
+def _stream_count(uri):
+    """The ?count=n of a cinder://stream/<key> URI, defaulting to
+    DEFAULT_STREAM_ENTRIES. It must be an integer between 1 and
+    MAX_STREAM_ENTRIES — 0 would answer no entries at all, and a
+    wider tail would dump an unbounded slice of the stream."""
+    query = urlparse(uri).query
+    raw = parse_qs(query).get("count")
+    if not raw:
+        return DEFAULT_STREAM_ENTRIES
+    try:
+        count = int(raw[0])
+    except ValueError:
+        raise ValueError(
+            "cinder://stream count must be an integer: %s" % raw[0])
+    if count < 1 or count > MAX_STREAM_ENTRIES:
+        raise ValueError(
+            "cinder://stream count must be between 1 and %d, got %d"
+            % (MAX_STREAM_ENTRIES, count))
+    return count
+
+
+def _read_stream_resource(client, uri):
+    """cinder://stream/<key>[?count=n]: the stream's XINFO STREAM
+    summary plus its newest entries first, as JSON. A missing key
+    is a not-found error, as for cinder://key/<key>; a key that
+    is not a stream fails with WRONGTYPE from XINFO STREAM. The
+    entries come from XREVRANGE, so they are newest first — a
+    resource reader usually wants the tail, not the head."""
+    rest = uri[len(STREAM_URI_PREFIX):]
+    key_part, _, _query = rest.partition("?")
+    key = unquote(key_part)
+    if not key:
+        raise ValueError("cinder://stream/ requires a key")
+    count = _stream_count(uri)
+    if client.command("EXISTS", key) == 0:
+        raise ValueError("key not found: %s" % key)
+    info = _xinfo_stream_result(client.command("XINFO", "STREAM", key))
+    entries = _xrange_result(
+        client.command("XREVRANGE", key, "+", "-", "COUNT", str(count))
+        or [])
+    payload = {"key": key, "type": "stream"}
+    payload.update(info)
+    payload["entries"] = entries
+    return {
+        "uri": uri,
+        "mimeType": "application/json",
+        "text": json.dumps(payload),
+    }
 
 
 def _key_content(uri, key, kind, value, length=None):
