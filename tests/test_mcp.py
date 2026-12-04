@@ -344,6 +344,9 @@ class FakeCinder(threading.Thread):
         # Hash-field TTLs: key -> {field: expires_at epoch seconds}.
         # A field with no entry here has no expiry, as in cinder.
         self.hexpires = {}
+        # Unix time of the last SAVE/BGSAVE, 0 when no save has
+        # happened yet, as cinder's LASTSAVE reports it.
+        self.last_save = 0
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -3419,6 +3422,14 @@ class FakeCinder(threading.Thread):
             # expiring any whose TTL has passed first.
             return ":%d\r\n" % sum(
                 1 for k in list(self.store) if self._get(k) is not None)
+        elif name == "LASTSAVE":
+            return ":%d\r\n" % self.last_save
+        elif name == "SAVE":
+            self.last_save = int(time.time())
+            return "+OK\r\n"
+        elif name == "BGSAVE":
+            self.last_save = int(time.time())
+            return "+Background saving started\r\n"
         elif name == "DEL":
             n = sum(1 for k in args if self._get(k) is not None)
             for k in args:
@@ -4797,7 +4808,7 @@ class McpTests(unittest.TestCase):
         names = [t["name"] for t in listed["result"]["tools"]]
         self.assertEqual(
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
-                    "kv_dbsize",
+                    "kv_dbsize", "kv_lastsave",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
                     "kv_expire", "kv_pexpire",
                     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx",
@@ -7413,6 +7424,44 @@ class McpTests(unittest.TestCase):
         self.assertEqual(summary["ok"], 2)
         # The DBSIZE queued after the SET sees it: a and b.
         self.assertEqual(summary["results"][1]["result"], 2)
+
+    def _lastsave_result(self, arguments):
+        reply = self._call("tools/call", 1, {
+            "name": "kv_lastsave", "arguments": arguments,
+        })
+        self.assertNotIn("error", reply, arguments)
+        return json.loads(reply["result"]["content"][0]["text"])
+
+    def test_kv_lastsave_reports_last_save_time(self):
+        # No save has happened yet on a fresh fake: 0. Once the
+        # fake records a save, LASTSAVE reports its epoch seconds.
+        self.assertEqual(self._lastsave_result({}), 0)
+        self.fake.last_save = 1796405412
+        self.assertEqual(self._lastsave_result({}), 1796405412)
+
+    def test_kv_lastsave_in_plain_and_atomic_batch(self):
+        self.fake.last_save = 1796405412
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_set", "key": "a", "value": "1"},
+                {"op": "kv_lastsave"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][1]["result"], 1796405412)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "b", "value": "2"},
+                {"op": "kv_lastsave"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][1]["result"], 1796405412)
 
     def test_kv_sscan_pages_through_a_set(self):
         self._seed_set("big", 250)
@@ -20943,6 +20992,15 @@ class McpTests(unittest.TestCase):
         self.assertIn(
             "op 22: kv_zrevrangebyscore is a read, not a write", text)
 
+    def test_prompts_get_write_safety_lastsave_is_a_read(self):
+        plan = [
+            {"op": "kv_lastsave"},
+            {"op": "kv_set", "key": "a", "value": "v"},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 2 op(s), 1 audited, 1 not audited.", text)
+        self.assertIn("op 0: kv_lastsave is a read, not a write", text)
+
     def test_prompts_get_write_safety_bit_tools(self):
         self._call("tools/call", 1, {
             "name": "kv_set", "arguments": {"key": "bits", "value": "foobar"},
@@ -26817,6 +26875,33 @@ class LiveCinderMigrationTests(unittest.TestCase):
         # before expecting the count to drop.
         self.assertIsNone(self._tool("kv_get", {"key": "db:soon"}))
         self.assertEqual(self._tool("kv_dbsize", {}), before + 1)
+
+    def test_live_lastsave(self):
+        """kv_lastsave against a real cinder 0.89.0: the Unix time
+        of the last successful SAVE or BGSAVE. A fresh instance
+        that has never saved reports 0; after a real SAVE over a
+        raw socket, the tool reports the epoch of that save — and
+        agrees with INFO's rdb_last_save_time, the same value
+        cinder 0.89.0's LASTSAVE is defined against."""
+        before = self._tool("kv_lastsave", {})
+        self.assertGreaterEqual(before, 0)
+        with socket.create_connection(
+                ("127.0.0.1", self.PORT), timeout=5) as sock:
+            f = sock.makefile("rb")
+            sock.sendall(b"*1\r\n$4\r\nSAVE\r\n")
+            self.assertEqual(f.readline(), b"+OK\r\n")
+            sock.sendall(b"*1\r\n$4\r\nINFO\r\n")
+            line = f.readline()
+            self.assertTrue(line.startswith(b"$"))
+            info = f.read(int(line[1:]) + 2).decode()
+        saved = self._tool("kv_lastsave", {})
+        self.assertGreaterEqual(saved, before)
+        self.assertGreater(saved, 0)
+        self.assertLessEqual(abs(saved - int(time.time())), 5)
+        rdb_last = [line for line in info.split("\r\n")
+                    if line.startswith("rdb_last_save_time:")]
+        self.assertEqual(len(rdb_last), 1)
+        self.assertEqual(int(rdb_last[0].split(":")[1]), saved)
 
     def test_live_hexpire_family(self):
         """kv_hexpire / kv_hpexpire / kv_hexpireat / kv_hpexpireat

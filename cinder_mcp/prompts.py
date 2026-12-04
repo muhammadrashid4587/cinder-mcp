@@ -161,7 +161,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_xgroup_delconsumer", "kv_xgroup_createconsumer",
     "kv_xtrim",
 )
-WRITE_SAFETY_READ_OPS = ("kv_get", "kv_keys", "kv_dbsize", "kv_ttl",
+WRITE_SAFETY_READ_OPS = ("kv_get", "kv_keys", "kv_dbsize", "kv_lastsave", "kv_ttl",
                          "kv_exists", "kv_type",
                          "kv_strlen", "kv_getrange", "kv_getbit",
                          "kv_bitcount", "kv_hscan",
