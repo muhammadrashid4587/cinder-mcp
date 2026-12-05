@@ -162,6 +162,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
+    "kv_rename", "kv_renamenx",
     "kv_xadd", "kv_xreadgroup", "kv_xgroup_create", "kv_xack",
     "kv_xclaim", "kv_xdel", "kv_xautoclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
     "kv_xgroup_delconsumer", "kv_xgroup_createconsumer",
@@ -3120,6 +3121,123 @@ def _audit_lmove(client, op):
     )
 
 
+def _rename_audit_args(op, name):
+    """The source and destination for a kv_rename / kv_renamenx op
+    in a write plan, validated like the tool's own arguments.
+    Anything else raises ValueError, so the caller reports the op
+    as not audited instead of guessing."""
+    source = op.get("source")
+    if not isinstance(source, str):
+        raise ValueError(
+            "%s source must be a string: %r" % (name, source)
+        )
+    destination = op.get("destination")
+    if not isinstance(destination, str):
+        raise ValueError(
+            "%s destination must be a string: %r" % (name, destination)
+        )
+    return source, destination
+
+
+def _audit_rename(client, op):
+    """Audit one kv_rename / kv_renamenx op: the source and the
+    destination are both probed live, because the rename moves the
+    value — whatever type it holds, TTL and all — deletes the source
+    name, and, for RENAME, destroys whatever the destination held.
+    RENAME has no WRONGTYPE: it moves any type. A missing source or
+    a source renamed onto itself errors in cinder and changes
+    nothing, and a RENAMENX onto an existing destination answers 0
+    and moves nothing, so all three are safe no-ops. Overwriting a
+    destination is judged like deleting it: risky when it never
+    expires, is large, or is a container, caution when it expires
+    soon enough to be a small expiring string. Moving a key that
+    never expires under a new name is caution — the value survives,
+    but the old name disappears — and moving one that expires is
+    safe. Returns (verdict, line)."""
+    name = op.get("op")
+    source, destination = _rename_audit_args(op, name)
+    if source == destination:
+        return "safe", (
+            "%s %r — no-op, the source and destination are the same "
+            "key" % (name, source)
+        )
+    if client.command("EXISTS", source) == 0:
+        return "safe", (
+            "%s %r — no-op, the source key does not exist"
+            % (name, source)
+        )
+    ttl = client.command("TTL", source)
+    if ttl == -2:
+        return "safe", (
+            "%s %r — no-op, the source expired while auditing"
+            % (name, source)
+        )
+    try:
+        kind, _size_value, size, _sample = _inspect_key(client, source)
+    except ValueError:
+        return "safe", (
+            "%s %r — no-op, the source expired while auditing"
+            % (name, source)
+        )
+    dest_exists = client.command("EXISTS", destination) != 0
+    if dest_exists:
+        if name == "kv_renamenx":
+            return "safe", (
+                "kv_renamenx %r — no-op, the destination %r already "
+                "exists" % (source, destination)
+            )
+        dest_ttl = client.command("TTL", destination)
+        if dest_ttl == -2:
+            # The destination expired while auditing; the rename
+            # creates it.
+            dest_exists = False
+        else:
+            try:
+                dest_kind, dest_size_value, dest_size, _ds = (
+                    _inspect_key(client, destination))
+            except ValueError:
+                # The destination expired while auditing; the
+                # rename creates it.
+                dest_exists = False
+            else:
+                large = (
+                    (dest_kind == "string"
+                     and dest_size_value >= HEALTH_BIG_STRING_BYTES)
+                    or (dest_kind != "string"
+                        and dest_size_value
+                        >= HEALTH_BIG_CONTAINER_ELEMENTS)
+                )
+                if dest_ttl == -1 or large or dest_kind != "string":
+                    flags = []
+                    if dest_ttl == -1:
+                        flags.append("never expires")
+                    if large:
+                        flags.append("is large (%s)" % dest_size)
+                    if dest_kind != "string":
+                        flags.append(
+                            "is a %s of %s" % (dest_kind, dest_size))
+                    return "risky", (
+                        "kv_rename %r — would overwrite %r, which %s"
+                        % (source, destination, "; ".join(flags))
+                    )
+                return "caution", (
+                    "kv_rename %r — overwrites %r, a %s of %s that "
+                    "expires in %s"
+                    % (source, destination, dest_kind, dest_size,
+                       _format_ttl(dest_ttl))
+                )
+    dest_text = "creating %r" % destination
+    if ttl == -1:
+        return "caution", (
+            "%s %r — renames a %s of %s that never expires, %s"
+            % (name, source, kind, size, dest_text)
+        )
+    return "safe", (
+        "%s %r — renames a %s of %s that expires in %s, %s"
+        % (name, source, kind, size, _format_ttl(ttl), dest_text)
+    )
+
+
 def _audit_bitop(client, op):
     """Audit one kv_bitop op: the destination and every source are
     probed live, because the op reads the sources, overwrites the
@@ -4386,6 +4504,8 @@ def _audit_write_op(client, op):
     that would delete a never-expiring or large stream outright, an
     LMOVE out of a container, into a container, or that would
     delete a never-expiring source by taking its only element,
+    a RENAME that would overwrite a destination that never expires,
+    is large, or is a container,
     a ZPOP that would drain a never-expiring or large
     sorted set, an HDEL, SREM or ZREM that would remove every
     field or member of a never-expiring or large container, an
@@ -4441,7 +4561,9 @@ def _audit_write_op(client, op):
     expires or deletes a stream that expires soon, a SETRANGE that
     overwrites part of a large
     string, or an LMOVE that moves one element out of a list with
-    more to spare or empties a source that expires soon, a GEOADD
+    more to spare or empties a source that expires soon, a RENAME
+    that renames a key that never expires or overwrites a
+    destination that expires, a GEOADD
     that creates a geo set with no expiry or moves members of an
     existing one (NX never moves a member, so it only adds; XX
     never creates a key or adds a member, so it is a no-op on a
@@ -4457,6 +4579,8 @@ def _audit_write_op(client, op):
     field, an EXPIRE on an existing key, a GETEX that
     only reads a value, an HDEL, SREM, ZREM, LPOP, RPOP,
     LPUSHX, RPUSHX, or LTRIM on a missing key, an LMOVE out of a missing key or within one key, a
+    RENAME out of a missing key or onto itself, a RENAMENX onto an
+    existing destination, a
     SETRANGE that overwrites part of a string or writes an empty
     value, a SETBIT that flips one bit of a string or finds the
     bit already set, a BITFIELD that changes fields of a string
@@ -4465,7 +4589,9 @@ def _audit_write_op(client, op):
     kv_mset has no single key — it writes several at once — so it
     is audited by _audit_mset instead of the single-key flow below.
     kv_lmove has two keys — a source and a destination — so it is
-    audited by _audit_lmove instead. kv_bitop writes a destination
+    audited by _audit_lmove instead. kv_rename and kv_renamenx
+    have two keys too — a source and a destination — so they are
+    audited by _audit_rename instead. kv_bitop writes a destination
     from several sources, so it is audited by _audit_bitop
     instead. kv_pfmerge writes a destination from several sources,
     so it is audited by _audit_pfmerge instead. kv_zunionstore,
@@ -4487,6 +4613,11 @@ def _audit_write_op(client, op):
         # LMOVE writes two keys at once — a source and a
         # destination — so it is audited on its own.
         return _audit_lmove(client, op)
+    if name in ("kv_rename", "kv_renamenx"):
+        # RENAME / RENAMENX move a value between two keys — a
+        # source and a destination — so they are audited on their
+        # own.
+        return _audit_rename(client, op)
     if name == "kv_bitop":
         # BITOP writes a destination from several sources, so it
         # is audited on its own.

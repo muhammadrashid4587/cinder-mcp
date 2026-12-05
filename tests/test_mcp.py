@@ -1572,6 +1572,26 @@ class FakeCinder(threading.Thread):
             else:
                 dest.append(element)
             return self._bulk(element)
+        elif name in ("RENAME", "RENAMENX") and len(args) == 2:
+            if args[0] == args[1]:
+                return ("-ERR source and destination objects are the "
+                        "same\r\n")
+            # _get reaps an expired source, so renaming one is a
+            # missing key, as in real cinder.
+            if self._get(args[0]) is None:
+                return "-ERR no such key\r\n"
+            if name == "RENAMENX" and self._get(args[1]) is not None:
+                return ":0\r\n"
+            # The value, type, and TTL move with the entry, as in
+            # real cinder; overwriting the destination deletes
+            # whatever it held first. A renamed hash keeps its
+            # field TTLs under the new name.
+            self.store[args[1]] = self.store.pop(args[0])
+            if args[0] in self.hexpires:
+                self.hexpires[args[1]] = self.hexpires.pop(args[0])
+            if name == "RENAMENX":
+                return ":1\r\n"
+            return "+OK\r\n"
         elif name == "SMEMBERS" and len(args) == 1:
             return self._container_items(args[0], set)
         elif name == "SADD" and len(args) >= 2:
@@ -5078,6 +5098,7 @@ class McpTests(unittest.TestCase):
                     "kv_lpop", "kv_rpop",
                     "kv_lindex", "kv_lset", "kv_linsert",
                     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
+                    "kv_rename", "kv_renamenx",
                     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard",
                     "kv_srem", "kv_sismember",
                     "kv_batch"]
@@ -18517,6 +18538,199 @@ class McpTests(unittest.TestCase):
         })
         self.assertEqual(untouched["result"]["content"][0]["text"], "0")
 
+    def test_tools_call_rename_moves_any_type_and_keeps_ttl(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "old", "value": "v", "ex": 3600},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set",
+            "arguments": {"key": "taken", "value": "stale"},
+        })
+        # RENAME overwrites the destination whatever it held.
+        renamed = self._call("tools/call", 3, {
+            "name": "kv_rename",
+            "arguments": {"source": "old", "destination": "taken"},
+        })
+        self.assertEqual(renamed["result"]["content"][0]["text"], "OK")
+        self.assertEqual(
+            self._call("tools/call", 4, {
+                "name": "kv_exists", "arguments": {"key": "old"},
+            })["result"]["content"][0]["text"], "0")
+        self.assertEqual(
+            self._call("tools/call", 5, {
+                "name": "kv_get", "arguments": {"key": "taken"},
+            })["result"]["content"][0]["text"], "v")
+        # The TTL moved with the value.
+        ttl = self._call("tools/call", 6, {
+            "name": "kv_ttl", "arguments": {"key": "taken"},
+        })
+        self.assertGreater(
+            int(ttl["result"]["content"][0]["text"]), 0)
+        self.assertLessEqual(
+            int(ttl["result"]["content"][0]["text"]), 3600)
+        # RENAME moves any type, not just strings: a list keeps
+        # its elements and order under the new name.
+        self._call("tools/call", 7, {
+            "name": "kv_rpush",
+            "arguments": {"key": "q", "elements": ["a", "b", "c"]},
+        })
+        moved_list = self._call("tools/call", 8, {
+            "name": "kv_rename",
+            "arguments": {"source": "q", "destination": "q2"},
+        })
+        self.assertEqual(moved_list["result"]["content"][0]["text"], "OK")
+        self.assertEqual(
+            json.loads(self._call("tools/call", 9, {
+                "name": "kv_lrange", "arguments": {"key": "q2"},
+            })["result"]["content"][0]["text"]),
+            ["a", "b", "c"])
+
+    def test_tools_call_renamenx_answers_0_when_destination_exists(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "a", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set", "arguments": {"key": "b", "value": "kept"},
+        })
+        # The destination exists, so nothing moves and the source
+        # stays put.
+        kept = self._call("tools/call", 3, {
+            "name": "kv_renamenx",
+            "arguments": {"source": "a", "destination": "b"},
+        })
+        self.assertEqual(kept["result"]["content"][0]["text"], "0")
+        self.assertEqual(
+            self._call("tools/call", 4, {
+                "name": "kv_get", "arguments": {"key": "a"},
+            })["result"]["content"][0]["text"], "v")
+        self.assertEqual(
+            self._call("tools/call", 5, {
+                "name": "kv_get", "arguments": {"key": "b"},
+            })["result"]["content"][0]["text"], "kept")
+        # Onto a free name it renames and answers 1.
+        moved = self._call("tools/call", 6, {
+            "name": "kv_renamenx",
+            "arguments": {"source": "a", "destination": "c"},
+        })
+        self.assertEqual(moved["result"]["content"][0]["text"], "1")
+        self.assertEqual(
+            self._call("tools/call", 7, {
+                "name": "kv_exists", "arguments": {"key": "a"},
+            })["result"]["content"][0]["text"], "0")
+        self.assertEqual(
+            self._call("tools/call", 8, {
+                "name": "kv_get", "arguments": {"key": "c"},
+            })["result"]["content"][0]["text"], "v")
+
+    def test_tools_call_rename_errors(self):
+        # A missing source errors and changes nothing.
+        missing = self._call("tools/call", 1, {
+            "name": "kv_rename",
+            "arguments": {"source": "ghost", "destination": "x"},
+        })
+        self.assertIn("error", missing)
+        self.assertIn("no such key", missing["error"]["message"])
+        missing_nx = self._call("tools/call", 2, {
+            "name": "kv_renamenx",
+            "arguments": {"source": "ghost", "destination": "x"},
+        })
+        self.assertIn("error", missing_nx)
+        self.assertIn("no such key", missing_nx["error"]["message"])
+        # Renaming a key onto itself errors too.
+        self._call("tools/call", 3, {
+            "name": "kv_set", "arguments": {"key": "a", "value": "v"},
+        })
+        same = self._call("tools/call", 4, {
+            "name": "kv_rename",
+            "arguments": {"source": "a", "destination": "a"},
+        })
+        self.assertIn("error", same)
+        self.assertIn("same", same["error"]["message"])
+        same_nx = self._call("tools/call", 5, {
+            "name": "kv_renamenx",
+            "arguments": {"source": "a", "destination": "a"},
+        })
+        self.assertIn("error", same_nx)
+        self.assertIn("same", same_nx["error"]["message"])
+        # The key survived both failed renames.
+        self.assertEqual(
+            self._call("tools/call", 6, {
+                "name": "kv_get", "arguments": {"key": "a"},
+            })["result"]["content"][0]["text"], "v")
+
+    def test_tools_call_rename_rejects_bad_arguments(self):
+        for i, call in enumerate([
+            {"name": "kv_rename",
+             "arguments": {"source": "a"}},
+            {"name": "kv_rename",
+             "arguments": {"destination": "b"}},
+            {"name": "kv_rename",
+             "arguments": {"source": 7, "destination": "b"}},
+            {"name": "kv_rename",
+             "arguments": {"source": "a", "destination": ["b"]}},
+            {"name": "kv_renamenx",
+             "arguments": {"source": "a"}},
+            {"name": "kv_renamenx",
+             "arguments": {"destination": "b"}},
+            {"name": "kv_renamenx",
+             "arguments": {"source": "a", "destination": 7}},
+        ]):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_rename_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_set", "key": "a", "value": "v"},
+                {"op": "kv_set", "key": "b", "value": "kept"},
+                {"op": "kv_renamenx", "source": "a",
+                 "destination": "b"},
+                {"op": "kv_rename", "source": "a", "destination": "c"},
+                {"op": "kv_get", "key": "c"},
+                {"op": "kv_exists", "key": "a"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 6)
+        self.assertEqual(summary["results"][2]["result"], 0)
+        self.assertEqual(summary["results"][3]["result"], "OK")
+        self.assertEqual(summary["results"][4]["result"], "v")
+        self.assertEqual(summary["results"][5]["result"], 0)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "a2", "value": "v"},
+                {"op": "kv_renamenx", "source": "a2",
+                 "destination": "c2"},
+                {"op": "kv_get", "key": "c2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][1]["result"], 1)
+        self.assertEqual(summary["results"][2]["result"], "v")
+        # A rename of a missing source fails at EXEC time and is
+        # recorded in place while the rest still run.
+        failed = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "a3", "value": "v"},
+                {"op": "kv_rename", "source": "ghost",
+                 "destination": "c3"},
+                {"op": "kv_get", "key": "a3"},
+            ]},
+        })
+        summary = json.loads(failed["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["failed"], 1)
+        self.assertIn("no such key",
+                      summary["results"][1]["error"])
+
     def test_tools_call_set_add_members_card(self):
         added = self._call("tools/call", 1, {
             "name": "kv_sadd",
@@ -23284,6 +23498,118 @@ class McpTests(unittest.TestCase):
         self.assertIn(
             "op 17: kv_lmove 'ghost' — no-op, the source key does "
             "not exist",
+            safe,
+        )
+
+    def test_prompts_get_write_safety_covers_rename_ops(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "plain", "value": "v"},
+        })
+        self.fake.store["soon"] = ("v", time.time() + 3600)
+        self.fake.store["soon-str"] = ("w", time.time() + 3600)
+        self.fake.store["todo"] = (["buy milk", "ship it"], None)
+        self.fake.store["soon-list"] = (["a", "b"], time.time() + 3600)
+        self._call("tools/call", 2, {
+            "name": "kv_set",
+            "arguments": {"key": "big", "value": "x" * 2000},
+        })
+        plan = [
+            {"op": "kv_rename", "source": "plain",
+             "destination": "free"},
+            {"op": "kv_rename", "source": "soon",
+             "destination": "free2"},
+            {"op": "kv_rename", "source": "ghost",
+             "destination": "free"},
+            {"op": "kv_rename", "source": "plain",
+             "destination": "plain"},
+            {"op": "kv_rename", "source": "soon",
+             "destination": "todo"},
+            {"op": "kv_rename", "source": "soon",
+             "destination": "soon-list"},
+            {"op": "kv_rename", "source": "soon",
+             "destination": "soon-str"},
+            {"op": "kv_rename", "source": "soon",
+             "destination": "big"},
+            {"op": "kv_renamenx", "source": "plain",
+             "destination": "todo"},
+            {"op": "kv_renamenx", "source": "plain",
+             "destination": "free3"},
+            {"op": "kv_renamenx", "source": "soon",
+             "destination": "free4"},
+            {"op": "kv_renamenx", "source": "ghost",
+             "destination": "free"},
+            {"op": "kv_rename", "source": "plain"},
+            {"op": "kv_renamenx", "source": 7, "destination": "x"},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 14 op(s), 12 audited, 2 not audited.", text)
+        self.assertIn(
+            "op 12: kv_rename destination must be a string: None",
+            text)
+        self.assertIn(
+            "op 13: kv_renamenx source must be a string: 7",
+            text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 4: kv_rename 'soon' — would overwrite 'todo', which "
+            "never expires; is a list of 2 elements",
+            risky,
+        )
+        self.assertIn(
+            "op 5: kv_rename 'soon' — would overwrite 'soon-list', "
+            "which is a list of 2 elements",
+            risky,
+        )
+        self.assertIn(
+            "op 7: kv_rename 'soon' — would overwrite 'big', which "
+            "never expires; is large (2000 bytes)",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_rename 'plain' — renames a string of 1 bytes "
+            "that never expires, creating 'free'",
+            caution,
+        )
+        self.assertIn(
+            "op 6: kv_rename 'soon' — overwrites 'soon-str', a "
+            "string of 1 bytes that expires in ",
+            caution,
+        )
+        self.assertIn(
+            "op 9: kv_renamenx 'plain' — renames a string of 1 "
+            "bytes that never expires, creating 'free3'",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_rename 'soon' — renames a string of 1 bytes "
+            "that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 2: kv_rename 'ghost' — no-op, the source key does "
+            "not exist",
+            safe,
+        )
+        self.assertIn(
+            "op 3: kv_rename 'plain' — no-op, the source and "
+            "destination are the same key",
+            safe,
+        )
+        self.assertIn(
+            "op 8: kv_renamenx 'plain' — no-op, the destination "
+            "'todo' already exists",
+            safe,
+        )
+        self.assertIn(
+            "op 10: kv_renamenx 'soon' — renames a string of 1 "
+            "bytes that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 11: kv_renamenx 'ghost' — no-op, the source key "
+            "does not exist",
             safe,
         )
 
@@ -30424,6 +30750,248 @@ class LiveCinderMigrationTests(unittest.TestCase):
         self.assertTrue(aborted["aborted"])
         self.assertEqual(
             self._tool("kv_get", {"key": "w:live"}), 99)
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderRenameTests(unittest.TestCase):
+    """kv_rename / kv_renamenx against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves the
+    commands themselves on cinder 0.99.0: RENAME overwrites its
+    destination whatever it held and keeps the source's TTL, RENAMENX
+    answers 0 when the destination exists and 1 when it renames,
+    both error on a missing source or when source and destination
+    are the same, and both move any type. Runs on scratch port 7782
+    with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7782
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"), "cinder-mcp-live-rename-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            # Scalar results (a moved value, "OK") are raw text.
+            return text
+
+    def test_live_rename_overwrites_and_keeps_ttl(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "rn:old", "value": "v",
+                                 "ex": 3600}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_set", {"key": "rn:taken", "value": "stale"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_rename", {"source": "rn:old",
+                                    "destination": "rn:taken"}),
+            "OK")
+        self.assertEqual(self._tool("kv_exists", {"key": "rn:old"}), 0)
+        self.assertEqual(
+            self._tool("kv_get", {"key": "rn:taken"}), "v")
+        # The TTL moved with the value.
+        ttl = self._tool("kv_ttl", {"key": "rn:taken"})
+        self.assertGreater(ttl, 0)
+        self.assertLessEqual(ttl, 3600)
+
+    def test_live_renamenx_answers_0_and_1(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "rnx:a", "value": "v"}), "OK")
+        self.assertEqual(
+            self._tool("kv_set", {"key": "rnx:b", "value": "kept"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_renamenx", {"source": "rnx:a",
+                                      "destination": "rnx:b"}),
+            0)
+        self.assertEqual(self._tool("kv_get", {"key": "rnx:a"}), "v")
+        self.assertEqual(
+            self._tool("kv_get", {"key": "rnx:b"}), "kept")
+        self.assertEqual(
+            self._tool("kv_renamenx", {"source": "rnx:a",
+                                      "destination": "rnx:c"}),
+            1)
+        self.assertEqual(self._tool("kv_exists", {"key": "rnx:a"}), 0)
+        self.assertEqual(self._tool("kv_get", {"key": "rnx:c"}), "v")
+
+    def test_live_rename_errors(self):
+        missing = self._call("tools/call", 1, {
+            "name": "kv_rename",
+            "arguments": {"source": "rn:ghost", "destination": "rn:x"},
+        })
+        self.assertIn("error", missing)
+        self.assertIn("no such key", missing["error"]["message"])
+        missing_nx = self._call("tools/call", 2, {
+            "name": "kv_renamenx",
+            "arguments": {"source": "rn:ghost", "destination": "rn:x"},
+        })
+        self.assertIn("error", missing_nx)
+        self.assertIn("no such key", missing_nx["error"]["message"])
+        self.assertEqual(
+            self._tool("kv_set", {"key": "rn:self", "value": "v"}),
+            "OK")
+        same = self._call("tools/call", 3, {
+            "name": "kv_rename",
+            "arguments": {"source": "rn:self", "destination": "rn:self"},
+        })
+        self.assertIn("error", same)
+        self.assertIn("same", same["error"]["message"])
+        self.assertEqual(
+            self._tool("kv_get", {"key": "rn:self"}), "v")
+
+    def test_live_rename_moves_a_list(self):
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "rn:q",
+                                   "elements": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_rename", {"source": "rn:q",
+                                    "destination": "rn:q2"}),
+            "OK")
+        self.assertEqual(self._tool("kv_exists", {"key": "rn:q"}), 0)
+        self.assertEqual(
+            self._tool("kv_lrange", {"key": "rn:q2",
+                                    "start": 0, "stop": -1}),
+            ["a", "b", "c"])
+
+    def test_live_rename_in_plain_and_atomic_batch(self):
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_set", "key": "rnb:a", "value": "v"},
+            {"op": "kv_set", "key": "rnb:b", "value": "kept"},
+            {"op": "kv_renamenx", "source": "rnb:a",
+             "destination": "rnb:b"},
+            {"op": "kv_rename", "source": "rnb:a",
+             "destination": "rnb:c"},
+            {"op": "kv_get", "key": "rnb:c"},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        self.assertEqual(plain["results"][2]["result"], 0)
+        self.assertEqual(plain["results"][3]["result"], "OK")
+        self.assertEqual(plain["results"][4]["result"], "v")
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_set", "key": "rnb:a2", "value": "v"},
+            {"op": "kv_renamenx", "source": "rnb:a2",
+             "destination": "rnb:c2"},
+            {"op": "kv_get", "key": "rnb:c2"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(atomic["results"][1]["result"], 1)
+        self.assertEqual(atomic["results"][2]["result"], "v")
+
+    def test_live_rename_write_safety_verdicts(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "rna:plain", "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_set", {"key": "rna:soon", "value": "v",
+                                 "ex": 3600}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "rna:todo",
+                                   "elements": ["a", "b"]}),
+            2)
+        plan = [
+            {"op": "kv_rename", "source": "rna:plain",
+             "destination": "rna:free"},
+            {"op": "kv_rename", "source": "rna:soon",
+             "destination": "rna:free2"},
+            {"op": "kv_rename", "source": "rna:ghost",
+             "destination": "rna:free"},
+            {"op": "kv_rename", "source": "rna:soon",
+             "destination": "rna:todo"},
+            {"op": "kv_renamenx", "source": "rna:plain",
+             "destination": "rna:todo"},
+            {"op": "kv_renamenx", "source": "rna:soon",
+             "destination": "rna:free3"},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 6 op(s), 6 audited, 0 not audited.", text)
+        self.assertIn(
+            "op 3: kv_rename 'rna:soon' — would overwrite "
+            "'rna:todo', which never expires; is a list of 2 elements",
+            text.split("Risky (")[1].split("\n\n")[0],
+        )
+        self.assertIn(
+            "op 0: kv_rename 'rna:plain' — renames a string of 1 "
+            "bytes that never expires, creating 'rna:free'",
+            text.split("Caution (")[1].split("\n\n")[0],
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_rename 'rna:soon' — renames a string of 1 "
+            "bytes that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 2: kv_rename 'rna:ghost' — no-op, the source key "
+            "does not exist",
+            safe,
+        )
+        self.assertIn(
+            "op 4: kv_renamenx 'rna:plain' — no-op, the destination "
+            "'rna:todo' already exists",
+            safe,
+        )
+        self.assertIn(
+            "op 5: kv_renamenx 'rna:soon' — renames a string of 1 "
+            "bytes that expires in ",
+            safe,
+        )
 
 
 if __name__ == "__main__":
