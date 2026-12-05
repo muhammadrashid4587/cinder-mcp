@@ -23902,6 +23902,268 @@ class McpTests(unittest.TestCase):
             safe,
         )
 
+    def test_prompts_get_write_safety_covers_add_ops(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "team", "members": ["amy", "bo"]},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "soon-set", "members": ["x"]},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_expire",
+            "arguments": {"key": "soon-set", "seconds": 3600},
+        })
+        self._call("tools/call", 4, {
+            "name": "kv_set", "arguments": {"key": "name", "value": "alice"},
+        })
+        self._call("tools/call", 5, {
+            "name": "kv_hset",
+            "arguments": {"key": "user",
+                          "fields": {"name": "amy", "city": "phl"}},
+        })
+        self._call("tools/call", 6, {
+            "name": "kv_hset",
+            "arguments": {"key": "soon-hash", "fields": {"a": "1"}},
+        })
+        self._call("tools/call", 7, {
+            "name": "kv_expire",
+            "arguments": {"key": "soon-hash", "seconds": 3600},
+        })
+        self._call("tools/call", 8, {
+            "name": "kv_zadd",
+            "arguments": {"key": "board",
+                          "members": {"amy": 10, "bo": 20}},
+        })
+        self._call("tools/call", 9, {
+            "name": "kv_zadd",
+            "arguments": {"key": "soon-board", "members": {"cy": 5}},
+        })
+        self._call("tools/call", 10, {
+            "name": "kv_expire",
+            "arguments": {"key": "soon-board", "seconds": 3600},
+        })
+        self.fake.store["todo"] = (["buy milk", "ship it"], None)
+        plan = [
+            {"op": "kv_sadd", "key": "team", "members": ["amy"]},
+            {"op": "kv_sadd", "key": "team", "members": ["cy"]},
+            {"op": "kv_sadd", "key": "soon-set", "members": ["y"]},
+            {"op": "kv_sadd", "key": "name", "members": ["z"]},
+            {"op": "kv_sadd", "key": "todo", "members": ["z"]},
+            {"op": "kv_sadd", "key": "brand-new", "members": ["z"]},
+            {"op": "kv_sadd", "key": "team"},
+            {"op": "kv_sadd", "key": "team", "members": [1]},
+            {"op": "kv_hset", "key": "user", "fields": {"name": "amy"}},
+            {"op": "kv_hset", "key": "user",
+             "fields": {"name": "amy", "city": "phl", "extra": "x"}},
+            {"op": "kv_hset", "key": "soon-hash", "fields": {"b": "2"}},
+            {"op": "kv_hset", "key": "name", "fields": {"f": "v"}},
+            {"op": "kv_hset", "key": "todo", "fields": {"f": "v"}},
+            {"op": "kv_hset", "key": "brand-new", "fields": {"f": "v"}},
+            {"op": "kv_hset", "key": "user", "fields": {}},
+            {"op": "kv_hset", "key": "user", "fields": {"f": 1}},
+            {"op": "kv_zadd", "key": "board", "members": {"amy": 10}},
+            {"op": "kv_zadd", "key": "board", "members": {"amy": 15}},
+            {"op": "kv_zadd", "key": "board", "members": {"cy": 30}},
+            {"op": "kv_zadd", "key": "board",
+             "members": {"amy": 25, "cy": 30}},
+            {"op": "kv_zadd", "key": "soon-board", "members": {"cy": 5}},
+            {"op": "kv_zadd", "key": "soon-board", "members": {"dan": 7}},
+            {"op": "kv_zadd", "key": "board", "members": {"amy": 10},
+             "nx": True},
+            {"op": "kv_zadd", "key": "board", "members": {"cy": 30},
+             "xx": True},
+            {"op": "kv_zadd", "key": "board", "members": {"amy": 5},
+             "gt": True},
+            {"op": "kv_zadd", "key": "board", "members": {"amy": 30},
+             "lt": True},
+            {"op": "kv_zadd", "key": "board", "members": {"amy": 1},
+             "incr": True},
+            {"op": "kv_zadd", "key": "name", "members": {"m": 1}},
+            {"op": "kv_zadd", "key": "todo", "members": {"m": 1}},
+            {"op": "kv_zadd", "key": "brand-new", "members": {"m": 1}},
+            {"op": "kv_zadd", "key": "ghost", "members": {"m": 1},
+             "xx": True},
+            {"op": "kv_zadd", "key": "board", "members": {}},
+            {"op": "kv_zadd", "key": "board", "members": {"m": "x"}},
+            {"op": "kv_zadd", "key": "board",
+             "members": {"a": 1, "b": 2}, "incr": True},
+            {"op": "kv_zadd", "key": "board", "members": {"a": 1},
+             "nx": True, "xx": True},
+            {"op": "kv_zadd", "key": "board", "members": {"a": 1},
+             "gt": True, "lt": True},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 36 op(s), 27 audited, 9 not audited.", text)
+        self.assertIn(
+            "op 6: kv_sadd members must be a non-empty list: None",
+            text)
+        self.assertIn(
+            "op 7: kv_sadd members must be strings: [1]",
+            text)
+        self.assertIn(
+            "op 14: kv_hset fields must be a non-empty object: {}",
+            text)
+        self.assertIn(
+            "op 15: kv_hset fields must map string field names to "
+            "string values: {'f': 1}",
+            text)
+        self.assertIn(
+            "op 31: kv_zadd members must be a non-empty object: {}",
+            text)
+        self.assertIn(
+            "op 32: kv_zadd scores must be numbers: 'x'",
+            text)
+        self.assertIn(
+            "op 33: kv_zadd incr takes exactly one member",
+            text)
+        self.assertIn(
+            "op 34: kv_zadd nx and xx cannot be used together",
+            text)
+        self.assertIn(
+            "op 35: kv_zadd gt and lt cannot be used together",
+            text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_sadd 'name' — would fail with WRONGTYPE: the "
+            "key is a string of 5 bytes",
+            risky,
+        )
+        self.assertIn(
+            "op 4: kv_sadd 'todo' — would fail with WRONGTYPE: the "
+            "key is a list of 2 elements",
+            risky,
+        )
+        self.assertIn(
+            "op 11: kv_hset 'name' — would fail with WRONGTYPE: the "
+            "key is a string of 5 bytes",
+            risky,
+        )
+        self.assertIn(
+            "op 12: kv_hset 'todo' — would fail with WRONGTYPE: the "
+            "key is a list of 2 elements",
+            risky,
+        )
+        self.assertIn(
+            "op 27: kv_zadd 'name' — would fail with WRONGTYPE: the "
+            "key is a string of 5 bytes",
+            risky,
+        )
+        self.assertIn(
+            "op 28: kv_zadd 'todo' — would fail with WRONGTYPE: the "
+            "key is a list of 2 elements",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_sadd 'team' — adds 1 new member(s) to a set of "
+            "2 elements that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 5: kv_sadd 'brand-new' — creates a new set with no "
+            "expiry",
+            caution,
+        )
+        self.assertIn(
+            "op 8: kv_hset 'user' — updates 1 field(s) of a hash that "
+            "never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 9: kv_hset 'user' — adds 1 new field(s) and updates 2 "
+            "field(s) in a hash that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 13: kv_hset 'brand-new' — creates a new hash with no "
+            "expiry",
+            caution,
+        )
+        self.assertIn(
+            "op 17: kv_zadd 'board' — moves 1 member(s) to new scores "
+            "in a sorted set of 2 elements that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 18: kv_zadd 'board' — adds 1 new member(s) in a sorted "
+            "set of 2 elements that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 19: kv_zadd 'board' — adds 1 new member(s) and moves 1 "
+            "member(s) to new scores in a sorted set of 2 elements "
+            "that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 26: kv_zadd 'board' — moves 1 member(s) to new scores "
+            "in a sorted set of 2 elements that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 29: kv_zadd 'brand-new' — creates a new sorted set "
+            "with no expiry",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_sadd 'team' — no-op, every member is already in "
+            "the set",
+            safe,
+        )
+        self.assertIn(
+            "op 2: kv_sadd 'soon-set' — adds 1 new member(s) to a set "
+            "of 1 elements that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 10: kv_hset 'soon-hash' — adds 1 new field(s) in a "
+            "hash of 1 elements that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 16: kv_zadd 'board' — no-op, no member's score would "
+            "change",
+            safe,
+        )
+        self.assertIn(
+            "op 20: kv_zadd 'soon-board' — no-op, no member's score "
+            "would change",
+            safe,
+        )
+        self.assertIn(
+            "op 21: kv_zadd 'soon-board' — adds 1 new member(s) in a "
+            "sorted set of 1 elements that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 22: kv_zadd 'board' — no-op, nx only adds new members "
+            "and all 1 are already in the set",
+            safe,
+        )
+        self.assertIn(
+            "op 23: kv_zadd 'board' — no-op, xx only updates members "
+            "already in the set and none of the 1 are",
+            safe,
+        )
+        self.assertIn(
+            "op 24: kv_zadd 'board' — no-op, no member's score would "
+            "change",
+            safe,
+        )
+        self.assertIn(
+            "op 25: kv_zadd 'board' — no-op, no member's score would "
+            "change",
+            safe,
+        )
+        self.assertIn(
+            "op 30: kv_zadd 'ghost' — no-op, xx only updates members "
+            "already in the set and the key does not exist",
+            safe,
+        )
+
     def test_prompts_get_write_safety_covers_geoadd(self):
         self._call("tools/call", 1, {
             "name": "kv_geoadd",
@@ -27925,6 +28187,161 @@ class LiveCinderMigrationTests(unittest.TestCase):
         self.assertEqual(summary["results"][0]["result"], "OK")
         self.assertGreaterEqual(summary["results"][1]["result"], 900)
         self.assertLessEqual(summary["results"][1]["result"], 1100)
+
+    def test_live_write_safety_add_ops(self):
+        """The write-safety audit for kv_sadd / kv_hset / kv_zadd
+        against a real cinder: a no-op add, a caution add to a
+        never-expiring container, a safe add to an expiring one,
+        WRONGTYPE on a string key, a create with no expiry, a
+        field update, a score that would not move, an NX add, an
+        XX no-op on a missing key, and a bad INCR rejected as not
+        audited instead of guessed at."""
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:team",
+                                   "members": ["amy", "bo"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:soon-set",
+                                   "members": ["x"]}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "ws:soon-set",
+                                     "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "ws:name", "value": "alice"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_hset", {"key": "ws:user",
+                                   "fields": {"name": "amy",
+                                            "city": "phl"}}),
+            2)
+        self.assertEqual(
+            self._tool("kv_hset", {"key": "ws:soon-hash",
+                                   "fields": {"a": "1"}}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "ws:soon-hash",
+                                     "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "ws:board",
+                                   "members": {"amy": 10, "bo": 20}}),
+            2)
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "ws:soon-board",
+                                   "members": {"cy": 5}}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "ws:soon-board",
+                                     "seconds": 3600}),
+            1)
+        plan = [
+            {"op": "kv_sadd", "key": "ws:team", "members": ["amy"]},
+            {"op": "kv_sadd", "key": "ws:team", "members": ["cy"]},
+            {"op": "kv_sadd", "key": "ws:soon-set", "members": ["y"]},
+            {"op": "kv_sadd", "key": "ws:name", "members": ["z"]},
+            {"op": "kv_sadd", "key": "ws:ghost", "members": ["z"]},
+            {"op": "kv_hset", "key": "ws:user",
+             "fields": {"name": "amy"}},
+            {"op": "kv_hset", "key": "ws:soon-hash",
+             "fields": {"b": "2"}},
+            {"op": "kv_hset", "key": "ws:name", "fields": {"f": "v"}},
+            {"op": "kv_zadd", "key": "ws:board",
+             "members": {"amy": 10}},
+            {"op": "kv_zadd", "key": "ws:board",
+             "members": {"amy": 15}},
+            {"op": "kv_zadd", "key": "ws:board",
+             "members": {"cy": 30}, "nx": True},
+            {"op": "kv_zadd", "key": "ws:soon-board",
+             "members": {"dan": 7}},
+            {"op": "kv_zadd", "key": "ws:board",
+             "members": {"amy": 10}, "xx": True},
+            {"op": "kv_zadd", "key": "ws:ghost",
+             "members": {"m": 1}, "xx": True},
+            {"op": "kv_zadd", "key": "ws:board",
+             "members": {"a": 1, "b": 2}, "incr": True},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 15 op(s), 14 audited, 1 not audited.", text)
+        self.assertIn(
+            "op 14: kv_zadd incr takes exactly one member", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_sadd 'ws:name' — would fail with WRONGTYPE: the "
+            "key is a string of 5 bytes",
+            risky,
+        )
+        self.assertIn(
+            "op 7: kv_hset 'ws:name' — would fail with WRONGTYPE: the "
+            "key is a string of 5 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_sadd 'ws:team' — adds 1 new member(s) to a set "
+            "of 2 elements that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 4: kv_sadd 'ws:ghost' — creates a new set with no "
+            "expiry",
+            caution,
+        )
+        self.assertIn(
+            "op 5: kv_hset 'ws:user' — updates 1 field(s) of a hash "
+            "that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 9: kv_zadd 'ws:board' — moves 1 member(s) to new "
+            "scores in a sorted set of 2 elements that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 10: kv_zadd 'ws:board' — adds 1 new member(s) in a "
+            "sorted set of 2 elements that never expires",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_sadd 'ws:team' — no-op, every member is already "
+            "in the set",
+            safe,
+        )
+        self.assertIn(
+            "op 2: kv_sadd 'ws:soon-set' — adds 1 new member(s) to a "
+            "set of 1 elements that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 6: kv_hset 'ws:soon-hash' — adds 1 new field(s) in a "
+            "hash of 1 elements that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 8: kv_zadd 'ws:board' — no-op, no member's score "
+            "would change",
+            safe,
+        )
+        self.assertIn(
+            "op 11: kv_zadd 'ws:soon-board' — adds 1 new member(s) in "
+            "a sorted set of 1 elements that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 12: kv_zadd 'ws:board' — no-op, no member's score "
+            "would change",
+            safe,
+        )
+        self.assertIn(
+            "op 13: kv_zadd 'ws:ghost' — no-op, xx only updates "
+            "members already in the set and the key does not exist",
+            safe,
+        )
 
     def test_live_geoadd_geodist_geopos_geohash(self):
         """kv_geoadd / kv_geodist / kv_geopos / kv_geohash against

@@ -150,11 +150,14 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_hsetnx", "kv_hincrby", "kv_hincrbyfloat",
     "kv_hexpire", "kv_hpexpire", "kv_hexpireat", "kv_hpexpireat",
     "kv_hpersist",
+    "kv_hset",
     "kv_zpopmin", "kv_zpopmax",
+    "kv_zadd",
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
     "kv_pfadd", "kv_pfmerge",
     "kv_geoadd",
+    "kv_sadd",
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
     "kv_lset", "kv_linsert",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
@@ -293,7 +296,8 @@ PROMPTS = [
             "DECRs that would fail, HINCRBYs that would fail on a "
             "non-integer field or a container, HINCRBYFLOATs that "
             "would fail on a non-float field or a container, "
-            "HSETNXes that would fail on a container, APPENDs that "
+            "HSETNXes that would fail on a container, SADDs, HSETs "
+            "and ZADDs that would fail on a container, APPENDs that "
             "would fail, SETBITs that would fail on a container or "
             "with a bad offset, BITOPs that would fail on a container "
             "or overwrite a key that never expires, BITFIELDs that "
@@ -1300,6 +1304,99 @@ def _pfadd_audit_elements(op):
                 "kv_pfadd elements must be strings: %r" % (elements,)
             )
     return elements
+
+
+def _sadd_audit_members(op):
+    """The members for a kv_sadd op in a write plan, validated
+    like the tool's own argument: a non-empty list of strings.
+    Anything else raises ValueError, so the caller reports the op
+    as not audited instead of guessing."""
+    members = op.get("members")
+    if not isinstance(members, list) or not members:
+        raise ValueError(
+            "kv_sadd members must be a non-empty list: %r" % (members,)
+        )
+    for member in members:
+        if not isinstance(member, str):
+            raise ValueError(
+                "kv_sadd members must be strings: %r" % (members,)
+            )
+    return members
+
+
+def _hset_audit_fields(op):
+    """The fields for a kv_hset op in a write plan, validated
+    like the tool's own argument: a non-empty object of string
+    field names to string values. Anything else raises
+    ValueError, so the caller reports the op as not audited
+    instead of guessing. Returns the fields object."""
+    fields = op.get("fields")
+    if not isinstance(fields, dict) or not fields:
+        raise ValueError(
+            "kv_hset fields must be a non-empty object: %r" % (fields,)
+        )
+    for field, value in fields.items():
+        if not isinstance(field, str) or not isinstance(value, str):
+            raise ValueError(
+                "kv_hset fields must map string field names to string "
+                "values: %r" % (fields,)
+            )
+    return fields
+
+
+def _zadd_audit_members(op):
+    """The members for a kv_zadd op in a write plan, validated
+    like the tool's own arguments: a non-empty object of string
+    member names to numeric scores, NaN rejected. Anything else
+    raises ValueError, so the caller reports the op as not
+    audited instead of guessing. Returns the members object."""
+    members = op.get("members")
+    if not isinstance(members, dict) or not members:
+        raise ValueError(
+            "kv_zadd members must be a non-empty object: %r" % (members,)
+        )
+    for member, score in members.items():
+        if not isinstance(member, str):
+            raise ValueError(
+                "kv_zadd members must map string member names to "
+                "scores: %r" % (members,)
+            )
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            raise ValueError("kv_zadd scores must be numbers: %r" % (score,))
+        if isinstance(score, float) and score != score:
+            raise ValueError("kv_zadd scores must not be NaN: %r" % (score,))
+    return members
+
+
+def _zadd_audit_options(op):
+    """The NX / XX / GT / LT / CH / INCR flags for a kv_zadd op in
+    a write plan, validated like the tool's own arguments: each
+    flag must be a boolean when present, the combinations cinder
+    rejects — NX with XX, GT with LT, NX with GT or LT — raise
+    ValueError, and INCR needs exactly one member. Anything else
+    raises ValueError, so the caller reports the op as not
+    audited instead of guessing. Returns
+    (nx, xx, gt, lt, ch, incr)."""
+    flags = []
+    for name in ("nx", "xx", "gt", "lt", "ch", "incr"):
+        value = op.get(name, False)
+        if not isinstance(value, bool):
+            raise ValueError(
+                "kv_zadd %s must be true or false: %r" % (name, value)
+            )
+        flags.append(value)
+    nx, xx, gt, lt, _ch, incr = flags
+    if nx and xx:
+        raise ValueError("kv_zadd nx and xx cannot be used together")
+    if gt and lt:
+        raise ValueError("kv_zadd gt and lt cannot be used together")
+    if nx and (gt or lt):
+        raise ValueError("kv_zadd nx cannot be used with gt or lt")
+    if incr:
+        members = op.get("members")
+        if isinstance(members, dict) and len(members) != 1:
+            raise ValueError("kv_zadd incr takes exactly one member")
+    return tuple(flags)
 
 
 def _geoadd_audit_members(op):
@@ -4186,7 +4283,8 @@ def _audit_write_op(client, op):
     string, a GETDEL on a container, an INCR or DECR on
     a non-integer or a container, a HINCRBY on a non-integer field
     or a container, a HINCRBYFLOAT on a non-float field or a
-    container, a HSETNX on a container, an APPEND or SETRANGE on a
+    container, a HSETNX on a container, a SADD, HSET or ZADD on a
+    container, an APPEND or SETRANGE on a
     container, a SETRANGE with a negative offset, a SETBIT on a
     container or with an offset out of range, a BITOP on a
     container source or destination, a BITFIELD on a container or
@@ -4212,8 +4310,12 @@ def _audit_write_op(client, op):
     something but the damage is bounded — an overwrite or delete
     of a key that expires soon anyway, a SET, MSET, SETNX, APPEND,
     SETRANGE or GETSET that creates a key with no expiry, a PFADD
-    or PFMERGE that creates a HyperLogLog with no expiry, a
-    PFMERGE that discards an expiring destination's registers or
+    or PFMERGE that creates a HyperLogLog with no expiry, a SADD
+    that creates a set with no expiry or adds members to one that
+    never expires, an HSET that creates a hash with no expiry or
+    adds fields to one that never expires, a ZADD that creates a
+    sorted set with no expiry or moves members of one that never
+    expires, a PFMERGE that discards an expiring destination's registers or
     clears its expiry, an XADD that creates a stream with no
     expiry, appends to a stream that never expires, or trims
     entries off a stream that expires soon, an XREADGROUP that
@@ -4401,6 +4503,32 @@ def _audit_write_op(client, op):
             _pfadd_audit_elements(op)
             return "caution", (
                 "kv_pfadd %r — creates a new HyperLogLog with no "
+                "expiry" % key
+            )
+        if name == "kv_sadd":
+            _sadd_audit_members(op)
+            return "caution", (
+                "kv_sadd %r — creates a new set with no expiry" % key
+            )
+        if name == "kv_hset":
+            _hset_audit_fields(op)
+            return "caution", (
+                "kv_hset %r — creates a new hash with no expiry" % key
+            )
+        if name == "kv_zadd":
+            _zadd_audit_members(op)
+            nx, xx, _gt, _lt, _ch, _incr = _zadd_audit_options(op)
+            if xx:
+                # ZADD XX on a missing key adds nothing and
+                # creates nothing: only members already in the
+                # set are updated, and there is no set.
+                return "safe", (
+                    "kv_zadd %r — no-op, xx only updates members "
+                    "already in the set and the key does not exist"
+                    % key
+                )
+            return "caution", (
+                "kv_zadd %r — creates a new sorted set with no "
                 "expiry" % key
             )
         if name == "kv_geoadd":
@@ -4835,6 +4963,158 @@ def _audit_write_op(client, op):
             "kv_pfadd %r — adds %d element(s) to a HyperLogLog "
             "currently counting %d distinct element(s) that %s"
             % (key, len(elements), estimate, ttl_text)
+        )
+    if name == "kv_sadd":
+        # SADD only grows a set: members already in it change
+        # nothing, and new members only add — the set's size is
+        # no risk on its own, since nothing is removed. A
+        # SISMEMBER probe per member tells which are new; the
+        # op's own member list bounds the probes.
+        members = _sadd_audit_members(op)
+        if kind != "set":
+            return "risky", (
+                "kv_sadd %r — would fail with WRONGTYPE: the key is "
+                "a %s of %s" % (key, kind, size)
+            )
+        present = set()
+        for member in members:
+            if client.command("SISMEMBER", key, member) == 1:
+                present.add(member)
+        new = len(set(members) - present)
+        if new == 0:
+            return "safe", (
+                "kv_sadd %r — no-op, every member is already in the "
+                "set" % key
+            )
+        if ttl == -1:
+            return "caution", (
+                "kv_sadd %r — adds %d new member(s) to a set of %s "
+                "that never expires" % (key, new, size)
+            )
+        return "safe", (
+            "kv_sadd %r — adds %d new member(s) to a set of %s that "
+            "%s" % (key, new, size, ttl_text)
+        )
+    if name == "kv_hset":
+        # HSET adds new fields and overwrites the ones already
+        # there: new fields only grow the hash, while an
+        # overwritten field loses its old value — bounded damage,
+        # since the hash itself survives. An HMGET probe,
+        # chunked at 1000, tells which fields are new.
+        fields = _hset_audit_fields(op)
+        if kind != "hash":
+            return "risky", (
+                "kv_hset %r — would fail with WRONGTYPE: the key is "
+                "a %s of %s" % (key, kind, size)
+            )
+        names = list(fields)
+        current = []
+        for i in range(0, len(names), 1000):
+            current += client.command("HMGET", key, *names[i:i + 1000]) or []
+        new = sum(1 for value in current if value is None)
+        updated = len(names) - new
+        if new == 0:
+            if ttl == -1:
+                return "caution", (
+                    "kv_hset %r — updates %d field(s) of a hash that "
+                    "never expires" % (key, updated)
+                )
+            return "safe", (
+                "kv_hset %r — updates %d field(s) of a hash of %s "
+                "that %s" % (key, updated, size, ttl_text)
+            )
+        if updated:
+            what = ("adds %d new field(s) and updates %d field(s)"
+                    % (new, updated))
+        else:
+            what = "adds %d new field(s)" % new
+        if ttl == -1:
+            return "caution", (
+                "kv_hset %r — %s in a hash that never expires"
+                % (key, what)
+            )
+        return "safe", (
+            "kv_hset %r — %s in a hash of %s that %s"
+            % (key, what, size, ttl_text)
+        )
+    if name == "kv_zadd":
+        # ZADD adds new members and moves the ones already
+        # there to new scores: a member re-added at the same
+        # score changes nothing. A ZMSCORE probe, chunked at
+        # 1000, tells which members exist and at what score, so
+        # each member is judged against the flags — NX only
+        # adds, XX only updates, GT only moves a score up, LT
+        # only down, INCR adds the increment to the current
+        # score. CH only changes what the reply counts, not
+        # what is written. The set's size is no risk on its
+        # own, since nothing is removed.
+        members = _zadd_audit_members(op)
+        nx, xx, gt, lt, _ch, incr = _zadd_audit_options(op)
+        if kind != "zset":
+            return "risky", (
+                "kv_zadd %r — would fail with WRONGTYPE: the key is "
+                "a %s of %s" % (key, kind, size)
+            )
+        names = list(members)
+        current = []
+        for i in range(0, len(names), 1000):
+            current += client.command(
+                "ZMSCORE", key, *names[i:i + 1000]) or []
+        new = 0
+        moved = 0
+        for member, score in zip(names, current):
+            given = float(members[member])
+            if score is None:
+                if not xx:
+                    new += 1
+                continue
+            held = float(score)
+            if nx:
+                continue
+            if incr:
+                if given != 0:
+                    moved += 1
+            elif gt:
+                if given > held:
+                    moved += 1
+            elif lt:
+                if given < held:
+                    moved += 1
+            elif given != held:
+                moved += 1
+        if new == 0 and moved == 0:
+            if xx and not any(
+                    score is not None for score in current):
+                return "safe", (
+                    "kv_zadd %r — no-op, xx only updates members "
+                    "already in the set and none of the %d are"
+                    % (key, len(names))
+                )
+            if nx:
+                return "safe", (
+                    "kv_zadd %r — no-op, nx only adds new members "
+                    "and all %d are already in the set"
+                    % (key, len(names))
+                )
+            return "safe", (
+                "kv_zadd %r — no-op, no member's score would change"
+                % key
+            )
+        if new and moved:
+            what = ("adds %d new member(s) and moves %d member(s) to "
+                    "new scores" % (new, moved))
+        elif new:
+            what = "adds %d new member(s)" % new
+        else:
+            what = "moves %d member(s) to new scores" % moved
+        if ttl == -1:
+            return "caution", (
+                "kv_zadd %r — %s in a sorted set of %s that never "
+                "expires" % (key, what, size)
+            )
+        return "safe", (
+            "kv_zadd %r — %s in a sorted set of %s that %s"
+            % (key, what, size, ttl_text)
         )
     if name == "kv_geoadd":
         # GEOADD adds members to a sorted set of geohash scores
