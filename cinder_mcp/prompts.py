@@ -150,16 +150,17 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_hsetnx", "kv_hincrby", "kv_hincrbyfloat",
     "kv_hexpire", "kv_hpexpire", "kv_hexpireat", "kv_hpexpireat",
     "kv_hpersist",
-    "kv_hset",
+    "kv_hset", "kv_hdel",
     "kv_zpopmin", "kv_zpopmax",
-    "kv_zadd",
+    "kv_zadd", "kv_zrem", "kv_zincrby",
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
     "kv_pfadd", "kv_pfmerge",
     "kv_geoadd",
-    "kv_sadd",
+    "kv_sadd", "kv_srem",
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
     "kv_lset", "kv_linsert",
+    "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
     "kv_xadd", "kv_xreadgroup", "kv_xgroup_create", "kv_xack",
     "kv_xclaim", "kv_xdel", "kv_xautoclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
@@ -301,15 +302,19 @@ PROMPTS = [
             "DECRs that would fail, HINCRBYs that would fail on a "
             "non-integer field or a container, HINCRBYFLOATs that "
             "would fail on a non-float field or a container, "
-            "HSETNXes that would fail on a container, SADDs, HSETs "
-            "and ZADDs that would fail on a container, APPENDs that "
+            "HSETNXes that would fail on a container, SADDs, HSETs, "
+            "ZADDs, HDELs, SREMs, ZREMs, ZINCRBYs, LPUSHes, RPUSHes, "
+            "LPOPs and RPOPs that would fail on a container, APPENDs that "
             "would fail, SETBITs that would fail on a container or "
             "with a bad offset, BITOPs that would fail on a container "
             "or overwrite a key that never expires, BITFIELDs that "
             "would fail on a container or with a bad offset or a bad "
             "value, GETEXes that "
             "would change or remove a TTL, "
-            "ZPOPs that would drain a sorted set, ZREMRANGEBYSCOREs, "
+            "ZPOPs that would drain a sorted set, HDELs, SREMs and "
+            "ZREMs that would remove every field or member of a "
+            "container, LPOPs and RPOPs that would take the last "
+            "element of a list, ZREMRANGEBYSCOREs, "
             "ZREMRANGEBYRANKs and ZREMRANGEBYLEXes that would drain "
             "one, LPUSHXes and "
             "RPUSHXes that would fail on a container, LTRIMs that "
@@ -1329,6 +1334,24 @@ def _sadd_audit_members(op):
     return members
 
 
+def _srem_audit_members(op):
+    """The members for a kv_srem op in a write plan, validated
+    like the tool's own argument: a non-empty list of strings.
+    Anything else raises ValueError, so the caller reports the op
+    as not audited instead of guessing."""
+    members = op.get("members")
+    if not isinstance(members, list) or not members:
+        raise ValueError(
+            "kv_srem members must be a non-empty list: %r" % (members,)
+        )
+    for member in members:
+        if not isinstance(member, str):
+            raise ValueError(
+                "kv_srem members must be strings: %r" % (members,)
+            )
+    return members
+
+
 def _hset_audit_fields(op):
     """The fields for a kv_hset op in a write plan, validated
     like the tool's own argument: a non-empty object of string
@@ -1345,6 +1368,24 @@ def _hset_audit_fields(op):
             raise ValueError(
                 "kv_hset fields must map string field names to string "
                 "values: %r" % (fields,)
+            )
+    return fields
+
+
+def _hdel_audit_fields(op):
+    """The fields for a kv_hdel op in a write plan, validated
+    like the tool's own argument: a non-empty list of strings.
+    Anything else raises ValueError, so the caller reports the op
+    as not audited instead of guessing."""
+    fields = op.get("fields")
+    if not isinstance(fields, list) or not fields:
+        raise ValueError(
+            "kv_hdel fields must be a non-empty list: %r" % (fields,)
+        )
+    for field in fields:
+        if not isinstance(field, str):
+            raise ValueError(
+                "kv_hdel fields must be strings: %r" % (fields,)
             )
     return fields
 
@@ -1371,6 +1412,49 @@ def _zadd_audit_members(op):
         if isinstance(score, float) and score != score:
             raise ValueError("kv_zadd scores must not be NaN: %r" % (score,))
     return members
+
+
+def _zrem_audit_members(op):
+    """The members for a kv_zrem op in a write plan, validated
+    like the tool's own argument: a non-empty list of strings.
+    Anything else raises ValueError, so the caller reports the op
+    as not audited instead of guessing."""
+    members = op.get("members")
+    if not isinstance(members, list) or not members:
+        raise ValueError(
+            "kv_zrem members must be a non-empty list: %r" % (members,)
+        )
+    for member in members:
+        if not isinstance(member, str):
+            raise ValueError(
+                "kv_zrem members must be strings: %r" % (members,)
+            )
+    return members
+
+
+def _zincrby_audit_args(op):
+    """The increment and member for a kv_zincrby op in a write
+    plan, validated like the tool's own arguments: the increment
+    must be a number — NaN rejected, but infinity accepted, since
+    cinder answers it live — and the member a string. Anything
+    else raises ValueError, so the caller reports the op as not
+    audited instead of guessing. Returns (increment, member)."""
+    increment = op.get("increment")
+    if isinstance(increment, bool) \
+            or not isinstance(increment, (int, float)):
+        raise ValueError(
+            "kv_zincrby increment must be a number: %r" % (increment,)
+        )
+    if isinstance(increment, float) and increment != increment:
+        raise ValueError(
+            "kv_zincrby increment must not be NaN: %r" % (increment,)
+        )
+    member = op.get("member")
+    if not isinstance(member, str):
+        raise ValueError(
+            "kv_zincrby member must be a string: %r" % (member,)
+        )
+    return increment, member
 
 
 def _zadd_audit_options(op):
@@ -4288,7 +4372,8 @@ def _audit_write_op(client, op):
     string, a GETDEL on a container, an INCR or DECR on
     a non-integer or a container, a HINCRBY on a non-integer field
     or a container, a HINCRBYFLOAT on a non-float field or a
-    container, a HSETNX on a container, a SADD, HSET or ZADD on a
+    container, a HSETNX on a container, a SADD, HSET, ZADD,
+    HDEL, SREM, ZREM, ZINCRBY, LPUSH, RPUSH, LPOP or RPOP on a
     container, an APPEND or SETRANGE on a
     container, a SETRANGE with a negative offset, a SETBIT on a
     container or with an offset out of range, a BITOP on a
@@ -4302,7 +4387,10 @@ def _audit_write_op(client, op):
     LMOVE out of a container, into a container, or that would
     delete a never-expiring source by taking its only element,
     a ZPOP that would drain a never-expiring or large
-    sorted set, a PFMERGE that would discard a never-expiring
+    sorted set, an HDEL, SREM or ZREM that would remove every
+    field or member of a never-expiring or large container, an
+    LPOP or RPOP that would take the last element of a
+    never-expiring list, a PFMERGE that would discard a never-expiring
     destination's registers, an XADD with a MAXLEN that would trim
     entries off a never-expiring stream, or a MAXLEN 0 that would
     delete a stream outright, an XREADGROUP on a missing key or a
@@ -4320,7 +4408,11 @@ def _audit_write_op(client, op):
     never expires, an HSET that creates a hash with no expiry or
     adds fields to one that never expires, a ZADD that creates a
     sorted set with no expiry or moves members of one that never
-    expires, a PFMERGE that discards an expiring destination's registers or
+    expires, a ZINCRBY that creates a sorted set with no expiry,
+    adds a member to one that never expires, or moves a member's
+    score in one that never expires, an LPUSH or RPUSH that
+    creates a list with no expiry or adds elements to one that
+    never expires, a PFMERGE that discards an expiring destination's registers or
     clears its expiry, an XADD that creates a stream with no
     expiry, appends to a stream that never expires, or trims
     entries off a stream that expires soon, an XREADGROUP that
@@ -4337,7 +4429,9 @@ def _audit_write_op(client, op):
     that creates a hash with no expiry or adds a field to a hash
     that never expires, a GETEX that gives a never-expiring key
     an expiry or removes one, a ZPOP that takes some but not all
-    members, a ZREMRANGEBYSCORE, ZREMRANGEBYRANK or ZREMRANGEBYLEX that removes
+    members, an HDEL, SREM or ZREM that removes some but not all
+    fields or members, an LPOP or RPOP that takes one element of
+    a list with more to spare, a ZREMRANGEBYSCORE, ZREMRANGEBYRANK or ZREMRANGEBYLEX that removes
     some but not all members, an LSET that replaces one element
     of a list, or an
     LINSERT that adds one element to a list, an LPUSHX or RPUSHX
@@ -4361,8 +4455,8 @@ def _audit_write_op(client, op):
     INCR or DECR on a missing key, HINCRBY on a missing key or a
     missing field, HINCRBYFLOAT on a missing key or a missing
     field, an EXPIRE on an existing key, a GETEX that
-    only reads a value, an LPUSHX, RPUSHX, or LTRIM on a missing
-    key, an LMOVE out of a missing key or within one key, a
+    only reads a value, an HDEL, SREM, ZREM, LPOP, RPOP,
+    LPUSHX, RPUSHX, or LTRIM on a missing key, an LMOVE out of a missing key or within one key, a
     SETRANGE that overwrites part of a string or writes an empty
     value, a SETBIT that flips one bit of a string or finds the
     bit already set, a BITFIELD that changes fields of a string
@@ -4788,6 +4882,54 @@ def _audit_write_op(client, op):
             return "safe", (
                 "%s %r — no-op, the key does not exist" % (name, key)
             )
+        if name == "kv_hdel":
+            # HDEL on a missing key answers 0 and changes
+            # nothing, as in Redis — but the arguments still
+            # have to parse.
+            _hdel_audit_fields(op)
+            return "safe", (
+                "kv_hdel %r — no-op, the key does not exist" % key
+            )
+        if name == "kv_srem":
+            # SREM on a missing key answers 0 and changes
+            # nothing, as in Redis — but the arguments still
+            # have to parse.
+            _srem_audit_members(op)
+            return "safe", (
+                "kv_srem %r — no-op, the key does not exist" % key
+            )
+        if name == "kv_zrem":
+            # ZREM on a missing key answers 0 and changes
+            # nothing, as in Redis — but the arguments still
+            # have to parse.
+            _zrem_audit_members(op)
+            return "safe", (
+                "kv_zrem %r — no-op, the key does not exist" % key
+            )
+        if name in ("kv_lpop", "kv_rpop"):
+            # LPOP/RPOP on a missing key answers nil and changes
+            # nothing, as in Redis.
+            return "safe", (
+                "%s %r — no-op, the key does not exist" % (name, key)
+            )
+        if name in ("kv_lpush", "kv_rpush"):
+            # LPUSH/RPUSH on a missing key creates the list, as
+            # in Redis — unlike LPUSHX/RPUSHX.
+            _lpushx_audit_elements(op)
+            return "caution", (
+                "%s %r — creates a new list with no expiry"
+                % (name, key)
+            )
+        if name == "kv_zincrby":
+            # ZINCRBY on a missing key creates the sorted set
+            # with the member at the increment as its score, as
+            # in Redis — even an increment of 0 creates the
+            # member, so there is no no-op here.
+            _zincrby_audit_args(op)
+            return "caution", (
+                "kv_zincrby %r — creates a new sorted set with no "
+                "expiry" % key
+            )
         if name == "kv_ltrim":
             # LTRIM on a missing key answers OK and changes
             # nothing, as in Redis.
@@ -5000,6 +5142,50 @@ def _audit_write_op(client, op):
             "kv_sadd %r — adds %d new member(s) to a set of %s that "
             "%s" % (key, new, size, ttl_text)
         )
+    if name == "kv_srem":
+        # SREM only shrinks a set: members not in it change
+        # nothing, and removing the last member deletes the key
+        # outright. A SISMEMBER probe per member tells which
+        # are present; the op's own member list bounds the
+        # probes.
+        members = _srem_audit_members(op)
+        if kind != "set":
+            return "risky", (
+                "kv_srem %r — would fail with WRONGTYPE: the key is "
+                "a %s of %s" % (key, kind, size)
+            )
+        present = set()
+        for member in members:
+            if client.command("SISMEMBER", key, member) == 1:
+                present.add(member)
+        removed = len(set(members) & present)
+        if removed == 0:
+            return "safe", (
+                "kv_srem %r — no-op, none of the members are in the "
+                "set" % key
+            )
+        if removed >= size_value:
+            # Removing every member deletes the key outright.
+            flags = []
+            if ttl == -1:
+                flags.append(
+                    "removes every member, deleting a set that "
+                    "never expires"
+                )
+            if large:
+                flags.append(
+                    "removes every member of a large set (%s)" % size
+                )
+            if flags:
+                return "risky", "kv_srem %r — %s" % (key, "; ".join(flags))
+            return "caution", (
+                "kv_srem %r — removes every member of a set of %s "
+                "that %s" % (key, size, ttl_text)
+            )
+        return "caution", (
+            "kv_srem %r — removes %d of %d members"
+            % (key, removed, size_value)
+        )
     if name == "kv_hset":
         # HSET adds new fields and overwrites the ones already
         # there: new fields only grow the hash, while an
@@ -5041,6 +5227,49 @@ def _audit_write_op(client, op):
         return "safe", (
             "kv_hset %r — %s in a hash of %s that %s"
             % (key, what, size, ttl_text)
+        )
+    if name == "kv_hdel":
+        # HDEL only shrinks a hash: fields not in it change
+        # nothing, and removing the last field deletes the key
+        # outright. An HMGET probe, chunked at 1000, tells
+        # which fields are present.
+        fields = _hdel_audit_fields(op)
+        if kind != "hash":
+            return "risky", (
+                "kv_hdel %r — would fail with WRONGTYPE: the key is "
+                "a %s of %s" % (key, kind, size)
+            )
+        names = list(set(fields))
+        current = []
+        for i in range(0, len(names), 1000):
+            current += client.command("HMGET", key, *names[i:i + 1000]) or []
+        removed = sum(1 for value in current if value is not None)
+        if removed == 0:
+            return "safe", (
+                "kv_hdel %r — no-op, none of the fields are in the "
+                "hash" % key
+            )
+        if removed >= size_value:
+            # Removing every field deletes the key outright.
+            flags = []
+            if ttl == -1:
+                flags.append(
+                    "removes every field, deleting a hash that "
+                    "never expires"
+                )
+            if large:
+                flags.append(
+                    "removes every field of a large hash (%s)" % size
+                )
+            if flags:
+                return "risky", "kv_hdel %r — %s" % (key, "; ".join(flags))
+            return "caution", (
+                "kv_hdel %r — removes every field of a hash of %s "
+                "that %s" % (key, size, ttl_text)
+            )
+        return "caution", (
+            "kv_hdel %r — removes %d of %d fields"
+            % (key, removed, size_value)
         )
     if name == "kv_zadd":
         # ZADD adds new members and moves the ones already
@@ -5120,6 +5349,91 @@ def _audit_write_op(client, op):
         return "safe", (
             "kv_zadd %r — %s in a sorted set of %s that %s"
             % (key, what, size, ttl_text)
+        )
+    if name == "kv_zrem":
+        # ZREM only shrinks a sorted set: members not in it
+        # change nothing, and removing the last member deletes
+        # the key outright. A ZMSCORE probe, chunked at 1000,
+        # tells which members are present.
+        members = _zrem_audit_members(op)
+        if kind != "zset":
+            return "risky", (
+                "kv_zrem %r — would fail with WRONGTYPE: the key is "
+                "a %s of %s" % (key, kind, size)
+            )
+        names = list(set(members))
+        current = []
+        for i in range(0, len(names), 1000):
+            current += client.command(
+                "ZMSCORE", key, *names[i:i + 1000]) or []
+        removed = sum(1 for score in current if score is not None)
+        if removed == 0:
+            return "safe", (
+                "kv_zrem %r — no-op, none of the members are in the "
+                "sorted set" % key
+            )
+        if removed >= size_value:
+            # Removing every member deletes the key outright.
+            flags = []
+            if ttl == -1:
+                flags.append(
+                    "removes every member, deleting a sorted set "
+                    "that never expires"
+                )
+            if large:
+                flags.append(
+                    "removes every member of a large sorted set (%s)"
+                    % size
+                )
+            if flags:
+                return "risky", "kv_zrem %r — %s" % (key, "; ".join(flags))
+            return "caution", (
+                "kv_zrem %r — removes every member of a sorted set "
+                "of %s that %s" % (key, size, ttl_text)
+            )
+        return "caution", (
+            "kv_zrem %r — removes %d of %d members"
+            % (key, removed, size_value)
+        )
+    if name == "kv_zincrby":
+        # ZINCRBY adds the increment to one member's score, or
+        # creates the member at the increment when it is not
+        # already there — even an increment of 0 creates it, as
+        # cinder does live. An increment of 0 on a member that
+        # is already there changes nothing. A ZSCORE probe
+        # tells which case it is.
+        increment, member = _zincrby_audit_args(op)
+        if kind != "zset":
+            return "risky", (
+                "kv_zincrby %r — would fail with WRONGTYPE: the key "
+                "is a %s of %s" % (key, kind, size)
+            )
+        score = client.command("ZSCORE", key, member)
+        if score is None:
+            if ttl == -1:
+                return "caution", (
+                    "kv_zincrby %r — adds 1 new member(s) in a "
+                    "sorted set of %s that never expires"
+                    % (key, size)
+                )
+            return "safe", (
+                "kv_zincrby %r — adds 1 new member(s) in a sorted "
+                "set of %s that %s" % (key, size, ttl_text)
+            )
+        if increment == 0:
+            return "safe", (
+                "kv_zincrby %r — no-op, an increment of 0 leaves "
+                "the score unchanged" % key
+            )
+        if ttl == -1:
+            return "caution", (
+                "kv_zincrby %r — moves 1 member(s) to a new score "
+                "in a sorted set of %s that never expires"
+                % (key, size)
+            )
+        return "safe", (
+            "kv_zincrby %r — moves 1 member(s) to a new score in "
+            "a sorted set of %s that %s" % (key, size, ttl_text)
         )
     if name == "kv_geoadd":
         # GEOADD adds members to a sorted set of geohash scores
@@ -5644,6 +5958,56 @@ def _audit_write_op(client, op):
         return "safe", (
             "%s %r — adds %d element(s) to a list of %s that %s"
             % (name, key, len(elements), size, ttl_text)
+        )
+    if name in ("kv_lpush", "kv_rpush"):
+        # LPUSH/RPUSH only grow a list, like LPUSHX/RPUSHX —
+        # except they create it when the key does not exist,
+        # which the missing-key branch above already covers.
+        elements = _lpushx_audit_elements(op)
+        if kind != "list":
+            return "risky", (
+                "%s %r — would fail with WRONGTYPE: the key is "
+                "a %s of %s" % (name, key, kind, size)
+            )
+        if ttl == -1:
+            return "caution", (
+                "%s %r — adds %d element(s) to a list that never "
+                "expires" % (name, key, len(elements))
+            )
+        return "safe", (
+            "%s %r — adds %d element(s) to a list of %s that %s"
+            % (name, key, len(elements), size, ttl_text)
+        )
+    if name in ("kv_lpop", "kv_rpop"):
+        # LPOP/RPOP take one element off an end: the element is
+        # handed back, not destroyed, but taking the last one
+        # deletes the key outright. Cinder has no count
+        # argument, so one pop is always exactly one element.
+        if kind != "list":
+            return "risky", (
+                "%s %r — would fail with WRONGTYPE: the key is "
+                "a %s of %s" % (name, key, kind, size)
+            )
+        if size_value == 1:
+            # Popping the only element deletes the key outright.
+            flags = []
+            if ttl == -1:
+                flags.append(
+                    "pops the last element, deleting a list that "
+                    "never expires"
+                )
+            if large:
+                flags.append(
+                    "pops the last element of a large list (%s)" % size
+                )
+            if flags:
+                return "risky", "%s %r — %s" % (name, key, "; ".join(flags))
+            return "caution", (
+                "%s %r — pops the last element of a list of %s "
+                "that %s" % (name, key, size, ttl_text)
+            )
+        return "caution", (
+            "%s %r — pops 1 of %d elements" % (name, key, size_value)
         )
     if name == "kv_ltrim":
         start, stop = _ltrim_audit_args(op)

@@ -28378,6 +28378,288 @@ class LiveCinderMigrationTests(unittest.TestCase):
             safe,
         )
 
+    def test_live_write_safety_remove_ops(self):
+        """The write-safety audit for kv_hdel / kv_srem / kv_zrem
+        / kv_lpop / kv_rpop / kv_lpush / kv_rpush / kv_zincrby
+        against a real cinder: a partial removal, a drain of a
+        never-expiring container, a drain of an expiring one, a
+        no-op removal, WRONGTYPE on a string key, a create with
+        no expiry, a pop of the last element, a push onto a
+        never-expiring list, a score move, an increment of 0 that
+        changes nothing, an increment of 0 that still creates a
+        missing member, and bad arguments rejected as not audited
+        instead of guessed at."""
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:team2",
+                                   "members": ["amy", "bo"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:soon-set2",
+                                   "members": ["x"]}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "ws:soon-set2",
+                                     "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "ws:name2", "value": "alice"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_hset", {"key": "ws:user2",
+                                   "fields": {"name": "amy",
+                                            "city": "phl"}}),
+            2)
+        self.assertEqual(
+            self._tool("kv_hset", {"key": "ws:soon-hash2",
+                                   "fields": {"a": "1"}}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "ws:soon-hash2",
+                                     "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "ws:board2",
+                                   "members": {"amy": 10, "bo": 20}}),
+            2)
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "ws:soon-board2",
+                                   "members": {"cy": 5}}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "ws:soon-board2",
+                                     "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "ws:queue",
+                                    "elements": ["a", "b"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "ws:soon-queue",
+                                    "elements": ["a", "b"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "ws:soon-queue",
+                                     "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "ws:solo",
+                                    "elements": ["only"]}),
+            1)
+        plan = [
+            {"op": "kv_hdel", "key": "ws:user2", "fields": ["name"]},
+            {"op": "kv_hdel", "key": "ws:user2", "fields": ["nope"]},
+            {"op": "kv_hdel", "key": "ws:user2",
+             "fields": ["name", "city"]},
+            {"op": "kv_hdel", "key": "ws:soon-hash2", "fields": ["a"]},
+            {"op": "kv_hdel", "key": "ws:name2", "fields": ["f"]},
+            {"op": "kv_hdel", "key": "ws:ghost", "fields": ["f"]},
+            {"op": "kv_srem", "key": "ws:team2", "members": ["amy"]},
+            {"op": "kv_srem", "key": "ws:team2",
+             "members": ["amy", "bo"]},
+            {"op": "kv_srem", "key": "ws:soon-set2", "members": ["x"]},
+            {"op": "kv_srem", "key": "ws:name2", "members": ["z"]},
+            {"op": "kv_srem", "key": "ws:ghost", "members": ["z"]},
+            {"op": "kv_zrem", "key": "ws:board2", "members": ["amy"]},
+            {"op": "kv_zrem", "key": "ws:board2",
+             "members": ["amy", "bo"]},
+            {"op": "kv_zrem", "key": "ws:soon-board2",
+             "members": ["cy"]},
+            {"op": "kv_zrem", "key": "ws:name2", "members": ["m"]},
+            {"op": "kv_zrem", "key": "ws:ghost", "members": ["m"]},
+            {"op": "kv_lpop", "key": "ws:queue"},
+            {"op": "kv_lpop", "key": "ws:solo"},
+            {"op": "kv_rpop", "key": "ws:soon-queue"},
+            {"op": "kv_lpop", "key": "ws:name2"},
+            {"op": "kv_lpop", "key": "ws:ghost"},
+            {"op": "kv_lpush", "key": "ws:queue",
+             "elements": ["z"]},
+            {"op": "kv_lpush", "key": "ws:soon-queue",
+             "elements": ["z"]},
+            {"op": "kv_rpush", "key": "ws:name2",
+             "elements": ["z"]},
+            {"op": "kv_lpush", "key": "ws:ghost",
+             "elements": ["z"]},
+            {"op": "kv_zincrby", "key": "ws:board2",
+             "increment": 5, "member": "amy"},
+            {"op": "kv_zincrby", "key": "ws:board2",
+             "increment": 0, "member": "amy"},
+            {"op": "kv_zincrby", "key": "ws:board2",
+             "increment": 5, "member": "cy"},
+            {"op": "kv_zincrby", "key": "ws:soon-board2",
+             "increment": 5, "member": "dan"},
+            {"op": "kv_zincrby", "key": "ws:name2",
+             "increment": 1, "member": "m"},
+            {"op": "kv_zincrby", "key": "ws:ghost",
+             "increment": 1, "member": "m"},
+            {"op": "kv_zincrby", "key": "ws:board2",
+             "increment": "abc", "member": "amy"},
+            {"op": "kv_hdel", "key": "ws:user2", "fields": []},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 33 op(s), 31 audited, 2 not audited.", text)
+        self.assertIn(
+            "op 31: kv_zincrby increment must be a number: 'abc'", text)
+        self.assertIn(
+            "op 32: kv_hdel fields must be a non-empty list: []", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 2: kv_hdel 'ws:user2' — removes every field, "
+            "deleting a hash that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 4: kv_hdel 'ws:name2' — would fail with WRONGTYPE: "
+            "the key is a string of 5 bytes",
+            risky,
+        )
+        self.assertIn(
+            "op 7: kv_srem 'ws:team2' — removes every member, "
+            "deleting a set that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 9: kv_srem 'ws:name2' — would fail with WRONGTYPE: "
+            "the key is a string of 5 bytes",
+            risky,
+        )
+        self.assertIn(
+            "op 12: kv_zrem 'ws:board2' — removes every member, "
+            "deleting a sorted set that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 14: kv_zrem 'ws:name2' — would fail with WRONGTYPE: "
+            "the key is a string of 5 bytes",
+            risky,
+        )
+        self.assertIn(
+            "op 17: kv_lpop 'ws:solo' — pops the last element, "
+            "deleting a list that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 19: kv_lpop 'ws:name2' — would fail with WRONGTYPE: "
+            "the key is a string of 5 bytes",
+            risky,
+        )
+        self.assertIn(
+            "op 23: kv_rpush 'ws:name2' — would fail with WRONGTYPE: "
+            "the key is a string of 5 bytes",
+            risky,
+        )
+        self.assertIn(
+            "op 29: kv_zincrby 'ws:name2' — would fail with "
+            "WRONGTYPE: the key is a string of 5 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_hdel 'ws:user2' — removes 1 of 2 fields",
+            caution,
+        )
+        self.assertIn(
+            "op 3: kv_hdel 'ws:soon-hash2' — removes every field of "
+            "a hash of 1 elements that expires in ",
+            caution,
+        )
+        self.assertIn(
+            "op 6: kv_srem 'ws:team2' — removes 1 of 2 members",
+            caution,
+        )
+        self.assertIn(
+            "op 8: kv_srem 'ws:soon-set2' — removes every member of "
+            "a set of 1 elements that expires in ",
+            caution,
+        )
+        self.assertIn(
+            "op 11: kv_zrem 'ws:board2' — removes 1 of 2 members",
+            caution,
+        )
+        self.assertIn(
+            "op 13: kv_zrem 'ws:soon-board2' — removes every member "
+            "of a sorted set of 1 elements that expires in ",
+            caution,
+        )
+        self.assertIn(
+            "op 16: kv_lpop 'ws:queue' — pops 1 of 2 elements",
+            caution,
+        )
+        self.assertIn(
+            "op 18: kv_rpop 'ws:soon-queue' — pops 1 of 2 elements",
+            caution,
+        )
+        self.assertIn(
+            "op 21: kv_lpush 'ws:queue' — adds 1 element(s) to a "
+            "list that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 24: kv_lpush 'ws:ghost' — creates a new list with "
+            "no expiry",
+            caution,
+        )
+        self.assertIn(
+            "op 25: kv_zincrby 'ws:board2' — moves 1 member(s) to a "
+            "new score in a sorted set of 2 elements that never "
+            "expires",
+            caution,
+        )
+        self.assertIn(
+            "op 27: kv_zincrby 'ws:board2' — adds 1 new member(s) in "
+            "a sorted set of 2 elements that never expires",
+            caution,
+        )
+        self.assertIn(
+            "op 30: kv_zincrby 'ws:ghost' — creates a new sorted "
+            "set with no expiry",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_hdel 'ws:user2' — no-op, none of the fields "
+            "are in the hash",
+            safe,
+        )
+        self.assertIn(
+            "op 5: kv_hdel 'ws:ghost' — no-op, the key does not "
+            "exist",
+            safe,
+        )
+        self.assertIn(
+            "op 10: kv_srem 'ws:ghost' — no-op, the key does not "
+            "exist",
+            safe,
+        )
+        self.assertIn(
+            "op 15: kv_zrem 'ws:ghost' — no-op, the key does not "
+            "exist",
+            safe,
+        )
+        self.assertIn(
+            "op 20: kv_lpop 'ws:ghost' — no-op, the key does not "
+            "exist",
+            safe,
+        )
+        self.assertIn(
+            "op 22: kv_lpush 'ws:soon-queue' — adds 1 element(s) to "
+            "a list of 2 elements that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 26: kv_zincrby 'ws:board2' — no-op, an increment of "
+            "0 leaves the score unchanged",
+            safe,
+        )
+        self.assertIn(
+            "op 28: kv_zincrby 'ws:soon-board2' — adds 1 new "
+            "member(s) in a sorted set of 1 elements that expires "
+            "in ",
+            safe,
+        )
+
     def test_live_geoadd_geodist_geopos_geohash(self):
         """kv_geoadd / kv_geodist / kv_geopos / kv_geohash against
         a real cinder 0.58.0: GEOADD stores the members as a sorted
