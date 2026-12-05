@@ -28460,15 +28460,29 @@ class LiveCinderMigrationTests(unittest.TestCase):
             self._tool("kv_bgsave", {}), "Background saving started")
 
     def test_live_info_section(self):
-        """cinder://info?section=<name> against a real cinder 0.93.0:
+        """cinder://info?section=<name> against a real cinder:
         cinder takes no section argument — INFO server, INFO bogus
         and INFO with two arguments all answer the whole output —
         so the bridge filters client-side. Each section read answers
         just its own block (server, keyspace, replication), with no
         metrics appendix, and an unknown section fails as invalid
-        params naming the sections there are."""
+        params naming the sections there are. The expected server
+        version is read live from the server itself, so the test
+        does not go stale when cinder is bumped."""
+        # Read the version live from INFO, so this test never
+        # hardcodes one cinder release again.
+        with socket.create_connection(
+                ("127.0.0.1", self.PORT), timeout=5) as sock:
+            f = sock.makefile("rb")
+            sock.sendall(b"*1\r\n$4\r\nINFO\r\n")
+            line = f.readline()
+            self.assertTrue(line.startswith(b"$"))
+            info = f.read(int(line[1:]) + 2).decode()
+        version = [line for line in info.split("\r\n")
+                   if line.startswith("cinder_version:")]
+        self.assertEqual(len(version), 1)
         for section, present, absent in (
-                ("server", "cinder_version:0.93.0", "keys:"),
+                ("server", version[0], "keys:"),
                 ("keyspace", "keys:", "cinder_version:"),
                 ("replication", "role:master", "cinder_version:")):
             reply = self._call(
