@@ -22356,7 +22356,7 @@ class McpTests(unittest.TestCase):
         text = self._write_safety_text(plan)
         self.assertIn("Plan: 23 op(s), 1 audited, 22 not audited.", text)
         self.assertIn("op 0: kv_get is a read, not a write", text)
-        self.assertIn("op 2: not a write op: kv_keys_scan", text)
+        self.assertIn("op 2: kv_keys_scan is a read, not a write", text)
         self.assertIn("op 3: not a write op: nope", text)
         self.assertIn("op 4: op is missing a key", text)
         self.assertIn("op 5: kv_hscan is a read, not a write", text)
@@ -22378,6 +22378,41 @@ class McpTests(unittest.TestCase):
         self.assertIn("op 21: kv_zrevrange is a read, not a write", text)
         self.assertIn(
             "op 22: kv_zrevrangebyscore is a read, not a write", text)
+
+    def test_prompts_get_write_safety_more_read_ops_not_audited(self):
+        # The other nineteen read tools were missing from
+        # WRITE_SAFETY_READ_OPS, so a plan containing one of them
+        # reported "not a write op" instead of "is a read, not a
+        # write" — the wrong message for a read. All nineteen are
+        # pure reads: they change no key, so the audit skips them
+        # the same way it skips kv_get.
+        plan = [
+            {"op": "kv_hget", "key": "a", "field": "f"},
+            {"op": "kv_hgetall", "key": "a"},
+            {"op": "kv_hlen", "key": "a"},
+            {"op": "kv_hmget", "key": "a", "fields": ["f"]},
+            {"op": "kv_hexists", "key": "a", "field": "f"},
+            {"op": "kv_keys_scan", "pattern": "*"},
+            {"op": "kv_llen", "key": "a"},
+            {"op": "kv_lrange", "key": "a"},
+            {"op": "kv_mget", "keys": ["a"]},
+            {"op": "kv_scard", "key": "a"},
+            {"op": "kv_sismember", "key": "a", "member": "m"},
+            {"op": "kv_smembers", "key": "a"},
+            {"op": "kv_zcard", "key": "a"},
+            {"op": "kv_zcount", "key": "a"},
+            {"op": "kv_zrange", "key": "a"},
+            {"op": "kv_zrangebyscore", "key": "a"},
+            {"op": "kv_zrank", "key": "a", "member": "m"},
+            {"op": "kv_zrevrank", "key": "a", "member": "m"},
+            {"op": "kv_zscore", "key": "a", "member": "m"},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 19 op(s), 0 audited, 19 not audited.", text)
+        for index, op in enumerate(plan):
+            self.assertIn(
+                "op %d: %s is a read, not a write" % (index, op["op"]),
+                text)
 
     def test_prompts_get_write_safety_lastsave_is_a_read(self):
         plan = [
