@@ -162,7 +162,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
-    "kv_rename", "kv_renamenx",
+    "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_xadd", "kv_xreadgroup", "kv_xgroup_create", "kv_xack",
     "kv_xclaim", "kv_xdel", "kv_xautoclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
     "kv_xgroup_delconsumer", "kv_xgroup_createconsumer",
@@ -3238,6 +3238,166 @@ def _audit_rename(client, op):
     )
 
 
+def _audit_copy(client, op):
+    """Audit one kv_copy op: the source and the destination are
+    both probed live, because the copy duplicates the value —
+    whatever type it holds, TTL and all — under a new name, and,
+    with REPLACE, destroys whatever the destination held. COPY
+    has no WRONGTYPE: it copies any type. A missing source, a
+    source copied onto itself, or a copy onto an existing
+    destination without REPLACE answers 0 and changes nothing, so
+    all three are safe no-ops. Overwriting a destination is
+    judged like deleting it: risky when it never expires, is
+    large, or is a container, caution when it expires soon enough
+    to be a small expiring string. Copying a key that never
+    expires is caution — a second copy of it now exists under a
+    new name — and copying one that expires is safe. Returns
+    (verdict, line)."""
+    source, destination = _rename_audit_args(op, "kv_copy")
+    replace = op.get("replace", False)
+    if not isinstance(replace, bool):
+        raise ValueError(
+            "kv_copy replace must be true or false: %r" % (replace,)
+        )
+    if source == destination:
+        return "safe", (
+            "kv_copy %r — no-op, the source and destination are the "
+            "same key" % source
+        )
+    if client.command("EXISTS", source) == 0:
+        return "safe", (
+            "kv_copy %r — no-op, the source key does not exist"
+            % source
+        )
+    ttl = client.command("TTL", source)
+    if ttl == -2:
+        return "safe", (
+            "kv_copy %r — no-op, the source expired while auditing"
+            % source
+        )
+    try:
+        kind, _size_value, size, _sample = _inspect_key(client, source)
+    except ValueError:
+        return "safe", (
+            "kv_copy %r — no-op, the source expired while auditing"
+            % source
+        )
+    dest_exists = client.command("EXISTS", destination) != 0
+    if dest_exists:
+        if not replace:
+            return "safe", (
+                "kv_copy %r — no-op, the destination %r already "
+                "exists and replace was not given"
+                % (source, destination)
+            )
+        dest_ttl = client.command("TTL", destination)
+        if dest_ttl == -2:
+            # The destination expired while auditing; the copy
+            # creates it.
+            dest_exists = False
+        else:
+            try:
+                dest_kind, dest_size_value, dest_size, _ds = (
+                    _inspect_key(client, destination))
+            except ValueError:
+                # The destination expired while auditing; the
+                # copy creates it.
+                dest_exists = False
+            else:
+                large = (
+                    (dest_kind == "string"
+                     and dest_size_value >= HEALTH_BIG_STRING_BYTES)
+                    or (dest_kind != "string"
+                        and dest_size_value
+                        >= HEALTH_BIG_CONTAINER_ELEMENTS)
+                )
+                if dest_ttl == -1 or large or dest_kind != "string":
+                    flags = []
+                    if dest_ttl == -1:
+                        flags.append("never expires")
+                    if large:
+                        flags.append("is large (%s)" % dest_size)
+                    if dest_kind != "string":
+                        flags.append(
+                            "is a %s of %s" % (dest_kind, dest_size))
+                    return "risky", (
+                        "kv_copy %r — would overwrite %r, which %s"
+                        % (source, destination, "; ".join(flags))
+                    )
+                return "caution", (
+                    "kv_copy %r — overwrites %r, a %s of %s that "
+                    "expires in %s"
+                    % (source, destination, dest_kind, dest_size,
+                       _format_ttl(dest_ttl))
+                )
+    dest_text = "creating %r" % destination
+    if ttl == -1:
+        return "caution", (
+            "kv_copy %r — copies a %s of %s that never expires, %s"
+            % (source, kind, size, dest_text)
+        )
+    return "safe", (
+        "kv_copy %r — copies a %s of %s that expires in %s, %s"
+        % (source, kind, size, _format_ttl(ttl), dest_text)
+    )
+
+
+def _audit_unlink(client, op):
+    """Audit one multi-key kv_unlink op: every key in `keys` is
+    probed live, because one UNLINK can delete several keys at
+    once and each has its own type, size, and TTL. Cinder deletes
+    synchronously, exactly like DEL, so the verdicts are DEL's:
+    a key named twice is deleted once, so the audit probes each
+    distinct key. Returns (verdict, line)."""
+    keys = _del_exists_keys_args(op, "kv_unlink")
+    distinct = sorted(set(keys))
+    flags = []
+    existed = 0
+    for key in distinct:
+        if client.command("EXISTS", key) == 0:
+            continue
+        existed += 1
+        ttl = client.command("TTL", key)
+        if ttl == -2:
+            # The key expired while auditing; the unlink is a no-op.
+            existed -= 1
+            continue
+        try:
+            kind, size_value, size, _sample = _inspect_key(client, key)
+        except ValueError:
+            # The key expired between the TTL read and the probe.
+            existed -= 1
+            continue
+        large = (
+            (kind == "string" and size_value >= HEALTH_BIG_STRING_BYTES)
+            or (kind != "string" and size_value >= HEALTH_BIG_CONTAINER_ELEMENTS)
+        )
+        if ttl == -1:
+            flags.append("%r unlinks a key that never expires" % key)
+        if large:
+            flags.append("%r unlinks a large key (%s)" % (key, size))
+        if kind != "string":
+            flags.append("%r unlinks a %s of %s" % (key, kind, size))
+    if flags:
+        return "risky", "kv_unlink %s — %s" % (
+            _format_key_list(distinct), "; ".join(flags))
+    if existed == 0:
+        return "safe", (
+            "kv_unlink %s — no-op, none of the keys exist"
+            % _format_key_list(distinct))
+    if existed < len(distinct):
+        return "caution", (
+            "kv_unlink %s — unlinks %d existing key(s); %d of the "
+            "keys do not exist"
+            % (_format_key_list(distinct), existed,
+               len(distinct) - existed)
+        )
+    return "caution", (
+        "kv_unlink %s — unlinks %d existing key(s)"
+        % (_format_key_list(distinct), existed)
+    )
+
+
 def _audit_bitop(client, op):
     """Audit one kv_bitop op: the destination and every source are
     probed live, because the op reads the sources, overwrites the
@@ -4591,7 +4751,12 @@ def _audit_write_op(client, op):
     kv_lmove has two keys — a source and a destination — so it is
     audited by _audit_lmove instead. kv_rename and kv_renamenx
     have two keys too — a source and a destination — so they are
-    audited by _audit_rename instead. kv_bitop writes a destination
+    audited by _audit_rename instead. kv_copy has two keys too —
+    a source and a destination — so it is audited by _audit_copy
+    instead. kv_unlink deletes several keys at once like kv_del,
+    so a multi-key unlink is audited by _audit_unlink instead; a
+    single-key unlink falls through to the single-key flow below,
+    next to kv_del. kv_bitop writes a destination
     from several sources, so it is audited by _audit_bitop
     instead. kv_pfmerge writes a destination from several sources,
     so it is audited by _audit_pfmerge instead. kv_zunionstore,
@@ -4618,6 +4783,15 @@ def _audit_write_op(client, op):
         # source and a destination — so they are audited on their
         # own.
         return _audit_rename(client, op)
+    if name == "kv_copy":
+        # COPY duplicates a value between two keys — a source and
+        # a destination — so it is audited on its own.
+        return _audit_copy(client, op)
+    if name == "kv_unlink" and op.get("keys") is not None:
+        # A multi-key UNLINK deletes several keys at once, so it
+        # is audited on its own; a single-key UNLINK falls
+        # through to the single-key flow below.
+        return _audit_unlink(client, op)
     if name == "kv_bitop":
         # BITOP writes a destination from several sources, so it
         # is audited on its own.
@@ -4709,8 +4883,8 @@ def _audit_write_op(client, op):
                 "kv_set %r — creates a new key with no expiry"
                 % key
             )
-        if name == "kv_del":
-            return "safe", "kv_del %r — no-op, the key does not exist" % key
+        if name in ("kv_del", "kv_unlink"):
+            return "safe", "%s %r — no-op, the key does not exist" % (name, key)
         if name == "kv_incr":
             by = op.get("by", 1)
             if not _is_int(by):
@@ -5168,7 +5342,7 @@ def _audit_write_op(client, op):
             "kv_set %r — overwrites a %s of %s that %s"
             % (key, kind, size, ttl_text)
         )
-    if name == "kv_del":
+    if name in ("kv_del", "kv_unlink"):
         flags = []
         if ttl == -1:
             flags.append("deletes a key that never expires")
@@ -5177,10 +5351,10 @@ def _audit_write_op(client, op):
         if kind != "string":
             flags.append("deletes a %s of %s" % (kind, size))
         if flags:
-            return "risky", "kv_del %r — %s" % (key, "; ".join(flags))
+            return "risky", "%s %r — %s" % (name, key, "; ".join(flags))
         return "caution", (
-            "kv_del %r — deletes a %s of %s that %s"
-            % (key, kind, size, ttl_text)
+            "%s %r — deletes a %s of %s that %s"
+            % (name, key, kind, size, ttl_text)
         )
     if name == "kv_incr":
         by = op.get("by", 1)

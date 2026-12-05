@@ -11,6 +11,7 @@ Keys in the fake store may also hold a list, set, dict, or sorted-set
 value so the per-key resource's type probing can be exercised.
 """
 
+import copy
 import hashlib
 import io
 import json
@@ -1592,6 +1593,32 @@ class FakeCinder(threading.Thread):
             if name == "RENAMENX":
                 return ":1\r\n"
             return "+OK\r\n"
+        elif name == "COPY":
+            if len(args) not in (2, 3):
+                return ("-ERR wrong number of arguments for 'copy' "
+                        "command\r\n")
+            if len(args) == 3 and args[2].upper() != "REPLACE":
+                return "-ERR syntax error\r\n"
+            if args[0] == args[1]:
+                return ("-ERR source and destination objects are the "
+                        "same\r\n")
+            # _get reaps an expired source, so copying one is a
+            # missing key, as in real cinder.
+            if self._get(args[0]) is None:
+                return ":0\r\n"
+            if self._get(args[1]) is not None and len(args) == 2:
+                return ":0\r\n"
+            # A deep copy, so later writes to the source never
+            # show up under the destination; the TTL moves with
+            # the value, as in real cinder. A copied hash keeps
+            # its field TTLs under the new name, and overwriting
+            # the destination drops whatever field TTLs it held.
+            self.hexpires.pop(args[1], None)
+            if args[0] in self.hexpires:
+                self.hexpires[args[1]] = dict(self.hexpires[args[0]])
+            value, expiry = self.store[args[0]]
+            self.store[args[1]] = (copy.deepcopy(value), expiry)
+            return ":1\r\n"
         elif name == "SMEMBERS" and len(args) == 1:
             return self._container_items(args[0], set)
         elif name == "SADD" and len(args) >= 2:
@@ -3486,6 +3513,16 @@ class FakeCinder(threading.Thread):
             for k in args:
                 self.store.pop(k, None)
             return ":%d\r\n" % n
+        elif name == "UNLINK":
+            if not args:
+                return ("-ERR wrong number of arguments for 'unlink' "
+                        "command\r\n")
+            # Cinder deletes synchronously, exactly like DEL: same
+            # replies, a key named twice counted once.
+            n = sum(1 for k in set(args) if self._get(k) is not None)
+            for k in args:
+                self.store.pop(k, None)
+            return ":%d\r\n" % n
         elif name == "KEYS":
             pattern = args[0] if args else "*"
             keys = [k for k in list(self.store) if self._get(k) is not None
@@ -5098,7 +5135,7 @@ class McpTests(unittest.TestCase):
                     "kv_lpop", "kv_rpop",
                     "kv_lindex", "kv_lset", "kv_linsert",
                     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
-                    "kv_rename", "kv_renamenx",
+                    "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
                     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard",
                     "kv_srem", "kv_sismember",
                     "kv_batch"]
@@ -18731,6 +18768,268 @@ class McpTests(unittest.TestCase):
         self.assertIn("no such key",
                       summary["results"][1]["error"])
 
+    def test_tools_call_copy_copies_any_type_and_keeps_ttl(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "old", "value": "v", "ex": 3600},
+        })
+        # COPY answers 1 and leaves the source untouched.
+        copied = self._call("tools/call", 2, {
+            "name": "kv_copy",
+            "arguments": {"source": "old", "destination": "new"},
+        })
+        self.assertEqual(copied["result"]["content"][0]["text"], "1")
+        self.assertEqual(
+            self._call("tools/call", 3, {
+                "name": "kv_get", "arguments": {"key": "old"},
+            })["result"]["content"][0]["text"], "v")
+        self.assertEqual(
+            self._call("tools/call", 4, {
+                "name": "kv_get", "arguments": {"key": "new"},
+            })["result"]["content"][0]["text"], "v")
+        # The TTL moved with the value.
+        ttl = self._call("tools/call", 5, {
+            "name": "kv_ttl", "arguments": {"key": "new"},
+        })
+        self.assertGreater(
+            int(ttl["result"]["content"][0]["text"]), 0)
+        self.assertLessEqual(
+            int(ttl["result"]["content"][0]["text"]), 3600)
+        # COPY copies any type, and the copy is deep: later writes
+        # to the source never show up under the destination.
+        self._call("tools/call", 6, {
+            "name": "kv_rpush",
+            "arguments": {"key": "q", "elements": ["a", "b", "c"]},
+        })
+        moved_list = self._call("tools/call", 7, {
+            "name": "kv_copy",
+            "arguments": {"source": "q", "destination": "q2"},
+        })
+        self.assertEqual(moved_list["result"]["content"][0]["text"], "1")
+        self._call("tools/call", 8, {
+            "name": "kv_lpop", "arguments": {"key": "q"},
+        })
+        self.assertEqual(
+            json.loads(self._call("tools/call", 9, {
+                "name": "kv_lrange", "arguments": {"key": "q2"},
+            })["result"]["content"][0]["text"]),
+            ["a", "b", "c"])
+
+    def test_tools_call_copy_replace_and_missing_source(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "a", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set", "arguments": {"key": "b", "value": "kept"},
+        })
+        # The destination exists, so without REPLACE nothing is
+        # copied and the answer is 0.
+        kept = self._call("tools/call", 3, {
+            "name": "kv_copy",
+            "arguments": {"source": "a", "destination": "b"},
+        })
+        self.assertEqual(kept["result"]["content"][0]["text"], "0")
+        self.assertEqual(
+            self._call("tools/call", 4, {
+                "name": "kv_get", "arguments": {"key": "b"},
+            })["result"]["content"][0]["text"], "kept")
+        # With REPLACE the destination is overwritten whatever it
+        # held, and the source stays put.
+        replaced = self._call("tools/call", 5, {
+            "name": "kv_copy",
+            "arguments": {"source": "a", "destination": "b",
+                          "replace": True},
+        })
+        self.assertEqual(replaced["result"]["content"][0]["text"], "1")
+        self.assertEqual(
+            self._call("tools/call", 6, {
+                "name": "kv_get", "arguments": {"key": "a"},
+            })["result"]["content"][0]["text"], "v")
+        self.assertEqual(
+            self._call("tools/call", 7, {
+                "name": "kv_get", "arguments": {"key": "b"},
+            })["result"]["content"][0]["text"], "v")
+        # A missing source answers 0 instead of erroring.
+        missing = self._call("tools/call", 8, {
+            "name": "kv_copy",
+            "arguments": {"source": "ghost", "destination": "x"},
+        })
+        self.assertEqual(missing["result"]["content"][0]["text"], "0")
+        self.assertEqual(
+            self._call("tools/call", 9, {
+                "name": "kv_exists", "arguments": {"key": "x"},
+            })["result"]["content"][0]["text"], "0")
+
+    def test_tools_call_copy_errors(self):
+        # Copying a key onto itself errors and changes nothing.
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "a", "value": "v"},
+        })
+        same = self._call("tools/call", 2, {
+            "name": "kv_copy",
+            "arguments": {"source": "a", "destination": "a"},
+        })
+        self.assertIn("error", same)
+        self.assertIn("same", same["error"]["message"])
+        self.assertEqual(
+            self._call("tools/call", 3, {
+                "name": "kv_get", "arguments": {"key": "a"},
+            })["result"]["content"][0]["text"], "v")
+
+    def test_tools_call_copy_rejects_bad_arguments(self):
+        for i, call in enumerate([
+            {"name": "kv_copy",
+             "arguments": {"source": "a"}},
+            {"name": "kv_copy",
+             "arguments": {"destination": "b"}},
+            {"name": "kv_copy",
+             "arguments": {"source": 7, "destination": "b"}},
+            {"name": "kv_copy",
+             "arguments": {"source": "a", "destination": ["b"]}},
+            {"name": "kv_copy",
+             "arguments": {"source": "a", "destination": "b",
+                           "replace": "yes"}},
+            {"name": "kv_copy",
+             "arguments": {"source": "a", "destination": "b",
+                           "replace": 1}},
+        ]):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_copy_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_set", "key": "a", "value": "v"},
+                {"op": "kv_set", "key": "b", "value": "kept"},
+                {"op": "kv_copy", "source": "a", "destination": "b"},
+                {"op": "kv_copy", "source": "a", "destination": "b",
+                 "replace": True},
+                {"op": "kv_get", "key": "b"},
+                {"op": "kv_copy", "source": "ghost",
+                 "destination": "c"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 6)
+        self.assertEqual(summary["results"][2]["result"], 0)
+        self.assertEqual(summary["results"][3]["result"], 1)
+        self.assertEqual(summary["results"][4]["result"], "v")
+        self.assertEqual(summary["results"][5]["result"], 0)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "a2", "value": "v"},
+                {"op": "kv_copy", "source": "a2",
+                 "destination": "c2"},
+                {"op": "kv_get", "key": "c2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][1]["result"], 1)
+        self.assertEqual(summary["results"][2]["result"], "v")
+        # A copy of a key onto itself fails at EXEC time and is
+        # recorded in place while the rest still run.
+        failed = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "a3", "value": "v"},
+                {"op": "kv_copy", "source": "a3",
+                 "destination": "a3"},
+                {"op": "kv_get", "key": "a3"},
+            ]},
+        })
+        summary = json.loads(failed["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["failed"], 1)
+        self.assertIn("same", summary["results"][1]["error"])
+
+    def test_tools_call_unlink_deletes_keys(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "a", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set", "arguments": {"key": "b", "value": "v"},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_set", "arguments": {"key": "c", "value": "v"},
+        })
+        # Several keys at once: a missing key counts 0.
+        deleted = self._call("tools/call", 4, {
+            "name": "kv_unlink",
+            "arguments": {"keys": ["a", "b", "ghost"]},
+        })
+        self.assertEqual(deleted["result"]["content"][0]["text"], "2")
+        self.assertEqual(
+            self._call("tools/call", 5, {
+                "name": "kv_exists", "arguments": {"key": "a"},
+            })["result"]["content"][0]["text"], "0")
+        # One key, and a key named twice is deleted once.
+        one = self._call("tools/call", 6, {
+            "name": "kv_unlink", "arguments": {"key": "c"},
+        })
+        self.assertEqual(one["result"]["content"][0]["text"], "1")
+        self._call("tools/call", 7, {
+            "name": "kv_set", "arguments": {"key": "d", "value": "v"},
+        })
+        dup = self._call("tools/call", 8, {
+            "name": "kv_unlink",
+            "arguments": {"keys": ["d", "d"]},
+        })
+        self.assertEqual(dup["result"]["content"][0]["text"], "1")
+        # A missing key answers 0.
+        missing = self._call("tools/call", 9, {
+            "name": "kv_unlink", "arguments": {"key": "ghost"},
+        })
+        self.assertEqual(missing["result"]["content"][0]["text"], "0")
+
+    def test_tools_call_unlink_rejects_bad_arguments(self):
+        for i, call in enumerate([
+            {"name": "kv_unlink", "arguments": {}},
+            {"name": "kv_unlink",
+             "arguments": {"key": "a", "keys": ["b"]}},
+            {"name": "kv_unlink", "arguments": {"key": 7}},
+            {"name": "kv_unlink", "arguments": {"keys": []}},
+            {"name": "kv_unlink", "arguments": {"keys": ["a", 7]}},
+            {"name": "kv_unlink",
+             "arguments": {"keys": ["k"] * 1001}},
+        ]):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_unlink_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_set", "key": "a", "value": "v"},
+                {"op": "kv_set", "key": "b", "value": "v"},
+                {"op": "kv_unlink", "keys": ["a", "b"]},
+                {"op": "kv_exists", "key": "a"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["results"][2]["result"], 2)
+        self.assertEqual(summary["results"][3]["result"], 0)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "a2", "value": "v"},
+                {"op": "kv_unlink", "key": "a2"},
+                {"op": "kv_exists", "key": "a2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][1]["result"], 1)
+        self.assertEqual(summary["results"][2]["result"], 0)
+
     def test_tools_call_set_add_members_card(self):
         added = self._call("tools/call", 1, {
             "name": "kv_sadd",
@@ -23610,6 +23909,186 @@ class McpTests(unittest.TestCase):
         self.assertIn(
             "op 11: kv_renamenx 'ghost' — no-op, the source key "
             "does not exist",
+            safe,
+        )
+
+    def test_prompts_get_write_safety_covers_copy_ops(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "plain", "value": "v"},
+        })
+        self.fake.store["soon"] = ("v", time.time() + 3600)
+        self.fake.store["soon-str"] = ("w", time.time() + 3600)
+        self.fake.store["todo"] = (["buy milk", "ship it"], None)
+        self.fake.store["soon-list"] = (["a", "b"], time.time() + 3600)
+        self._call("tools/call", 2, {
+            "name": "kv_set",
+            "arguments": {"key": "big", "value": "x" * 2000},
+        })
+        plan = [
+            {"op": "kv_copy", "source": "plain",
+             "destination": "free"},
+            {"op": "kv_copy", "source": "soon",
+             "destination": "free2"},
+            {"op": "kv_copy", "source": "ghost",
+             "destination": "free"},
+            {"op": "kv_copy", "source": "plain",
+             "destination": "plain"},
+            {"op": "kv_copy", "source": "soon",
+             "destination": "todo"},
+            {"op": "kv_copy", "source": "soon",
+             "destination": "todo", "replace": True},
+            {"op": "kv_copy", "source": "soon",
+             "destination": "soon-str", "replace": True},
+            {"op": "kv_copy", "source": "soon",
+             "destination": "big", "replace": True},
+            {"op": "kv_copy", "source": "soon",
+             "destination": "free3", "replace": True},
+            {"op": "kv_copy", "source": "plain"},
+            {"op": "kv_copy", "source": 7, "destination": "x"},
+            {"op": "kv_copy", "source": "plain",
+             "destination": "free4", "replace": "yes"},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 12 op(s), 9 audited, 3 not audited.", text)
+        self.assertIn(
+            "op 9: kv_copy destination must be a string: None",
+            text)
+        self.assertIn(
+            "op 10: kv_copy source must be a string: 7",
+            text)
+        self.assertIn(
+            "op 11: kv_copy replace must be true or false: 'yes'",
+            text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 5: kv_copy 'soon' — would overwrite 'todo', which "
+            "never expires; is a list of 2 elements",
+            risky,
+        )
+        self.assertIn(
+            "op 7: kv_copy 'soon' — would overwrite 'big', which "
+            "never expires; is large (2000 bytes)",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_copy 'plain' — copies a string of 1 bytes "
+            "that never expires, creating 'free'",
+            caution,
+        )
+        self.assertIn(
+            "op 6: kv_copy 'soon' — overwrites 'soon-str', a "
+            "string of 1 bytes that expires in ",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_copy 'soon' — copies a string of 1 bytes "
+            "that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 2: kv_copy 'ghost' — no-op, the source key does "
+            "not exist",
+            safe,
+        )
+        self.assertIn(
+            "op 3: kv_copy 'plain' — no-op, the source and "
+            "destination are the same key",
+            safe,
+        )
+        self.assertIn(
+            "op 4: kv_copy 'soon' — no-op, the destination "
+            "'todo' already exists and replace was not given",
+            safe,
+        )
+        self.assertIn(
+            "op 8: kv_copy 'soon' — copies a string of 1 bytes "
+            "that expires in ",
+            safe,
+        )
+
+    def test_prompts_get_write_safety_covers_unlink_ops(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set",
+            "arguments": {"key": "soon", "value": "v", "ex": 3600},
+        })
+        self.fake.store["soon-str"] = ("w", time.time() + 3600)
+        self.fake.store["todo"] = (["buy milk", "ship it"], None)
+        self._call("tools/call", 3, {
+            "name": "kv_set",
+            "arguments": {"key": "big", "value": "x" * 2000},
+        })
+        plan = [
+            {"op": "kv_unlink", "keys": ["soon", "soon-str"]},
+            {"op": "kv_unlink", "keys": ["soon", "ghost"]},
+            {"op": "kv_unlink", "keys": ["ghost", "gone"]},
+            {"op": "kv_unlink", "keys": ["plain", "soon"]},
+            {"op": "kv_unlink", "keys": ["todo"]},
+            {"op": "kv_unlink", "keys": ["big"]},
+            {"op": "kv_unlink", "key": "soon"},
+            {"op": "kv_unlink", "key": "plain"},
+            {"op": "kv_unlink", "key": "ghost"},
+            {"op": "kv_unlink", "keys": []},
+            {"op": "kv_unlink", "key": "a", "keys": ["b"]},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 11 op(s), 9 audited, 2 not audited.", text)
+        self.assertIn(
+            "op 9: kv_unlink keys must be a non-empty list",
+            text)
+        self.assertIn(
+            "op 10: kv_unlink takes exactly one of key and keys",
+            text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_unlink 'plain', 'soon' — 'plain' unlinks a "
+            "key that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 4: kv_unlink 'todo' — 'todo' unlinks a key that "
+            "never expires; 'todo' unlinks a list of 2 elements",
+            risky,
+        )
+        self.assertIn(
+            "op 5: kv_unlink 'big' — 'big' unlinks a key that "
+            "never expires; 'big' unlinks a large key (2000 bytes)",
+            risky,
+        )
+        self.assertIn(
+            "op 7: kv_unlink 'plain' — deletes a key that never "
+            "expires",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_unlink 'soon', 'soon-str' — unlinks 2 "
+            "existing key(s)",
+            caution,
+        )
+        self.assertIn(
+            "op 1: kv_unlink 'ghost', 'soon' — unlinks 1 existing "
+            "key(s); 1 of the keys do not exist",
+            caution,
+        )
+        self.assertIn(
+            "op 6: kv_unlink 'soon' — deletes a string of 1 bytes "
+            "that expires in ",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 2: kv_unlink 'ghost', 'gone' — no-op, none of the "
+            "keys exist",
+            safe,
+        )
+        self.assertIn(
+            "op 8: kv_unlink 'ghost' — no-op, the key does not "
+            "exist",
             safe,
         )
 
@@ -30990,6 +31469,267 @@ class LiveCinderRenameTests(unittest.TestCase):
         self.assertIn(
             "op 5: kv_renamenx 'rna:soon' — renames a string of 1 "
             "bytes that expires in ",
+            safe,
+        )
+
+
+class LiveCinderCopyUnlinkTests(unittest.TestCase):
+    """kv_copy / kv_unlink against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves the
+    commands themselves on cinder 0.100.0: COPY deep-copies the
+    value, whatever type it holds, keeps the source's TTL and
+    leaves the source untouched, answers 0 for a missing source
+    or an existing destination without REPLACE and 1 with it,
+    and errors when source and destination are the same; UNLINK
+    deletes like DEL, counting each distinct key once. Runs on
+    scratch port 7783 with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7783
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"), "cinder-mcp-live-copy-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            # Scalar results (a copied value, "OK") are raw text.
+            return text
+
+    def test_live_copy_copies_and_keeps_ttl(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "cp:old", "value": "v",
+                                 "ex": 3600}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_copy", {"source": "cp:old",
+                                  "destination": "cp:new"}),
+            1)
+        # The source is untouched and the copy holds the value.
+        self.assertEqual(self._tool("kv_get", {"key": "cp:old"}), "v")
+        self.assertEqual(self._tool("kv_get", {"key": "cp:new"}), "v")
+        # The TTL moved with the value.
+        ttl = self._tool("kv_ttl", {"key": "cp:new"})
+        self.assertGreater(ttl, 0)
+        self.assertLessEqual(ttl, 3600)
+
+    def test_live_copy_replace_and_missing_source(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "cpr:a", "value": "v"}), "OK")
+        self.assertEqual(
+            self._tool("kv_set", {"key": "cpr:b", "value": "kept"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_copy", {"source": "cpr:a",
+                                  "destination": "cpr:b"}),
+            0)
+        self.assertEqual(self._tool("kv_get", {"key": "cpr:b"}), "kept")
+        self.assertEqual(
+            self._tool("kv_copy", {"source": "cpr:a",
+                                  "destination": "cpr:b",
+                                  "replace": True}),
+            1)
+        self.assertEqual(self._tool("kv_get", {"key": "cpr:b"}), "v")
+        self.assertEqual(self._tool("kv_get", {"key": "cpr:a"}), "v")
+        # A missing source answers 0 and creates nothing.
+        self.assertEqual(
+            self._tool("kv_copy", {"source": "cpr:ghost",
+                                  "destination": "cpr:x"}),
+            0)
+        self.assertEqual(self._tool("kv_exists", {"key": "cpr:x"}), 0)
+
+    def test_live_copy_errors(self):
+        # Copying a key onto itself errors and changes nothing.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "cp:a", "value": "v"}), "OK")
+        same = self._call("tools/call", 1, {
+            "name": "kv_copy",
+            "arguments": {"source": "cp:a", "destination": "cp:a"},
+        })
+        self.assertIn("error", same)
+        self.assertIn("same", same["error"]["message"])
+        self.assertEqual(self._tool("kv_get", {"key": "cp:a"}), "v")
+
+    def test_live_copy_copies_a_list_deeply(self):
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "cp:q",
+                                   "elements": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_copy", {"source": "cp:q",
+                                  "destination": "cp:q2"}),
+            1)
+        self.assertEqual(self._tool("kv_lpop", {"key": "cp:q"}), "a")
+        self.assertEqual(
+            self._tool("kv_lrange", {"key": "cp:q2"}),
+            ["a", "b", "c"])
+
+    def test_live_unlink_deletes_keys(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "ul:a", "value": "v"}), "OK")
+        self.assertEqual(
+            self._tool("kv_set", {"key": "ul:b", "value": "v"}), "OK")
+        self.assertEqual(
+            self._tool("kv_unlink",
+                       {"keys": ["ul:a", "ul:b", "ul:ghost"]}),
+            2)
+        self.assertEqual(self._tool("kv_exists", {"key": "ul:a"}), 0)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "ul:c", "value": "v"}), "OK")
+        self.assertEqual(
+            self._tool("kv_unlink", {"keys": ["ul:c", "ul:c"]}), 1)
+        self.assertEqual(
+            self._tool("kv_unlink", {"key": "ul:ghost"}), 0)
+
+    def test_live_copy_unlink_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_set", "key": "cb:a", "value": "v"},
+                {"op": "kv_copy", "source": "cb:a",
+                 "destination": "cb:b"},
+                {"op": "kv_get", "key": "cb:b"},
+                {"op": "kv_unlink", "keys": ["cb:a", "cb:b"]},
+                {"op": "kv_exists", "key": "cb:a"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][1]["result"], 1)
+        self.assertEqual(summary["results"][2]["result"], "v")
+        self.assertEqual(summary["results"][3]["result"], 2)
+        self.assertEqual(summary["results"][4]["result"], 0)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "cb:a2", "value": "v"},
+                {"op": "kv_copy", "source": "cb:a2",
+                 "destination": "cb:b2", "replace": True},
+                {"op": "kv_unlink", "key": "cb:a2"},
+                {"op": "kv_exists", "key": "cb:a2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["results"][1]["result"], 1)
+        self.assertEqual(summary["results"][2]["result"], 1)
+        self.assertEqual(summary["results"][3]["result"], 0)
+
+    def test_live_copy_unlink_write_safety_verdicts(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "cpa:plain", "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_set", {"key": "cpa:soon", "value": "v",
+                                 "ex": 3600}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "cpa:todo",
+                                   "elements": ["a", "b"]}),
+            2)
+        plan = [
+            {"op": "kv_copy", "source": "cpa:plain",
+             "destination": "cpa:free"},
+            {"op": "kv_copy", "source": "cpa:soon",
+             "destination": "cpa:free2"},
+            {"op": "kv_copy", "source": "cpa:ghost",
+             "destination": "cpa:free"},
+            {"op": "kv_copy", "source": "cpa:soon",
+             "destination": "cpa:todo"},
+            {"op": "kv_copy", "source": "cpa:soon",
+             "destination": "cpa:todo", "replace": True},
+            {"op": "kv_unlink", "keys": ["cpa:soon", "cpa:ghost"]},
+            {"op": "kv_unlink", "key": "cpa:plain"},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 7 op(s), 7 audited, 0 not audited.", text)
+        self.assertIn(
+            "op 4: kv_copy 'cpa:soon' — would overwrite "
+            "'cpa:todo', which never expires; is a list of 2 elements",
+            text.split("Risky (")[1].split("\n\n")[0],
+        )
+        self.assertIn(
+            "op 6: kv_unlink 'cpa:plain' — deletes a key that "
+            "never expires",
+            text.split("Risky (")[1].split("\n\n")[0],
+        )
+        self.assertIn(
+            "op 0: kv_copy 'cpa:plain' — copies a string of 1 "
+            "bytes that never expires, creating 'cpa:free'",
+            text.split("Caution (")[1].split("\n\n")[0],
+        )
+        self.assertIn(
+            "op 5: kv_unlink 'cpa:ghost', 'cpa:soon' — unlinks 1 "
+            "existing key(s); 1 of the keys do not exist",
+            text.split("Caution (")[1].split("\n\n")[0],
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_copy 'cpa:soon' — copies a string of 1 "
+            "bytes that expires in ",
+            safe,
+        )
+        self.assertIn(
+            "op 2: kv_copy 'cpa:ghost' — no-op, the source key "
+            "does not exist",
+            safe,
+        )
+        self.assertIn(
+            "op 3: kv_copy 'cpa:soon' — no-op, the destination "
+            "'cpa:todo' already exists and replace was not given",
             safe,
         )
 
