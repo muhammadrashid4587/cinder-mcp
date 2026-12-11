@@ -46,13 +46,13 @@ and proposes one kv_expire renewal per key up to a safety cap,
 without ever printing a value. key-migration plans moving keys
 matching a pattern to a new prefix: it audits each key's type, size,
 and TTL, checks whether the target name already exists and with
-what type, and lays out the ordered copy steps — list keys move
-atomically one element at a time with kv_lmove, other keys are read
-and written under the target name, the TTL re-applied with
-kv_expire, verified, then the source deleted with kv_del — without
-ever printing a value. Cinder has no RENAME or COPY command, so a
-migration of a non-list key is a read plus a write, not one atomic
-move, and the prompt says so.
+what type, and lays out the ordered move steps — every ready key
+moves with one atomic kv_rename call, whatever type it holds,
+keeping the source's TTL and deleting the source, so there is no
+read plus a write, no kv_expire to re-apply the TTL, and no kv_del
+— without ever printing a value. The move itself is atomic; the
+honest limit is the gap between the audit and the move, and the
+prompt says so.
 """
 
 import bisect
@@ -411,10 +411,10 @@ PROMPTS = [
             "Plan migrating keys matching a pattern to a new prefix: "
             "audit each key's type, size, and TTL, flag target "
             "names that already exist, and lay out the ordered "
-            "copy steps — list keys move atomically one element "
-            "at a time with kv_lmove, other keys copy and then "
-            "delete the source with the exact kv_del calls — "
-            "up to a safety cap."
+            "move steps — every ready key moves with one atomic "
+            "kv_rename call, whatever type it holds, keeping the "
+            "source's TTL and deleting the source — up to a safety "
+            "cap."
         ),
         "arguments": [
             {
@@ -7120,24 +7120,23 @@ def _key_migration(client, arguments):
     self-mapping, and missing keys are warnings, so each of those
     sections lists only its first 10 plus a count of the rest.
     Values are never read and never printed: only TTLs, types, and
-    sizes are probed. List keys move atomically one element at a
-    time: kv_lmove from 'left' to 'right', once per element, so the
-    elements arrive in order and each move is atomic; the last move
-    empties the source and cinder deletes an emptied list, so no
-    kv_del is needed for a list key, and the TTL is re-applied with
-    kv_expire afterwards because LMOVE creates the target with no
-    expiry. A list key whose target name is itself needs no move at
-    all — kv_lmove with source and destination the same key would
-    rotate the list instead of moving it. One honest limit: cinder
-    has no RENAME or COPY command, so migrating a non-list key is a
-    read plus a write, not one atomic move — the plan's copy step is
-    read the value, write it under the target name, re-apply the
-    TTL, verify, then delete the source, and a key can change
-    between the read and the write, so the source is only deleted
-    after the target is verified. The TTL printed for a key is the
-    one observed during the audit and it ticks down, so the plan
-    says to re-check it with kv_ttl just before copying and use the
-    fresh value in kv_expire."""
+    sizes are probed. Every ready key moves with one atomic kv_rename
+    call — source the key, destination the target name — whatever type
+    it holds, including a list, which moves intact with its elements
+    in order; the rename keeps the source's TTL and deletes the
+    source, so there is no read plus a write, no kv_expire to
+    re-apply the TTL, and no kv_del. A key whose target name is
+    itself needs no move at all — kv_rename with source and
+    destination the same key errors instead of moving it. One honest
+    limit: the move itself is atomic, but the audit and the move are
+    not one step — a key can change, expire, or be deleted between
+    the audit and the rename, and a new key can appear under a target
+    name the audit found free, so the plan says to re-check the
+    target with kv_exists just before renaming and to skip any key
+    whose state changed; do not migrate keys that are being written
+    concurrently. The TTL printed for a key is the one observed
+    during the audit and it ticks down, so the plan says to check it
+    with kv_ttl after the move and confirm the target kept it."""
     pattern = arguments.get("pattern", "*")
     target_prefix = arguments.get("target_prefix")
     if not target_prefix or not isinstance(target_prefix, str):
@@ -7197,18 +7196,17 @@ def _key_migration(client, arguments):
             )
             source_text = "%s, %s, %s" % (kind, size, ttl_text)
             if large:
-                source_text += ", large — copy one at a time"
+                source_text += ", large — move one at a time"
             if target == key:
                 self_count += 1
                 self_note = ""
                 if kind == "list":
-                    # LMOVE with source and destination the same key
-                    # rotates the list instead of moving it, so a
-                    # self-mapped list key must never be moved.
+                    # kv_rename with source and destination the same
+                    # key errors instead of moving it, so a
+                    # self-mapped key must never be moved.
                     self_note = (
-                        " — already in place, do not call kv_lmove "
-                        "with source and destination the same key, "
-                        "that would rotate the list"
+                        " — already in place, do not call kv_rename "
+                        "with source and destination the same key"
                     )
                 _bounded_insert(
                     self_mapped,
@@ -7218,30 +7216,16 @@ def _key_migration(client, arguments):
                     MAX_MIGRATION_FLAGGED_LISTED,
                 )
                 continue
-            if kind == "list":
-                # A list moves with LMOVE, one element per call,
-                # from 'left' to 'right' so the elements arrive in
-                # order; each move is atomic, the last move empties
-                # the source and cinder deletes an emptied list, so
-                # no kv_del is needed, and the TTL is re-applied
-                # afterwards because LMOVE creates the target with
-                # no expiry.
-                ready_line = (
-                    "- %s → %s (%s; move it with %d kv_lmove calls — "
-                    "source %r, destination %r, from 'left' to "
-                    "'right' — each move is atomic and moves one "
-                    "element in order; the last move deletes the "
-                    "source, so no kv_del is needed; then re-apply "
-                    "the TTL with kv_expire)"
-                    % (key, target, source_text, size_value, key,
-                       target)
-                )
-            else:
-                ready_line = (
-                    "- %s → %s (%s; delete the source with kv_del %r "
-                    "after verifying the copy)"
-                    % (key, target, source_text, key)
-                )
+            # Every ready key moves with one atomic kv_rename call,
+            # whatever type it holds: the rename keeps the TTL and
+            # deletes the source, so there is no kv_del and no
+            # kv_expire step.
+            ready_line = (
+                "- %s → %s (%s; move it with one kv_rename call — "
+                "source %r, destination %r — atomic, keeps the TTL, "
+                "deletes the source)"
+                % (key, target, source_text, key, target)
+            )
             if client.command("EXISTS", target) == 0:
                 ready.append((key, ready_line))
                 continue
@@ -7359,57 +7343,54 @@ def _key_migration(client, arguments):
     lines.extend([
         "",
         "Produce the migration steps for the ready keys, in the "
-        "order listed above, one key at a time. For a ready list "
-        "key, move it with kv_lmove, not by reading and re-writing "
-        "it: call kv_lmove once per element — source the key, "
-        "destination the target name, from 'left' to 'right' — so "
-        "the elements arrive in order, one at a time, each move "
-        "atomic; the audited element count above is how many calls "
-        "to make. The last move empties the source, and cinder "
-        "deletes an emptied list, so there is no kv_del step for a "
-        "list key — verify instead with kv_llen on the target (it "
-        "must equal the audited element count) and kv_exists on "
-        "the source (it must be 0). A move interrupted halfway is "
-        "safe to resume: the elements already moved are in the "
-        "target in order and the rest are still in the source, so "
-        "keep calling kv_lmove until the source is empty; never "
-        "read the elements out and re-write them. LMOVE creates "
-        "the target with no expiry, so re-check the source TTL "
-        "with kv_ttl just before moving and re-apply the fresh "
-        "value on the target with kv_expire after the last move. "
-        "For a ready key of any other type, first read the value "
-        "— kv_get or cinder://key/<key> for a string, "
-        "cinder://key/<key> for a container — and write it under "
-        "the target name; then re-check the source TTL with kv_ttl "
-        "and re-apply the fresh value on the target with kv_expire, "
-        "since the TTL printed above has ticked down since the "
-        "audit; then verify the target with kv_exists and kv_ttl; "
-        "only then delete the source with the kv_del call listed "
-        "above. The kv_expire and kv_del steps for already-verified "
-        "copies can run as one kv_batch call. For each overwrite "
+        "order listed above, one key at a time. For a ready key, "
+        "move it with one kv_rename call — source the key, "
+        "destination the target name — whatever type it holds: the "
+        "rename is atomic, keeps the source's TTL, and deletes the "
+        "source, so there is no read plus a write, no kv_expire "
+        "step, and no kv_del step. Never read the value out and "
+        "re-write it under the target name: that was the old plan "
+        "from before cinder had RENAME, and it is not atomic. "
+        "Before each rename, re-check the target with kv_exists: "
+        "the audit found it free, but a key can have appeared "
+        "under that name since, and kv_rename would overwrite it "
+        "whatever it held — skip the key and re-audit if the "
+        "target is taken now. After each rename, verify with "
+        "kv_exists on the source (it must be 0) and on the target "
+        "(it must be 1) and kv_ttl on the target (it must match "
+        "the audited TTL, ticked down a little); for a list key "
+        "also check kv_llen on the target against the audited "
+        "element count. A rename either happens whole or not at "
+        "all: if kv_rename errors with \"no such key\", the source "
+        "expired or was deleted between the audit and the move — "
+        "skip it and re-audit. The renames can run as one "
+        "kv_batch call, one op per key. For each overwrite "
         "key, say what to check before migrating it — read the "
         "target's value, decide which copy wins, and back the loser "
-        "up — and for an overwrite list key, kv_lmove would append "
-        "the source's elements onto the target's existing list, so "
-        "if the source wins delete the target with kv_del first "
-        "and only then move it with kv_lmove; for each conflict "
-        "key, say what has to change before it can migrate at all. "
+        "up — and if the source wins, one kv_rename overwrites "
+        "the target whatever it held, whatever its type, so there "
+        "is nothing to delete first; if both copies must survive, "
+        "use kv_copy with replace: true instead and leave the "
+        "source where it is. For each conflict key, say what has "
+        "to change before it can migrate at all: a rename would "
+        "overwrite the target regardless of its type, so a "
+        "conflict is still a stop, not a rename. "
         "A self-mapped key is already at its target name and needs "
-        "no move at all — and for a self-mapped list key never "
-        "call kv_lmove with source and destination the same key, "
-        "that rotates the list instead of moving it. Copy large "
-        "keys one at a time, in a quiet window. Do not print any "
-        "value anywhere. Cinder has no RENAME or COPY command, so "
-        "a migration of a non-list key is a read plus a write, not "
-        "one atomic move: a key can change between the read and "
-        "the write, so verify the target before deleting the "
-        "source, and do not migrate keys that are being written "
-        "concurrently. A list key is the exception: each kv_lmove "
-        "is atomic, though the whole list still moves one element "
-        "at a time. This plan renames keys within this cinder "
-        "instance; moving keys to another server needs the same "
-        "steps run against that server, and this server cannot "
-        "check whether the target names exist there. "
+        "no move at all — never call kv_rename with source and "
+        "destination the same key, that errors instead of moving "
+        "it. Move large keys one at a time, in a quiet window. Do "
+        "not print any value anywhere. Each move is one atomic "
+        "kv_rename, so a key cannot change mid-move — but the "
+        "audit and the move are not one step: a key can change, "
+        "expire, or be deleted between the audit and the rename, "
+        "and a new key can appear under a target name the audit "
+        "found free, so re-check the target just before renaming "
+        "and skip any key whose state changed, and do not migrate "
+        "keys that are being written concurrently. This plan "
+        "renames keys within this cinder instance; moving keys to "
+        "another server needs the same steps run against that "
+        "server, and this server cannot check whether the target "
+        "names exist there. "
         "Do not run anything yourself: nothing in this plan has "
         "changed the keyspace yet.",
     ])

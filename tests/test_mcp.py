@@ -26206,8 +26206,10 @@ class McpTests(unittest.TestCase):
         self.assertIn("Maps onto itself (0)", text)
         self.assertIn("Missing or expired (0)", text)
         self.assertEqual(text.count("(none)"), 5)
-        self.assertIn("kv_del", text)
-        self.assertIn("no RENAME or COPY command", text)
+        self.assertIn("kv_rename", text)
+        self.assertNotIn("no RENAME or COPY command", text)
+        self.assertIn("no kv_del step", text)
+        self.assertNotIn("kv_lmove", text)
 
     def test_prompts_get_key_migration_classifies_keys(self):
         self._call("tools/call", 1, {
@@ -26236,21 +26238,22 @@ class McpTests(unittest.TestCase):
         ready = self._section(text, "Ready (3)")
         self.assertEqual(len(ready), 3)
         self.assertIn(
-            "- old:a → new:a (string, 1 bytes, expires in 59m; delete "
-            "the source with kv_del 'old:a' after verifying the copy)",
+            "- old:a → new:a (string, 1 bytes, expires in 59m; move "
+            "it with one kv_rename call — source 'old:a', "
+            "destination 'new:a' — atomic, keeps the TTL, deletes "
+            "the source)",
             ready)
         self.assertIn(
             "- old:big → new:big (string, 2000 bytes, no expiry, large "
-            "— copy one at a time; delete the source with kv_del "
-            "'old:big' after verifying the copy)",
+            "— move one at a time; move it with one kv_rename call — "
+            "source 'old:big', destination 'new:big' — atomic, keeps "
+            "the TTL, deletes the source)",
             ready)
         self.assertIn(
             "- old:todo → new:todo (list, 2 elements, no expiry; move "
-            "it with 2 kv_lmove calls — source 'old:todo', "
-            "destination 'new:todo', from 'left' to 'right' — each "
-            "move is atomic and moves one element in order; the last "
-            "move deletes the source, so no kv_del is needed; then "
-            "re-apply the TTL with kv_expire)",
+            "it with one kv_rename call — source 'old:todo', "
+            "destination 'new:todo' — atomic, keeps the TTL, deletes "
+            "the source)",
             ready)
         overwrite = self._section(text, "Overwrite (1)")
         self.assertEqual(overwrite, [
@@ -26268,11 +26271,12 @@ class McpTests(unittest.TestCase):
         listed = ready + overwrite + conflict
         self.assertEqual(len(listed), 5)
         self.assertIn("Do not run anything yourself", text)
-        self.assertIn("re-check the source TTL with kv_ttl", text)
+        self.assertIn("re-check the target with kv_exists", text)
 
-    def test_prompts_get_key_migration_list_keys_use_lmove(self):
-        # A list key migrates with kv_lmove, one atomic move per
-        # element, in order — not by reading and re-writing it.
+    def test_prompts_get_key_migration_uses_rename(self):
+        # Every ready key migrates with one atomic kv_rename call,
+        # whatever type it holds — not by reading and re-writing it,
+        # and not one kv_lmove per element any more.
         self._call("tools/call", 1, {
             "name": "kv_rpush", "arguments": {
                 "key": "old:queue", "elements": ["a", "b", "c"]},
@@ -26293,37 +26297,35 @@ class McpTests(unittest.TestCase):
                      if line.startswith("- old:queue → new:queue"))
         self.assertIn("list, 3 elements", queue)
         self.assertIn(
-            "move it with 3 kv_lmove calls — source 'old:queue', "
-            "destination 'new:queue', from 'left' to 'right'",
+            "move it with one kv_rename call — source 'old:queue', "
+            "destination 'new:queue'",
             queue)
-        self.assertIn("each move is atomic", queue)
-        self.assertIn("the last move deletes the source", queue)
-        self.assertIn("no kv_del is needed", queue)
-        self.assertIn("re-apply the TTL with kv_expire", queue)
+        self.assertIn("atomic, keeps the TTL, deletes the source",
+                      queue)
         plain = next(line for line in ready
                      if line.startswith("- old:plain → new:plain"))
         self.assertIn(
-            "delete the source with kv_del 'old:plain' after "
-            "verifying the copy",
+            "move it with one kv_rename call — source 'old:plain', "
+            "destination 'new:plain'",
             plain)
-        # The plan's steps say how the LMOVE path works and that
-        # non-list keys still migrate as a read plus a write.
-        self.assertIn("move it with kv_lmove, not by reading and "
-                      "re-writing it", text)
-        self.assertIn("verify instead with kv_llen on the target",
+        # The plan's steps say how the rename path works and that
+        # the audit and the move are not one step.
+        self.assertIn("move it with one kv_rename call", text)
+        self.assertIn("Never read the value out and re-write it",
                       text)
-        self.assertIn("A move interrupted halfway is safe to resume",
+        self.assertIn("re-check the target with kv_exists", text)
+        self.assertIn("kv_ttl on the target", text)
+        self.assertIn("if kv_rename errors with \"no such key\"",
                       text)
-        self.assertIn("LMOVE creates the target with no expiry", text)
-        self.assertIn("A list key is the exception: each kv_lmove "
-                      "is atomic", text)
-        self.assertIn("a migration of a non-list key is a read plus "
-                      "a write, not one atomic move", text)
+        self.assertIn("no kv_del step", text)
+        self.assertNotIn("kv_lmove", text)
+        self.assertNotIn("a migration of a non-list key is a read plus "
+                         "a write", text)
 
     def test_prompts_get_key_migration_self_mapped_list_key(self):
         # A list key whose target is itself needs no move at all:
-        # kv_lmove with source and destination the same key would
-        # rotate the list instead of moving it.
+        # kv_rename with source and destination the same key errors
+        # instead of moving it.
         self.fake.store["same:q"] = (["a", "b"], None)
         text = self._migration_text(
             {"pattern": "same:*", "target_prefix": "same:"})
@@ -26331,14 +26333,15 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self_mapped, [
             "- same:q → same:q (list, 2 elements, no expiry; the "
             "target is the key itself — already in place, do not "
-            "call kv_lmove with source and destination the same "
-            "key, that would rotate the list)",
+            "call kv_rename with source and destination the same "
+            "key)",
         ])
         self.assertIn("Plan covers 0 ready key(s)", text)
 
     def test_prompts_get_key_migration_overwrite_list_key(self):
-        # LMOVE into an existing target list would append onto it,
-        # so an overwrite list key says to delete the target first.
+        # kv_rename overwrites the target wholesale, whatever its
+        # type, so an overwrite key needs a decision first — and
+        # kv_copy with REPLACE when both copies must survive.
         self.fake.store["old:list"] = (["a", "b"], None)
         self.fake.store["new:list"] = (["old"], None)
         text = self._migration_text(
@@ -26349,10 +26352,13 @@ class McpTests(unittest.TestCase):
             "expiry; target exists: list, 1 elements, no expiry)",
         ])
         self.assertIn(
-            "for an overwrite list key, kv_lmove would append the "
-            "source's elements onto the target's existing list, so "
-            "if the source wins delete the target with kv_del first "
-            "and only then move it with kv_lmove",
+            "if the source wins, one kv_rename overwrites the "
+            "target whatever it held, whatever its type, so there "
+            "is nothing to delete first",
+            text)
+        self.assertIn(
+            "if both copies must survive, use kv_copy with "
+            "replace: true instead and leave the source where it is",
             text)
 
     def test_prompts_get_key_migration_self_mapping(self):
@@ -26967,12 +26973,12 @@ CINDER_BIN = os.path.join(
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderMigrationTests(unittest.TestCase):
-    """The key-migration LMOVE path against a real cinder instance.
+    """The key-migration kv_rename path against a real cinder instance.
 
     The fake server above proves the prompt text; this proves the
-    plan it lays out actually works on cinder: LMOVE moves the list
-    in order, the last move deletes the source, the target is
-    created with no expiry, and a same-key LMOVE rotates.
+    plan it lays out actually works on cinder: RENAME moves the key
+    whole, whatever type it holds, keeps the TTL, deletes the source,
+    and a same-key RENAME errors instead of moving anything.
     Runs on scratch port 7781 with a throwaway data dir."""
 
     PORT = 7781
@@ -27033,7 +27039,7 @@ class LiveCinderMigrationTests(unittest.TestCase):
             # Scalar results (a moved element, "OK") are raw text.
             return text
 
-    def test_live_lmove_migration_path(self):
+    def test_live_rename_migration_path(self):
         self.assertEqual(
             self._tool("kv_rpush", {"key": "old:queue",
                                     "elements": ["a", "b", "c"]}),
@@ -27042,52 +27048,57 @@ class LiveCinderMigrationTests(unittest.TestCase):
             self._tool("kv_expire", {"key": "old:queue",
                                      "seconds": 3600}),
             1)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "old:plain", "value": "v",
+                                  "ex": 3600}),
+            "OK")
         text = self._call("prompts/get", 10, {
             "name": "key-migration",
             "arguments": {"pattern": "old:*",
                           "target_prefix": "new:"},
         })["result"]["messages"][0]["content"]["text"]
-        self.assertIn("move it with 3 kv_lmove calls", text)
-        self.assertIn("from 'left' to 'right'", text)
-        # Follow the plan: one kv_lmove per element, LEFT to RIGHT.
-        for expected in ("a", "b", "c"):
-            self.assertEqual(
-                self._tool("kv_lmove", {
-                    "source": "old:queue", "destination": "new:queue",
-                    "from": "left", "to": "right"}),
-                expected)
-        # The last move emptied the source, so cinder deleted it.
+        self.assertIn("move it with one kv_rename call", text)
+        self.assertNotIn("kv_lmove", text)
+        # Follow the plan: one kv_rename per ready key.
+        self.assertEqual(
+            self._tool("kv_rename", {
+                "source": "old:queue", "destination": "new:queue"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_rename", {
+                "source": "old:plain", "destination": "new:plain"}),
+            "OK")
+        # The sources are gone, the values arrived whole, and the
+        # TTLs survived the move: RENAME keeps them.
         self.assertEqual(
             self._tool("kv_exists", {"key": "old:queue"}), 0)
-        # The elements arrived in order, and the target carries no
-        # expiry: LMOVE does not copy the TTL.
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "old:plain"}), 0)
         self.assertEqual(
             self._tool("kv_lrange", {"key": "new:queue",
                                      "start": 0, "stop": -1}),
             ["a", "b", "c"])
         self.assertEqual(
-            self._tool("kv_ttl", {"key": "new:queue"}), -1)
-        self.assertEqual(
-            self._tool("kv_expire", {"key": "new:queue",
-                                     "seconds": 3600}),
-            1)
+            self._tool("kv_get", {"key": "new:plain"}), "v")
         self.assertGreater(
             self._tool("kv_ttl", {"key": "new:queue"}), 0)
+        self.assertLessEqual(
+            self._tool("kv_ttl", {"key": "new:queue"}), 3600)
+        self.assertGreater(
+            self._tool("kv_ttl", {"key": "new:plain"}), 0)
 
-    def test_live_lmove_same_key_rotates(self):
+    def test_live_rename_same_key_errors(self):
         self.assertEqual(
-            self._tool("kv_rpush", {"key": "rot",
-                                    "elements": ["x", "y", "z"]}),
-            3)
+            self._tool("kv_set", {"key": "same", "value": "v"}),
+            "OK")
+        reply = self._call("tools/call", 2, {
+            "name": "kv_rename",
+            "arguments": {"source": "same", "destination": "same"},
+        })
+        self.assertIn("error", reply)
+        # Nothing moved: the key is still there, untouched.
         self.assertEqual(
-            self._tool("kv_lmove", {"source": "rot", "destination": "rot",
-                                    "from": "left", "to": "right"}),
-            "x")
-        self.assertEqual(
-            self._tool("kv_lrange", {"key": "rot",
-                                     "start": 0, "stop": -1}),
-            ["y", "z", "x"])
-        self.assertEqual(self._tool("kv_llen", {"key": "rot"}), 3)
+            self._tool("kv_get", {"key": "same"}), "v")
 
     def test_live_del_exists_multi_key(self):
         """kv_del / kv_exists with `keys` against a real cinder
