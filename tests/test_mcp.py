@@ -3,7 +3,7 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
@@ -357,7 +357,7 @@ class FakeCinder(threading.Thread):
         # inheriting the old key's clock.
         self.last_access = {}
         # Set while EXEC dispatches queued commands, so a
-        # queued BLMPOP/BZMPOP/BLMOVE tries once instead of parking,
+        # queued BLMPOP/BZMPOP/BLMOVE/BRPOPLPUSH tries once instead of parking,
         # as in real cinder.
         self._local = threading.local()
         self.sock = socket.socket()
@@ -999,6 +999,21 @@ class FakeCinder(threading.Thread):
         EXEC array can carry a failed op in place like real cinder."""
         name = cmd[0].upper()
         args = cmd[1:]
+        if name == "RPOPLPUSH":
+            # Deprecated alias for LMOVE RIGHT LEFT (cinder
+            # 0.117.0); wrong arity errors like real cinder.
+            if len(args) != 2:
+                return ("-ERR wrong number of arguments for "
+                        "'rpoplpush' command\r\n")
+            name, args = "LMOVE", args + ["RIGHT", "LEFT"]
+        elif name == "BRPOPLPUSH":
+            # Deprecated alias for BLMOVE RIGHT LEFT, timeout
+            # last, nil bulk on timeout (cinder 0.117.0).
+            if len(args) != 3:
+                return ("-ERR wrong number of arguments for "
+                        "'brpoplpush' command\r\n")
+            name = "BLMOVE"
+            args = args[:2] + ["RIGHT", "LEFT", args[2]]
         if name == "PING":
             return "+PONG\r\n"
         elif name == "UNWATCH":
@@ -6240,7 +6255,8 @@ class McpTests(unittest.TestCase):
                     "kv_lindex", "kv_lset", "kv_linsert",
                     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lpos", "kv_lrem",
                     "kv_lmove",
-                    "kv_blmove",
+                    "kv_blmove", "kv_rpoplpush",
+                    "kv_brpoplpush",
                     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
                     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard",
                     "kv_srem", "kv_sismember",
@@ -23415,6 +23431,249 @@ class McpTests(unittest.TestCase):
         self.assertEqual(summary["ok"], 3)
         self.assertEqual(summary["results"][0]["result"], None)
         self.assertEqual(summary["results"][2]["result"], "y")
+
+
+    def test_tools_call_rpoplpush_brpoplpush(self):
+        self._call("tools/call", 1, {
+            "name": "kv_rpush",
+            "arguments": {"key": "rpl1",
+                          "elements": ["a", "b", "c"]},
+        })
+        # Tail to head, destination created.
+        moved = self._call("tools/call", 2, {
+            "name": "kv_rpoplpush",
+            "arguments": {"source": "rpl1",
+                          "destination": "rpl2"},
+        })
+        self.assertEqual(
+            moved["result"]["content"][0]["text"], "c")
+        self.assertEqual(
+            json.loads(self._call("tools/call", 3, {
+                "name": "kv_lrange",
+                "arguments": {"key": "rpl2"}})
+                ["result"]["content"][0]["text"]), ["c"])
+        # Same key rotates; missing source is null.
+        moved = self._call("tools/call", 4, {
+            "name": "kv_rpoplpush",
+            "arguments": {"source": "rpl1",
+                          "destination": "rpl1"},
+        })
+        self.assertEqual(
+            moved["result"]["content"][0]["text"], "b")
+        self.assertEqual(
+            json.loads(self._call("tools/call", 5, {
+                "name": "kv_lrange",
+                "arguments": {"key": "rpl1"}})
+                ["result"]["content"][0]["text"]), ["b", "a"])
+        none = self._call("tools/call", 6, {
+            "name": "kv_rpoplpush",
+            "arguments": {"source": "ghost",
+                          "destination": "rpl2"},
+        })
+        self.assertEqual(
+            json.loads(none["result"]["content"][0]["text"]),
+            None)
+        # Last element out deletes the source, dest TTL kept.
+        self._call("tools/call", 7, {
+            "name": "kv_expire",
+            "arguments": {"key": "rpl2", "seconds": 100},
+        })
+        self._call("tools/call", 8, {
+            "name": "kv_rpush",
+            "arguments": {"key": "rplone", "elements": ["x"]},
+        })
+        moved = self._call("tools/call", 9, {
+            "name": "kv_rpoplpush",
+            "arguments": {"source": "rplone",
+                          "destination": "rpl2"},
+        })
+        self.assertEqual(
+            moved["result"]["content"][0]["text"], "x")
+        self.assertEqual(
+            json.loads(self._call("tools/call", 10, {
+                "name": "kv_exists",
+                "arguments": {"key": "rplone"}})
+                ["result"]["content"][0]["text"]), 0)
+        ttl = json.loads(self._call("tools/call", 11, {
+            "name": "kv_ttl", "arguments": {"key": "rpl2"}})
+            ["result"]["content"][0]["text"])
+        self.assertTrue(0 < ttl <= 100)
+        # Wrong type at either end errors, source untouched.
+        self._call("tools/call", 12, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        for i, args in enumerate([
+                {"source": "plain", "destination": "rpl2"},
+                {"source": "rpl1", "destination": "plain"}]):
+            reply = self._call("tools/call", 13 + i, {
+                "name": "kv_rpoplpush", "arguments": args})
+            self.assertEqual(reply["error"]["code"], -32000)
+        self.assertEqual(
+            json.loads(self._call("tools/call", 15, {
+                "name": "kv_lrange",
+                "arguments": {"key": "rpl1"}})
+                ["result"]["content"][0]["text"]), ["b", "a"])
+        # Blocking: immediate move, then a timed-out null.
+        moved = self._call("tools/call", 16, {
+            "name": "kv_brpoplpush",
+            "arguments": {"source": "rpl1",
+                          "destination": "rpl2", "timeout": 0.5},
+        })
+        self.assertEqual(
+            moved["result"]["content"][0]["text"], "a")
+        started = time.time()
+        none = self._call("tools/call", 17, {
+            "name": "kv_brpoplpush",
+            "arguments": {"source": "ghost",
+                          "destination": "plain",
+                          "timeout": 0.25},
+        })
+        self.assertGreaterEqual(time.time() - started, 0.2)
+        self.assertEqual(
+            json.loads(none["result"]["content"][0]["text"]),
+            None)
+        # A push while parked wakes the wait and moves.
+        def push_later():
+            time.sleep(0.15)
+            RespClient("127.0.0.1", self.fake.port).command(
+                "RPUSH", "rplq", "only")
+        threading.Thread(target=push_later, daemon=True).start()
+        started = time.time()
+        woke = self._call("tools/call", 18, {
+            "name": "kv_brpoplpush",
+            "arguments": {"source": "rplq",
+                          "destination": "rpl2", "timeout": 2},
+        })
+        self.assertLess(time.time() - started, 1.5)
+        self.assertEqual(
+            woke["result"]["content"][0]["text"], "only")
+
+    def test_tools_call_rpoplpush_brpoplpush_bad_arguments(self):
+        cases = [("kv_rpoplpush", {}),
+                 ("kv_rpoplpush", {"source": "s"}),
+                 ("kv_rpoplpush", {"source": 7,
+                                   "destination": "d"}),
+                 ("kv_rpoplpush", {"source": "s",
+                                   "destination": 7}),
+                 ("kv_brpoplpush", {"source": "s",
+                                    "destination": "d"}),
+                 ("kv_brpoplpush", {"source": "s",
+                                    "destination": "d",
+                                    "timeout": 0}),
+                 ("kv_brpoplpush", {"source": "s",
+                                    "destination": "d",
+                                    "timeout": -1}),
+                 ("kv_brpoplpush", {"source": "s",
+                                    "destination": "d",
+                                    "timeout": 4.5}),
+                 ("kv_brpoplpush", {"source": "s",
+                                    "destination": "d",
+                                    "timeout": "0.5"}),
+                 ("kv_brpoplpush", {"source": "s",
+                                    "destination": "d",
+                                    "timeout": True}),
+                 ("kv_brpoplpush", {"source": "s",
+                                    "destination": "d",
+                                    "timeout": float("inf")}),
+                 ("kv_brpoplpush", {"source": "s",
+                                    "destination": "d",
+                                    "timeout": float("nan")})]
+        for i, (name, bad) in enumerate(cases):
+            reply = self._call("tools/call", i + 1, {
+                "name": name, "arguments": bad})
+            self.assertIn("error", reply, (name, bad))
+            self.assertEqual(reply["error"]["code"], -32602,
+                             (name, bad))
+
+    def test_tools_call_rpoplpush_brpoplpush_in_batches(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_rpush", "key": "brpl1",
+                 "elements": ["a", "b"]},
+                {"op": "kv_rpoplpush", "source": "brpl1",
+                 "destination": "brpl2"},
+                {"op": "kv_brpoplpush", "source": "ghost",
+                 "destination": "brpl2", "timeout": 0.2},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][1]["result"], "b")
+        self.assertEqual(summary["results"][2]["result"], None)
+        # Atomic: brpoplpush tries once at EXEC, no blocking.
+        started = time.time()
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_brpoplpush", "source": "ghost",
+                 "destination": "brpl2", "timeout": 4},
+                {"op": "kv_rpoplpush", "source": "brpl1",
+                 "destination": "brpl2"},
+            ]},
+        })
+        self.assertLess(time.time() - started, 2.0)
+        summary = json.loads(
+            atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][0]["result"], None)
+        self.assertEqual(summary["results"][1]["result"], "a")
+
+    def test_prompts_get_write_safety_covers_rpoplpush_ops(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self.fake.store["queue"] = (["a", "b", "c"], None)
+        self.fake.store["solo"] = (["only"], None)
+        plan = [
+            {"op": "kv_rpoplpush", "source": "queue",
+             "destination": "out"},
+            {"op": "kv_brpoplpush", "source": "solo",
+             "destination": "out", "timeout": 0.5},
+            {"op": "kv_rpoplpush", "source": "plain",
+             "destination": "out"},
+            {"op": "kv_brpoplpush", "source": "ghost",
+             "destination": "plain", "timeout": 1.5},
+            {"op": "kv_rpoplpush", "source": "queue",
+             "destination": "queue"},
+            {"op": "kv_rpoplpush", "source": "ghost",
+             "destination": "out"},
+            {"op": "kv_brpoplpush", "source": "queue",
+             "destination": "out", "timeout": 0},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 7 op(s), 6 audited, 1 not audited.",
+                      text)
+        self.assertIn(
+            "op 6: kv_brpoplpush timeout must be a number "
+            "more than 0 and at most 4 seconds: 0", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_brpoplpush 'solo' — moves the only "
+            "element out of a list that never expires, "
+            "deleting the key", risky)
+        self.assertIn(
+            "op 2: kv_rpoplpush 'plain' — would fail with "
+            "WRONGTYPE", risky)
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_rpoplpush 'queue' — moves one element "
+            "from a list of 3 elements that never expires, "
+            "creating 'out'", caution)
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_brpoplpush 'ghost' — the source key "
+            "does not exist now; waits up to 1.5s for an "
+            "element to appear, then no-op if none does", safe)
+        self.assertIn(
+            "op 4: kv_rpoplpush 'queue' — rotates one "
+            "element within the list", safe)
+        self.assertIn(
+            "op 5: kv_rpoplpush 'ghost' — no-op, the source "
+            "key does not exist", safe)
 
 
     def test_tools_call_zremrangebyscore_zremrangebyrank(self):

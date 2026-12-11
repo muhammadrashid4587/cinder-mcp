@@ -1852,6 +1852,31 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_rpoplpush",
+        "description": "Move the tail element of a list to the head of another: RPOPLPUSH source destination, cinder 0.117.0's deprecated alias for LMOVE source destination RIGHT LEFT (kv_lmove with from=\"right\", to=\"left\" does the same). Takes `source` and `destination` as key names. Returns the moved element, creating the destination when it does not exist and keeping its TTL; returns null when the source does not exist or is empty, moving the last element out deletes the source key, and a same-key move rotates the list, as in Redis. A wrong-type source, or a wrong-type destination once the source has an element, errors with WRONGTYPE and leaves the source untouched.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string"},
+                "destination": {"type": "string"},
+            },
+            "required": ["source", "destination"],
+        },
+    },
+    {
+        "name": "kv_brpoplpush",
+        "description": "Blocking kv_rpoplpush: BRPOPLPUSH source destination timeout, cinder 0.117.0's deprecated alias for BLMOVE source destination RIGHT LEFT timeout (kv_blmove with from=\"right\", to=\"left\" does the same). Takes `source` and `destination` as key names and `timeout` in seconds (a number, more than 0 and at most 4: cinder's 0 would wait forever and the socket to cinder times out after 5 seconds, so both fail here as invalid params instead of hanging), sent last in cinder's syntax. Moves the source's tail element to the destination's head at once when the source has an element, exactly like kv_rpoplpush — creating the destination when it does not exist, deleting the source when its last element leaves, rotating within the list when source and destination are the same key, and keeping the destination's TTL — and returns the moved element. When the source is missing it waits up to `timeout` seconds for an element to appear and answers null on timeout, changing nothing. A wrong-type source, or a wrong-type destination once the source has an element, errors at once with WRONGTYPE and leaves the source untouched; a missing source with a wrong-type destination waits and times out null, because the destination is only checked once there is an element to move, and a source or destination that turns wrong-type while waiting is skipped on re-check, so fixing it while the element is still there can still release the wait. Waiters on a source are served in the order they arrived. In an atomic kv_batch it tries once at EXEC instead of blocking, answering null when the source is missing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string"},
+                "destination": {"type": "string"},
+                "timeout": {"type": "number"},
+            },
+            "required": ["source", "destination", "timeout"],
+        },
+    },
+    {
         "name": "kv_rename",
         "description": "Rename a key: RENAME source destination. Moves the value, whatever type it holds, to the destination, overwriting the destination whatever it held, and keeps the source's TTL, as in Redis. Returns OK. Fails when the source does not exist or when source and destination are the same key.",
         "inputSchema": {
@@ -2112,7 +2137,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax or kv_blmove in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2275,7 +2300,7 @@ BATCHABLE_TOOLS = {
     "kv_lmpop", "kv_blmpop", "kv_blpop", "kv_brpop",
     "kv_lindex", "kv_lset", "kv_linsert",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lpos", "kv_lrem",
-    "kv_lmove", "kv_blmove",
+    "kv_lmove", "kv_blmove", "kv_rpoplpush", "kv_brpoplpush",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard", "kv_srem", "kv_sismember",
     "kv_object", "kv_smismember", "kv_srandmember", "kv_spop",
@@ -2411,7 +2436,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_lmpop", "kv_blmpop", "kv_blpop", "kv_brpop",
     "kv_lindex", "kv_lset", "kv_linsert",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lpos", "kv_lrem",
-    "kv_lmove", "kv_blmove",
+    "kv_lmove", "kv_blmove", "kv_rpoplpush", "kv_brpoplpush",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard", "kv_srem",
     "kv_sismember", "kv_object", "kv_smismember", "kv_srandmember",
@@ -3784,6 +3809,12 @@ def _op_argv(name, args):
             _blmove_args(args)
         return ["BLMOVE", source, destination, from_side,
                 to_side, timeout]
+    if name == "kv_rpoplpush":
+        source, destination = _rename_args(args, name)
+        return ["RPOPLPUSH", source, destination]
+    if name == "kv_brpoplpush":
+        timeout, source, destination = _brpoplpush_args(args)
+        return ["BRPOPLPUSH", source, destination, timeout]
     if name == "kv_rename":
         source, destination = _rename_args(args, name)
         return ["RENAME", source, destination]
@@ -7272,7 +7303,7 @@ def _call_zmpop(client, args):
 
 # The longest a blocking-pop call (kv_blmpop / kv_bzmpop /
 # kv_blpop / kv_brpop / kv_bzpopmin / kv_bzpopmax /
-# kv_blmove) may wait, in
+# kv_blmove / kv_brpoplpush) may wait, in
 # seconds: the socket to cinder times out after 5 seconds, so
 # a longer wait would die as a connection error instead of a
 # clean null, and cinder's timeout 0 would wait forever.
@@ -8124,6 +8155,17 @@ def _blmove_args(args):
         args, "kv_blmove")
     return (_mpop_timeout(args, "kv_blmove"), source,
             destination, from_side, to_side)
+
+
+def _brpoplpush_args(args):
+    """Validate a kv_brpoplpush call: (timeout, source,
+    destination), the kv_rpoplpush arguments plus the
+    blocking timeout (more than 0, at most 4 seconds, the
+    kv_blmove cap). Cinder's syntax puts the timeout last:
+    BRPOPLPUSH source destination timeout."""
+    source, destination = _rename_args(args, "kv_brpoplpush")
+    return (_mpop_timeout(args, "kv_brpoplpush"), source,
+            destination)
 
 
 def _rename_args(args, name):

@@ -165,7 +165,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lrem", "kv_lmove",
-    "kv_blmove",
+    "kv_blmove", "kv_rpoplpush", "kv_brpoplpush",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_xadd", "kv_xreadgroup", "kv_xgroup_create", "kv_xack",
     "kv_xclaim", "kv_xdel", "kv_xautoclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
@@ -1608,13 +1608,15 @@ def _lrem_audit_args(op):
 
 def _lmove_audit_args(op, name="kv_lmove"):
     """The source, destination, sides, and timeout for a
-    kv_lmove / kv_blmove op in a write plan, validated like
-    the tool's own arguments: `from` and `to` are "left" or
-    "right" in any case, and a kv_blmove `timeout` is a
-    number more than 0 and at most 4 seconds (None for
-    kv_lmove). Anything else raises ValueError, so the
-    caller reports the op as not audited instead of
-    guessing."""
+    kv_lmove / kv_blmove / kv_rpoplpush / kv_brpoplpush op
+    in a write plan, validated like the tool's own
+    arguments: `from` and `to` are "left" or "right" in any
+    case (fixed right-to-left for the rpoplpush pair, which
+    takes no sides), and a kv_blmove / kv_brpoplpush
+    `timeout` is a number more than 0 and at most 4 seconds
+    (None for the non-blocking pair). Anything else raises
+    ValueError, so the caller reports the op as not audited
+    instead of guessing."""
     source = op.get("source")
     if not isinstance(source, str):
         raise ValueError(
@@ -1626,6 +1628,22 @@ def _lmove_audit_args(op, name="kv_lmove"):
             "%s destination must be a string: %r"
             % (name, destination)
         )
+    if name in ("kv_rpoplpush", "kv_brpoplpush"):
+        from_side, to_side = "right", "left"
+        timeout = None
+        if name == "kv_brpoplpush":
+            timeout = op.get("timeout")
+            if isinstance(timeout, bool) or \
+                    not isinstance(timeout, (int, float)) or \
+                    timeout != timeout or timeout <= 0 \
+                    or timeout > 4:
+                raise ValueError(
+                    "kv_brpoplpush timeout must be a number "
+                    "more than 0 and at most 4 seconds: %r"
+                    % (timeout,)
+                )
+        return (source, destination, from_side, to_side,
+                timeout)
     from_side = op.get("from")
     if not isinstance(from_side, str) \
             or from_side.lower() not in ("left", "right"):
@@ -3110,13 +3128,15 @@ def _audit_xgroup_createconsumer(client, op):
 
 
 def _audit_lmove(client, op, name="kv_lmove"):
-    """Audit one kv_lmove / kv_blmove op: the source and the
+    """Audit one kv_lmove / kv_blmove / kv_rpoplpush /
+    kv_brpoplpush op: the source and the
     destination are both probed live, because the move reads
     the source, writes the destination, and deletes the
     source when its last element leaves. Cinder errors on a
     wrong-type destination before touching the source once
     the source has an element, and a missing source moves
-    nothing — kv_blmove instead waits up to its timeout for
+    nothing — the blocking pair instead waits up to its
+    timeout for
     an element to appear (a wrong-type destination is not
     even looked at until then, so it does not make a
     missing-source plan risky) — so both are checked in
@@ -3126,41 +3146,41 @@ def _audit_lmove(client, op, name="kv_lmove"):
     if client.command("EXISTS", source) == 0:
         if timeout is not None:
             return "safe", (
-                "kv_blmove %r — the source key does not exist "
+                "%s %r — the source key does not exist "
                 "now; waits up to %ss for an element to "
                 "appear, then no-op if none does"
-                % (source, timeout)
+                % (name, source, timeout)
             )
         return "safe", (
-            "kv_lmove %r — no-op, the source key does not exist"
-            % source
+            "%s %r — no-op, the source key does not exist"
+            % (name, source)
         )
     ttl = client.command("TTL", source)
     if ttl == -2:
         if timeout is not None:
             return "safe", (
-                "kv_blmove %r — the source expired while "
+                "%s %r — the source expired while "
                 "auditing; waits up to %ss for an element to "
                 "appear, then no-op if none does"
-                % (source, timeout)
+                % (name, source, timeout)
             )
         return "safe", (
-            "kv_lmove %r — no-op, the source expired while auditing"
-            % source
+            "%s %r — no-op, the source expired while auditing"
+            % (name, source)
         )
     try:
         kind, size_value, size, _sample = _inspect_key(client, source)
     except ValueError:
         if timeout is not None:
             return "safe", (
-                "kv_blmove %r — the source expired while "
+                "%s %r — the source expired while "
                 "auditing; waits up to %ss for an element to "
                 "appear, then no-op if none does"
-                % (source, timeout)
+                % (name, source, timeout)
             )
         return "safe", (
-            "kv_lmove %r — no-op, the source expired while auditing"
-            % source
+            "%s %r — no-op, the source expired while auditing"
+            % (name, source)
         )
     if kind != "list":
         return "risky", (
@@ -5338,7 +5358,8 @@ def _audit_write_op(client, op):
     destination to delete, or a no-op on a missing key.
     kv_mset has no single key — it writes several at once — so it
     is audited by _audit_mset instead of the single-key flow below.
-    kv_lmove, kv_blmove and kv_smove have two keys — a
+    kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush and
+    kv_smove have two keys — a
     source and a destination — so they are audited by
     _audit_lmove and
     _audit_smove instead. kv_rename and kv_renamenx
@@ -5369,8 +5390,10 @@ def _audit_write_op(client, op):
         # audited on its own; a single-key DEL falls through to
         # the single-key flow below.
         return _audit_del(client, op)
-    if name in ("kv_lmove", "kv_blmove"):
-        # LMOVE/BLMOVE write two keys at once — a source and
+    if name in ("kv_lmove", "kv_blmove", "kv_rpoplpush",
+                "kv_brpoplpush"):
+        # LMOVE/BLMOVE/RPOPLPUSH/BRPOPLPUSH write two keys
+        # at once — a source and
         # a destination — so they are audited on their own.
         return _audit_lmove(client, op, name)
     if name == "kv_smove":
