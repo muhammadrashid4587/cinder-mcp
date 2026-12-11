@@ -3,7 +3,7 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
@@ -1777,6 +1777,67 @@ class FakeCinder(threading.Thread):
                 del self.store[args[0]]
             return "*%d\r\n" % len(picked) + "".join(
                 self._bulk(m) for m in picked)
+        elif name == "SDIFF" and len(args) >= 1:
+            # SDIFF key [key ...]: the members of the first set
+            # that are in none of the other sets, once each, as in
+            # real cinder. A missing key counts as an empty set;
+            # the type of every input key is checked before any
+            # set is read, so a non-set key is WRONGTYPE. The
+            # fake stores sets as plain Python sets, so the
+            # members come back sorted rather than in insertion
+            # order; the tool only promises the set of members.
+            sets = []
+            for key in args:
+                value = self._get(key)
+                if value is None:
+                    sets.append(set())
+                elif not isinstance(value, set):
+                    return ("-WRONGTYPE Operation against a key holding the "
+                            "wrong kind of value\r\n")
+                else:
+                    sets.append(set(value))
+            others = set()
+            for members in sets[1:]:
+                others |= members
+            kept = sorted(sets[0] - others)
+            return "*%d\r\n" % len(kept) + "".join(
+                self._bulk(m) for m in kept)
+        elif name == "SDIFFSTORE" and len(args) >= 2:
+            # SDIFFSTORE destination key [key ...]: store the
+            # difference at the destination and answer the number
+            # of members stored, as in real cinder. A missing key
+            # counts as an empty set; the type of every input key
+            # is checked before any set is read, so a non-set key
+            # is WRONGTYPE and a failed store leaves the
+            # destination and its TTL untouched. The destination
+            # is overwritten whatever it held and its TTL is
+            # cleared; an empty result deletes it instead of
+            # leaving an empty set, and it may be one of the
+            # inputs, since the result is computed before it is
+            # touched. When the destination already holds exactly
+            # the result nothing is written, so its TTL is kept.
+            destination = args[0]
+            sets = []
+            for key in args[1:]:
+                value = self._get(key)
+                if value is None:
+                    sets.append(set())
+                elif not isinstance(value, set):
+                    return ("-WRONGTYPE Operation against a key holding the "
+                            "wrong kind of value\r\n")
+                else:
+                    sets.append(set(value))
+            others = set()
+            for members in sets[1:]:
+                others |= members
+            result = sets[0] - others
+            current = self._get(destination)
+            if isinstance(current, set) and current == result:
+                return ":%d\r\n" % len(result)
+            self.store.pop(destination, None)
+            if result:
+                self.store[destination] = (set(result), None)
+            return ":%d\r\n" % len(result)
         elif name == "OBJECT":
             # OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ key, or OBJECT
             # HELP: introspection on a key, as in Redis. ENCODING
@@ -5325,7 +5386,7 @@ class McpTests(unittest.TestCase):
                     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard",
                     "kv_srem", "kv_sismember",
                     "kv_object", "kv_smismember", "kv_srandmember",
-                    "kv_spop",
+                    "kv_spop", "kv_sdiff", "kv_sdiffstore",
                     "kv_batch"]
         )
 
@@ -22215,6 +22276,295 @@ class McpTests(unittest.TestCase):
         })
         self.assertEqual(untouched["result"]["content"][0]["text"], "0")
 
+    def test_tools_call_sdiff(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "a", "members": ["x", "y", "z"]},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "b", "members": ["y", "w"]},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_sadd",
+            "arguments": {"key": "c", "members": ["z"]},
+        })
+        diff = self._call("tools/call", 4, {
+            "name": "kv_sdiff", "arguments": {"keys": ["a", "b"]},
+        })
+        self.assertEqual(
+            set(json.loads(diff["result"]["content"][0]["text"])),
+            {"x", "z"})
+        diff3 = self._call("tools/call", 5, {
+            "name": "kv_sdiff", "arguments": {"keys": ["a", "b", "c"]},
+        })
+        self.assertEqual(
+            json.loads(diff3["result"]["content"][0]["text"]), ["x"])
+        # A single key diffs to the whole set.
+        whole = self._call("tools/call", 6, {
+            "name": "kv_sdiff", "arguments": {"keys": ["a"]},
+        })
+        self.assertEqual(
+            set(json.loads(whole["result"]["content"][0]["text"])),
+            {"x", "y", "z"})
+        # A missing key counts as an empty set: against only
+        # missing keys the difference is the whole first set, and
+        # a missing first key diffs to nothing.
+        missing = self._call("tools/call", 7, {
+            "name": "kv_sdiff",
+            "arguments": {"keys": ["a", "ghost"]},
+        })
+        self.assertEqual(
+            set(json.loads(missing["result"]["content"][0]["text"])),
+            {"x", "y", "z"})
+        ghost_first = self._call("tools/call", 8, {
+            "name": "kv_sdiff",
+            "arguments": {"keys": ["ghost", "a"]},
+        })
+        self.assertEqual(
+            json.loads(ghost_first["result"]["content"][0]["text"]), [])
+        both_ghost = self._call("tools/call", 9, {
+            "name": "kv_sdiff",
+            "arguments": {"keys": ["ghost", "ghost2"]},
+        })
+        self.assertEqual(
+            json.loads(both_ghost["result"]["content"][0]["text"]), [])
+        # The same key twice diffs to nothing, and the sets are
+        # untouched by the read.
+        dup = self._call("tools/call", 10, {
+            "name": "kv_sdiff", "arguments": {"keys": ["a", "a"]},
+        })
+        self.assertEqual(
+            json.loads(dup["result"]["content"][0]["text"]), [])
+        still_there = self._call("tools/call", 11, {
+            "name": "kv_scard", "arguments": {"key": "a"},
+        })
+        self.assertEqual(still_there["result"]["content"][0]["text"], "3")
+
+    def test_tools_call_sdiff_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_sdiff", "arguments": {}},
+            {"name": "kv_sdiff", "arguments": {"keys": []}},
+            {"name": "kv_sdiff", "arguments": {"keys": "a"}},
+            {"name": "kv_sdiff", "arguments": {"keys": ["a", 1]}},
+            {"name": "kv_sdiff",
+             "arguments": {"keys": ["a"] * 1001}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_sdiff_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "s", "members": ["a"]},
+        })
+        for i, call in enumerate([
+            {"name": "kv_sdiff", "arguments": {"keys": ["plain", "s"]}},
+            {"name": "kv_sdiff", "arguments": {"keys": ["s", "plain"]}},
+        ]):
+            reply = self._call("tools/call", i + 3, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32000, call)
+
+    def test_tools_call_sdiffstore(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "a", "members": ["x", "y", "z"]},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "b", "members": ["y", "w"]},
+        })
+        stored = self._call("tools/call", 3, {
+            "name": "kv_sdiffstore",
+            "arguments": {"destination": "d", "keys": ["a", "b"]},
+        })
+        self.assertEqual(stored["result"]["content"][0]["text"], "2")
+        members = self._call("tools/call", 4, {
+            "name": "kv_smembers", "arguments": {"key": "d"},
+        })
+        self.assertEqual(
+            set(json.loads(members["result"]["content"][0]["text"])),
+            {"x", "z"})
+        # Storing the same difference again is a no-op: the
+        # destination keeps its TTL.
+        self._call("tools/call", 5, {
+            "name": "kv_expire",
+            "arguments": {"key": "d", "seconds": 3600},
+        })
+        again = self._call("tools/call", 6, {
+            "name": "kv_sdiffstore",
+            "arguments": {"destination": "d", "keys": ["a", "b"]},
+        })
+        self.assertEqual(again["result"]["content"][0]["text"], "2")
+        ttl = self._call("tools/call", 7, {
+            "name": "kv_ttl", "arguments": {"key": "d"},
+        })
+        self.assertGreater(int(ttl["result"]["content"][0]["text"]), 0)
+        # An empty result deletes an existing destination, and
+        # leaves a missing one missing.
+        self._call("tools/call", 8, {
+            "name": "kv_sadd",
+            "arguments": {"key": "only", "members": ["q"]},
+        })
+        empty = self._call("tools/call", 9, {
+            "name": "kv_sdiffstore",
+            "arguments": {"destination": "d",
+                          "keys": ["only", "only"]},
+        })
+        self.assertEqual(empty["result"]["content"][0]["text"], "0")
+        gone = self._call("tools/call", 10, {
+            "name": "kv_exists", "arguments": {"key": "d"},
+        })
+        self.assertEqual(gone["result"]["content"][0]["text"], "0")
+        missing = self._call("tools/call", 11, {
+            "name": "kv_sdiffstore",
+            "arguments": {"destination": "never",
+                          "keys": ["ghost", "a"]},
+        })
+        self.assertEqual(missing["result"]["content"][0]["text"], "0")
+        never = self._call("tools/call", 12, {
+            "name": "kv_exists", "arguments": {"key": "never"},
+        })
+        self.assertEqual(never["result"]["content"][0]["text"], "0")
+        # The destination may be an input key, and may hold any
+        # type: it is overwritten whatever it held, and its TTL
+        # is cleared by a real write.
+        self._call("tools/call", 13, {
+            "name": "kv_set", "arguments": {"key": "str", "value": "v"},
+        })
+        overwrite = self._call("tools/call", 14, {
+            "name": "kv_sdiffstore",
+            "arguments": {"destination": "str", "keys": ["a", "b"]},
+        })
+        self.assertEqual(overwrite["result"]["content"][0]["text"], "2")
+        kind = self._call("tools/call", 15, {
+            "name": "kv_type", "arguments": {"key": "str"},
+        })
+        self.assertEqual(kind["result"]["content"][0]["text"], "set")
+        self_store = self._call("tools/call", 16, {
+            "name": "kv_sdiffstore",
+            "arguments": {"destination": "a", "keys": ["a", "b"]},
+        })
+        self.assertEqual(self_store["result"]["content"][0]["text"], "2")
+        members = self._call("tools/call", 17, {
+            "name": "kv_smembers", "arguments": {"key": "a"},
+        })
+        self.assertEqual(
+            set(json.loads(members["result"]["content"][0]["text"])),
+            {"x", "z"})
+
+    def test_tools_call_sdiffstore_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_sdiffstore", "arguments": {}},
+            {"name": "kv_sdiffstore",
+             "arguments": {"keys": ["a", "b"]}},
+            {"name": "kv_sdiffstore",
+             "arguments": {"destination": "d"}},
+            {"name": "kv_sdiffstore",
+             "arguments": {"destination": "d", "keys": []}},
+            {"name": "kv_sdiffstore",
+             "arguments": {"destination": "d", "keys": "a"}},
+            {"name": "kv_sdiffstore",
+             "arguments": {"destination": 1, "keys": ["a"]}},
+            {"name": "kv_sdiffstore",
+             "arguments": {"destination": "d", "keys": ["a", 1]}},
+            {"name": "kv_sdiffstore",
+             "arguments": {"destination": "d",
+                           "keys": ["a"] * 1001}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_sdiffstore_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "s", "members": ["a"]},
+        })
+        for i, call in enumerate([
+            {"name": "kv_sdiffstore",
+             "arguments": {"destination": "d", "keys": ["plain", "s"]}},
+            {"name": "kv_sdiffstore",
+             "arguments": {"destination": "d", "keys": ["s", "plain"]}},
+        ]):
+            reply = self._call("tools/call", i + 3, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32000, call)
+        # A failed store leaves the destination untouched.
+        untouched = self._call("tools/call", 5, {
+            "name": "kv_exists", "arguments": {"key": "d"},
+        })
+        self.assertEqual(untouched["result"]["content"][0]["text"], "0")
+
+    def test_tools_call_sdiff_and_sdiffstore_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_sadd", "key": "s",
+                 "members": ["a", "b", "c"]},
+                {"op": "kv_sadd", "key": "t", "members": ["b"]},
+                {"op": "kv_sdiff", "keys": ["s", "t"]},
+                {"op": "kv_sdiffstore", "destination": "d",
+                 "keys": ["s", "t"]},
+                {"op": "kv_smembers", "key": "d"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][0]["result"], 3)
+        self.assertEqual(summary["results"][1]["result"], 1)
+        self.assertEqual(set(summary["results"][2]["result"]), {"a", "c"})
+        self.assertEqual(summary["results"][3]["result"], 2)
+        self.assertEqual(set(summary["results"][4]["result"]), {"a", "c"})
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s2",
+                 "members": ["x", "y", "z"]},
+                {"op": "kv_sadd", "key": "t2", "members": ["y"]},
+                {"op": "kv_sdiff", "keys": ["s2", "t2"]},
+                {"op": "kv_sdiffstore", "destination": "d2",
+                 "keys": ["s2", "t2"]},
+                {"op": "kv_smembers", "key": "d2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][0]["result"], 3)
+        self.assertEqual(summary["results"][1]["result"], 1)
+        self.assertEqual(set(summary["results"][2]["result"]), {"x", "z"})
+        self.assertEqual(summary["results"][3]["result"], 2)
+        self.assertEqual(set(summary["results"][4]["result"]), {"x", "z"})
+        # A bad SDIFFSTORE fails an atomic batch up front, before
+        # anything runs.
+        bad = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s3", "members": ["a"]},
+                {"op": "kv_sdiffstore", "destination": "d3",
+                 "keys": []},
+            ]},
+        })
+        self.assertIn("error", bad)
+        self.assertEqual(bad["error"]["code"], -32602)
+        untouched = self._call("tools/call", 4, {
+            "name": "kv_exists", "arguments": {"key": "s3"},
+        })
+        self.assertEqual(untouched["result"]["content"][0]["text"], "0")
+
     def test_resources_read_key_string_returns_value_and_type(self):
         self._call("tools/call", 1, {
             "name": "kv_set", "arguments": {"key": "hello", "value": "world"},
@@ -26751,6 +27101,211 @@ class McpTests(unittest.TestCase):
         )
         self.assertIn(
             "op 15: kv_zdiffstore 'brand-new' — no-op: the result "
+            "is empty and the destination is missing too",
+            safe,
+        )
+
+    def test_prompts_get_write_safety_covers_sdiffstore(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "sa",
+                          "members": ["a", "b", "c"]},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "sb", "members": ["b", "d"]},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_sadd",
+            "arguments": {"key": "dest", "members": ["x"]},
+        })
+        self._call("tools/call", 4, {
+            "name": "kv_sadd",
+            "arguments": {"key": "soon-dest", "members": ["x"]},
+        })
+        self._call("tools/call", 5, {
+            "name": "kv_expire",
+            "arguments": {"key": "soon-dest", "seconds": 3600},
+        })
+        self._call("tools/call", 6, {
+            "name": "kv_set", "arguments": {"key": "name", "value": "alice"},
+        })
+        self.fake.store["todo"] = (["buy milk", "ship it"], None)
+        self.fake.store["empty-dest"] = (set(), None)
+        self._call("tools/call", 7, {
+            "name": "kv_sadd",
+            "arguments": {"key": "same", "members": ["a", "c"]},
+        })
+        self._call("tools/call", 8, {
+            "name": "kv_sadd",
+            "arguments": {"key": "soon-same", "members": ["a", "c"]},
+        })
+        self._call("tools/call", 9, {
+            "name": "kv_expire",
+            "arguments": {"key": "soon-same", "seconds": 3600},
+        })
+        self._call("tools/call", 10, {
+            "name": "kv_sadd",
+            "arguments": {"key": "sub", "members": ["a"]},
+        })
+        self._call("tools/call", 11, {
+            "name": "kv_sadd",
+            "arguments": {"key": "soon-sub", "members": ["a"]},
+        })
+        self._call("tools/call", 12, {
+            "name": "kv_expire",
+            "arguments": {"key": "soon-sub", "seconds": 3600},
+        })
+        plan = [
+            # A new destination: caution, no expiry.
+            {"op": "kv_sdiffstore", "destination": "brand-new",
+             "keys": ["sa", "sb"]},
+            # Overwriting a destination that never expires and
+            # dropping a member: risky.
+            {"op": "kv_sdiffstore", "destination": "dest",
+             "keys": ["sa", "sb"]},
+            # Overwriting one that expires: caution, TTL cleared.
+            {"op": "kv_sdiffstore", "destination": "soon-dest",
+             "keys": ["sa", "sb"]},
+            # A string / list destination is overwritten whatever
+            # it held, not a WRONGTYPE.
+            {"op": "kv_sdiffstore", "destination": "name",
+             "keys": ["sa", "sb"]},
+            {"op": "kv_sdiffstore", "destination": "todo",
+             "keys": ["sa", "sb"]},
+            # An empty destination: safe, only additions.
+            {"op": "kv_sdiffstore", "destination": "empty-dest",
+             "keys": ["sa", "sb"]},
+            # Storing exactly what the destination already holds
+            # is a no-op, with or without an expiry.
+            {"op": "kv_sdiffstore", "destination": "same",
+             "keys": ["sa", "sb"]},
+            {"op": "kv_sdiffstore", "destination": "soon-same",
+             "keys": ["sa", "sb"]},
+            # A destination holding a subset of the result only
+            # gains members.
+            {"op": "kv_sdiffstore", "destination": "sub",
+             "keys": ["sa", "sb"]},
+            {"op": "kv_sdiffstore", "destination": "soon-sub",
+             "keys": ["sa", "sb"]},
+            # The destination may be an input key: storing the
+            # difference back into sa drops b.
+            {"op": "kv_sdiffstore", "destination": "sa",
+             "keys": ["sa", "sb"]},
+            # An empty result stores nothing: an existing
+            # destination is deleted, a missing one stays missing.
+            {"op": "kv_sdiffstore", "destination": "dest",
+             "keys": ["sa", "sa"]},
+            {"op": "kv_sdiffstore", "destination": "brand-new",
+             "keys": ["sa", "sa"]},
+            # A non-set input fails the whole store.
+            {"op": "kv_sdiffstore", "destination": "brand-new",
+             "keys": ["sa", "name"]},
+            # kv_sdiff is a read, not a write.
+            {"op": "kv_sdiff", "keys": ["sa", "sb"]},
+            # Bad arguments are skipped, not audited.
+            {"op": "kv_sdiffstore", "keys": ["sa", "sb"]},
+            {"op": "kv_sdiffstore", "destination": "a", "keys": []},
+            {"op": "kv_sdiffstore", "destination": 1,
+             "keys": ["sa", "sb"]},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 18 op(s), 14 audited, 4 not audited.", text)
+        self.assertIn(
+            "op 15: kv_sdiffstore destination must be a string: None",
+            text)
+        self.assertIn(
+            "op 16: kv_sdiffstore keys must be a non-empty list: []",
+            text)
+        self.assertIn(
+            "op 17: kv_sdiffstore destination must be a string: 1",
+            text)
+        self.assertIn(
+            "op 14: kv_sdiff is a read, not a write",
+            text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_sdiffstore 'dest' — would discard 1 member(s) "
+            "from the destination, a set of 1 elements that never "
+            "expires, replacing it with 2 member(s)",
+            risky,
+        )
+        self.assertIn(
+            "op 3: kv_sdiffstore 'name' — would discard the "
+            "destination, a string of 5 bytes that never expires, "
+            "replacing it with a set of 2 member(s)",
+            risky,
+        )
+        self.assertIn(
+            "op 4: kv_sdiffstore 'todo' — would discard the "
+            "destination, a list of 2 elements that never expires, "
+            "replacing it with a set of 2 member(s)",
+            risky,
+        )
+        self.assertIn(
+            "op 10: kv_sdiffstore 'sa' — would discard 1 member(s) "
+            "from the destination, a set of 3 elements that never "
+            "expires, replacing it with 2 member(s) (the "
+            "destination is also an input key, so the result was "
+            "computed from the pre-store sets)",
+            risky,
+        )
+        self.assertIn(
+            "op 11: kv_sdiffstore 'dest' — stores nothing and "
+            "deletes the destination, a set of 1 elements that "
+            "never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 13: kv_sdiffstore 'brand-new' — would fail with "
+            "WRONGTYPE: input 'name' is a string of 5 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_sdiffstore 'brand-new' — creates a new set "
+            "with no expiry holding 2 member(s)",
+            caution,
+        )
+        self.assertIn(
+            "op 2: kv_sdiffstore 'soon-dest' — replaces the "
+            "destination, a set of 1 elements that expires in ",
+            caution,
+        )
+        self.assertIn(
+            "with 2 member(s), dropping 1 member(s); its expiry is "
+            "cleared too",
+            caution,
+        )
+        self.assertIn(
+            "op 9: kv_sdiffstore 'soon-sub' — only adds 1 "
+            "member(s) to the destination, but its expiry "
+            "(currently ",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 5: kv_sdiffstore 'empty-dest' — only adds 2 "
+            "member(s) to the destination",
+            safe,
+        )
+        self.assertIn(
+            "op 6: kv_sdiffstore 'same' — no-op: the destination "
+            "already holds the same 2 member(s)",
+            safe,
+        )
+        self.assertIn(
+            "op 7: kv_sdiffstore 'soon-same' — no-op: the "
+            "destination already holds the same 2 member(s)",
+            safe,
+        )
+        self.assertIn(
+            "op 8: kv_sdiffstore 'sub' — only adds 1 member(s) "
+            "to the destination",
+            safe,
+        )
+        self.assertIn(
+            "op 12: kv_sdiffstore 'brand-new' — no-op: the result "
             "is empty and the destination is missing too",
             safe,
         )
@@ -33010,6 +33565,356 @@ class LiveCinderSpopTests(unittest.TestCase):
             "op 6: kv_spop 'ws:ghost' — no-op, the key does not "
             "exist",
             safe,
+        )
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderSdiffTests(unittest.TestCase):
+    """kv_sdiff / kv_sdiffstore against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves the
+    commands themselves on cinder 0.104.0: SDIFF answers the
+    members of the first set that are in none of the other sets,
+    in the first set's insertion order, with a missing key
+    counting as an empty set and WRONGTYPE on a non-set input;
+    SDIFFSTORE stores that difference, overwriting the
+    destination whatever it held and clearing its TTL, deleting
+    it on an empty result, and writing nothing — keeping the TTL
+    — when the destination already holds exactly the difference.
+    Runs on scratch port 7786 with a throwaway data dir under
+    ~/tmp.
+    """
+
+    PORT = 7786
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"), "cinder-mcp-live-sdiff-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            # Scalar results (a stored count, "OK") are raw text.
+            return text
+
+    def test_live_sdiff(self):
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sd:a",
+                                   "members": ["x", "y", "z"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sd:b",
+                                   "members": ["y", "w"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sd:c",
+                                   "members": ["z"]}),
+            1)
+        # The difference keeps the first set's insertion order.
+        self.assertEqual(
+            self._tool("kv_sdiff", {"keys": ["sd:a", "sd:b"]}),
+            ["x", "z"])
+        self.assertEqual(
+            self._tool("kv_sdiff",
+                       {"keys": ["sd:a", "sd:b", "sd:c"]}),
+            ["x"])
+        # A single key diffs to the whole set, and a missing key
+        # counts as an empty set on either side.
+        self.assertEqual(
+            self._tool("kv_sdiff", {"keys": ["sd:a"]}),
+            ["x", "y", "z"])
+        self.assertEqual(
+            self._tool("kv_sdiff",
+                       {"keys": ["sd:a", "sd:ghost"]}),
+            ["x", "y", "z"])
+        self.assertEqual(
+            self._tool("kv_sdiff",
+                       {"keys": ["sd:ghost", "sd:a"]}),
+            [])
+        self.assertEqual(
+            self._tool("kv_sdiff",
+                       {"keys": ["sd:ghost", "sd:ghost2"]}),
+            [])
+        self.assertEqual(
+            self._tool("kv_sdiff", {"keys": ["sd:a", "sd:a"]}),
+            [])
+        # The sets are untouched by the read.
+        self.assertEqual(self._tool("kv_scard", {"key": "sd:a"}), 3)
+        # WRONGTYPE on a string key, first or later.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "sd:plain", "value": "v"}),
+            "OK")
+        for arguments in ({"keys": ["sd:plain", "sd:a"]},
+                         {"keys": ["sd:a", "sd:plain"]}):
+            reply = self._call("tools/call", 1, {
+                "name": "kv_sdiff", "arguments": arguments,
+            })
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32000, arguments)
+
+    def test_live_sdiffstore(self):
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ss:a",
+                                   "members": ["x", "y", "z"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ss:b",
+                                   "members": ["y", "w"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_sdiffstore",
+                       {"destination": "ss:d",
+                        "keys": ["ss:a", "ss:b"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_smembers", {"key": "ss:d"}),
+            ["x", "z"])
+        # Storing the same difference again writes nothing: the
+        # destination keeps its TTL.
+        self.assertEqual(
+            self._tool("kv_expire",
+                       {"key": "ss:d", "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_sdiffstore",
+                       {"destination": "ss:d",
+                        "keys": ["ss:a", "ss:b"]}),
+            2)
+        ttl = self._tool("kv_ttl", {"key": "ss:d"})
+        self.assertGreater(ttl, 0)
+        self.assertLessEqual(ttl, 3600)
+        # An empty result deletes an existing destination, and
+        # leaves a missing one missing.
+        self.assertEqual(
+            self._tool("kv_sdiffstore",
+                       {"destination": "ss:d",
+                        "keys": ["ss:a", "ss:a"]}),
+            0)
+        self.assertEqual(self._tool("kv_exists", {"key": "ss:d"}), 0)
+        self.assertEqual(
+            self._tool("kv_sdiffstore",
+                       {"destination": "ss:never",
+                        "keys": ["ss:ghost", "ss:a"]}),
+            0)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "ss:never"}), 0)
+        # The destination may be an input key, and may hold any
+        # type: it is overwritten whatever it held, and a real
+        # write clears its TTL.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "ss:str", "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_sdiffstore",
+                       {"destination": "ss:str",
+                        "keys": ["ss:a", "ss:b"]}),
+            2)
+        self.assertEqual(self._tool("kv_type", {"key": "ss:str"}),
+                         "set")
+        self.assertEqual(
+            self._tool("kv_sdiffstore",
+                       {"destination": "ss:a",
+                        "keys": ["ss:a", "ss:b"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_smembers", {"key": "ss:a"}),
+            ["x", "z"])
+        # WRONGTYPE on a non-set input leaves the destination
+        # untouched.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "ss:plain", "value": "v"}),
+            "OK")
+        reply = self._call("tools/call", 1, {
+            "name": "kv_sdiffstore",
+            "arguments": {"destination": "ss:kept",
+                          "keys": ["ss:plain", "ss:a"]},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "ss:kept"}), 0)
+
+    def test_live_sdiff_in_plain_and_atomic_batch(self):
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_sadd", "key": "bs",
+             "members": ["a", "b", "c"]},
+            {"op": "kv_sadd", "key": "bt", "members": ["b"]},
+            {"op": "kv_sdiff", "keys": ["bs", "bt"]},
+            {"op": "kv_sdiffstore", "destination": "bd",
+             "keys": ["bs", "bt"]},
+            {"op": "kv_smembers", "key": "bd"},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        self.assertEqual(plain["results"][0]["result"], 3)
+        self.assertEqual(plain["results"][1]["result"], 1)
+        self.assertEqual(set(plain["results"][2]["result"]), {"a", "c"})
+        self.assertEqual(plain["results"][3]["result"], 2)
+        self.assertEqual(set(plain["results"][4]["result"]), {"a", "c"})
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sadd", "key": "bs2",
+             "members": ["x", "y", "z"]},
+            {"op": "kv_sadd", "key": "bt2", "members": ["y"]},
+            {"op": "kv_sdiff", "keys": ["bs2", "bt2"]},
+            {"op": "kv_sdiffstore", "destination": "bd2",
+             "keys": ["bs2", "bt2"]},
+            {"op": "kv_smembers", "key": "bd2"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 5)
+        self.assertEqual(atomic["results"][0]["result"], 3)
+        self.assertEqual(atomic["results"][1]["result"], 1)
+        self.assertEqual(set(atomic["results"][2]["result"]), {"x", "z"})
+        self.assertEqual(atomic["results"][3]["result"], 2)
+        self.assertEqual(set(atomic["results"][4]["result"]), {"x", "z"})
+
+    def test_live_sdiffstore_write_safety_verdicts(self):
+        """The write-safety audit for kv_sdiffstore against a real
+        cinder: a new destination, an overwrite of a
+        never-expiring set, an overwrite of an expiring one, a
+        no-op on a destination that already holds the difference,
+        an empty result deleting a destination, WRONGTYPE on a
+        non-set input, and kv_sdiff reporting as a read."""
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:a",
+                                   "members": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:b",
+                                   "members": ["b", "d"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:dest",
+                                   "members": ["x"]}),
+            1)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:soon",
+                                   "members": ["x"]}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire",
+                       {"key": "ws:soon", "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "ws:name", "value": "alice"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:same",
+                                   "members": ["a", "c"]}),
+            2)
+        plan = [
+            {"op": "kv_sdiffstore", "destination": "ws:new",
+             "keys": ["ws:a", "ws:b"]},
+            {"op": "kv_sdiffstore", "destination": "ws:dest",
+             "keys": ["ws:a", "ws:b"]},
+            {"op": "kv_sdiffstore", "destination": "ws:soon",
+             "keys": ["ws:a", "ws:b"]},
+            {"op": "kv_sdiffstore", "destination": "ws:name",
+             "keys": ["ws:a", "ws:b"]},
+            {"op": "kv_sdiffstore", "destination": "ws:same",
+             "keys": ["ws:a", "ws:b"]},
+            {"op": "kv_sdiffstore", "destination": "ws:dest",
+             "keys": ["ws:a", "ws:a"]},
+            {"op": "kv_sdiffstore", "destination": "ws:new",
+             "keys": ["ws:a", "ws:name"]},
+            {"op": "kv_sdiff", "keys": ["ws:a", "ws:b"]},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 8 op(s), 7 audited, 1 not audited.", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_sdiffstore 'ws:dest' — would discard 1 "
+            "member(s) from the destination, a set of 1 elements "
+            "that never expires, replacing it with 2 member(s)",
+            risky,
+        )
+        self.assertIn(
+            "op 3: kv_sdiffstore 'ws:name' — would discard the "
+            "destination, a string of 5 bytes that never expires, "
+            "replacing it with a set of 2 member(s)",
+            risky,
+        )
+        self.assertIn(
+            "op 5: kv_sdiffstore 'ws:dest' — stores nothing and "
+            "deletes the destination, a set of 1 elements that "
+            "never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 6: kv_sdiffstore 'ws:new' — would fail with "
+            "WRONGTYPE: input 'ws:name' is a string of 5 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_sdiffstore 'ws:new' — creates a new set "
+            "with no expiry holding 2 member(s)",
+            caution,
+        )
+        self.assertIn(
+            "op 2: kv_sdiffstore 'ws:soon' — replaces the "
+            "destination, a set of 1 elements that expires in ",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 4: kv_sdiffstore 'ws:same' — no-op: the "
+            "destination already holds the same 2 member(s)",
+            safe,
+        )
+        self.assertIn(
+            "op 7: kv_sdiff is a read, not a write",
+            text.split("Not audited (")[1].split("\n\n")[0],
         )
 
 
