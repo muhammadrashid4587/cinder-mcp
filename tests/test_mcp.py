@@ -3,7 +3,7 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+LPUSH, RPUSH, LPOP, RPOP, LMPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
@@ -1466,6 +1466,65 @@ class FakeCinder(threading.Thread):
                 # A list emptied by popping is gone, as in Redis.
                 del self.store[args[0]]
             return self._bulk(element)
+        elif name == "LMPOP" and len(args) >= 3:
+            # LMPOP numkeys key [key ...] <LEFT|RIGHT> [COUNT
+            # count]: pop from the first non-empty list in the
+            # list, answering [key, [element, ...]], or nil
+            # when every key is missing, as in real cinder
+            # 0.111.0. Keys are scanned in order: a missing
+            # key is skipped, a wrong-type key met before any
+            # non-empty list is WRONGTYPE, and keys after the
+            # one popped from are never looked at. COUNT
+            # defaults to 1 and must be positive; popping the
+            # last element deletes the key.
+            try:
+                numkeys = int(args[0])
+            except ValueError:
+                return ("-ERR at least 1 input key is needed for "
+                        "'lmpop' command\r\n")
+            if numkeys < 1 or len(args) < 2 + numkeys:
+                return ("-ERR wrong number of arguments for "
+                        "'lmpop' command\r\n")
+            where = args[1 + numkeys].upper()
+            if where not in ("LEFT", "RIGHT"):
+                return "-ERR syntax error\r\n"
+            count = 1
+            rest = args[2 + numkeys:]
+            if rest:
+                if len(rest) != 2 or rest[0].upper() != "COUNT":
+                    return "-ERR syntax error\r\n"
+                try:
+                    count = int(rest[1])
+                except ValueError:
+                    return ("-ERR value is not an integer or out "
+                            "of range\r\n")
+                if count < 1:
+                    return ("-ERR value is out of range, must be "
+                            "positive\r\n")
+            for key in args[1:1 + numkeys]:
+                value = self._get(key)
+                if value is None:
+                    continue
+                if not isinstance(value, list):
+                    return ("-WRONGTYPE Operation against a key "
+                            "holding the wrong kind of value\r\n")
+                if not value:
+                    continue
+                if where == "LEFT":
+                    popped = value[:count]
+                    del value[:count]
+                else:
+                    popped = value[-count:][::-1] \
+                        if count <= len(value) else value[::-1]
+                    del value[-len(popped):]
+                if not value:
+                    del self.store[key]
+                out = "*2\r\n" + self._bulk(key)
+                out += "*%d\r\n" % len(popped)
+                for element in popped:
+                    out += self._bulk(element)
+                return out
+            return self._bulk(None)
         elif name == "LINDEX" and len(args) == 2:
             value = self._get(args[0])
             if value is None:
@@ -5685,7 +5744,7 @@ class McpTests(unittest.TestCase):
                     "kv_georadiusbymember", "kv_georadius_ro",
                     "kv_georadiusbymember_ro",
                     "kv_lpush", "kv_rpush", "kv_lrange", "kv_llen",
-                    "kv_lpop", "kv_rpop",
+                    "kv_lpop", "kv_rpop", "kv_lmpop",
                     "kv_lindex", "kv_lset", "kv_linsert",
                     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
                     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
@@ -21755,6 +21814,169 @@ class McpTests(unittest.TestCase):
         self.assertEqual(summary["results"][2]["result"], 0)
 
 
+    def test_tools_call_lmpop(self):
+        self._call("tools/call", 1, {
+            "name": "kv_rpush",
+            "arguments": {"key": "la", "elements": ["a", "b", "c"]},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_rpush",
+            "arguments": {"key": "lb", "elements": ["x", "y"]},
+        })
+        # A missing key is skipped; the pop lands on la.
+        first = self._call("tools/call", 3, {
+            "name": "kv_lmpop",
+            "arguments": {"keys": ["ghost", "la", "lb"],
+                          "where": "left"},
+        })
+        self.assertEqual(
+            json.loads(first["result"]["content"][0]["text"]),
+            {"key": "la", "elements": ["a"]},
+        )
+        # RIGHT with a count pops the rest of la tail-first
+        # and deletes it; lb is never looked at.
+        rest = self._call("tools/call", 4, {
+            "name": "kv_lmpop",
+            "arguments": {"keys": ["la", "lb"], "where": "RIGHT",
+                          "count": 2},
+        })
+        self.assertEqual(
+            json.loads(rest["result"]["content"][0]["text"]),
+            {"key": "la", "elements": ["c", "b"]},
+        )
+        gone = self._call("tools/call", 5, {
+            "name": "kv_exists", "arguments": {"key": "la"},
+        })
+        self.assertEqual(gone["result"]["content"][0]["text"], "0")
+        length = self._call("tools/call", 6, {
+            "name": "kv_llen", "arguments": {"key": "lb"},
+        })
+        self.assertEqual(length["result"]["content"][0]["text"], "2")
+        # A count past the end pops the whole list.
+        everything = self._call("tools/call", 7, {
+            "name": "kv_lmpop",
+            "arguments": {"keys": ["lb"], "where": "left",
+                          "count": 99},
+        })
+        self.assertEqual(
+            json.loads(everything["result"]["content"][0]["text"]),
+            {"key": "lb", "elements": ["x", "y"]},
+        )
+        # Every key missing answers null.
+        none = self._call("tools/call", 8, {
+            "name": "kv_lmpop",
+            "arguments": {"keys": ["ghost1", "ghost2"],
+                          "where": "right"},
+        })
+        self.assertEqual(
+            json.loads(none["result"]["content"][0]["text"]), None)
+
+    def test_tools_call_lmpop_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_lmpop", "arguments": {}},
+            {"name": "kv_lmpop",
+             "arguments": {"keys": [], "where": "left"}},
+            {"name": "kv_lmpop",
+             "arguments": {"keys": "la", "where": "left"}},
+            {"name": "kv_lmpop",
+             "arguments": {"keys": ["la", 7], "where": "left"}},
+            {"name": "kv_lmpop",
+             "arguments": {"keys": ["k%d" % i for i in range(1001)],
+                           "where": "left"}},
+            {"name": "kv_lmpop", "arguments": {"keys": ["la"]}},
+            {"name": "kv_lmpop",
+             "arguments": {"keys": ["la"], "where": "middle"}},
+            {"name": "kv_lmpop",
+             "arguments": {"keys": ["la"], "where": 1}},
+            {"name": "kv_lmpop",
+             "arguments": {"keys": ["la"], "where": "left",
+                           "count": 0}},
+            {"name": "kv_lmpop",
+             "arguments": {"keys": ["la"], "where": "left",
+                           "count": -1}},
+            {"name": "kv_lmpop",
+             "arguments": {"keys": ["la"], "where": "left",
+                           "count": "2"}},
+            {"name": "kv_lmpop",
+             "arguments": {"keys": ["la"], "where": "left",
+                           "count": True}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_lmpop_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_rpush",
+            "arguments": {"key": "lc", "elements": ["p"]},
+        })
+        for i, keys in enumerate([["plain", "lc"],
+                                  ["ghost", "plain", "lc"]]):
+            reply = self._call("tools/call", i + 3, {
+                "name": "kv_lmpop",
+                "arguments": {"keys": keys, "where": "left"},
+            })
+            self.assertIn("error", reply, keys)
+            self.assertEqual(reply["error"]["code"], -32000, keys)
+        length = self._call("tools/call", 5, {
+            "name": "kv_llen", "arguments": {"key": "lc"},
+        })
+        self.assertEqual(length["result"]["content"][0]["text"], "1")
+        popped = self._call("tools/call", 6, {
+            "name": "kv_lmpop",
+            "arguments": {"keys": ["lc", "plain"], "where": "left"},
+        })
+        self.assertEqual(
+            json.loads(popped["result"]["content"][0]["text"]),
+            {"key": "lc", "elements": ["p"]},
+        )
+
+    def test_tools_call_lmpop_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_rpush", "key": "lm1",
+                 "elements": ["a", "b", "c"]},
+                {"op": "kv_rpush", "key": "lm2",
+                 "elements": ["x"]},
+                {"op": "kv_lmpop", "keys": ["ghost", "lm1", "lm2"],
+                 "where": "left"},
+                {"op": "kv_lmpop", "keys": ["lm1", "lm2"],
+                 "where": "right", "count": 2},
+                {"op": "kv_lmpop", "keys": ["ghost"],
+                 "where": "left"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][2]["result"],
+                         {"key": "lm1", "elements": ["a"]})
+        self.assertEqual(summary["results"][3]["result"],
+                         {"key": "lm1", "elements": ["c", "b"]})
+        self.assertEqual(summary["results"][4]["result"], None)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_rpush", "key": "lm3",
+                 "elements": ["a", "b"]},
+                {"op": "kv_lmpop", "keys": ["ghost", "lm3"],
+                 "where": "right", "count": 2},
+                {"op": "kv_llen", "key": "lm3"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][1]["result"],
+                         {"key": "lm3", "elements": ["b", "a"]})
+        self.assertEqual(summary["results"][2]["result"], 0)
+
+
     def test_tools_call_zremrangebyscore_zremrangebyrank(self):
         self._call("tools/call", 1, {
             "name": "kv_zadd",
@@ -24339,6 +24561,63 @@ class McpTests(unittest.TestCase):
         safe = text.split("Safe (")[1].split("\n\n")[0]
         self.assertIn(
             "op 4: kv_zmpop — no-op, every key is missing",
+            safe,
+        )
+
+
+    def test_prompts_get_write_safety_covers_lmpop_ops(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self.fake.store["queue"] = (["a", "b", "c"], None)
+        self.fake.store["soon-queue"] = (
+            ["x", "y"], time.time() + 3600)
+        plan = [
+            {"op": "kv_lmpop", "keys": ["ghost", "queue", "plain"],
+             "where": "left"},
+            {"op": "kv_lmpop", "keys": ["queue"], "where": "right",
+             "count": 3},
+            {"op": "kv_lmpop", "keys": ["soon-queue"],
+             "where": "left", "count": 99},
+            {"op": "kv_lmpop", "keys": ["plain", "queue"],
+             "where": "left"},
+            {"op": "kv_lmpop", "keys": ["ghost1", "ghost2"],
+             "where": "right"},
+            {"op": "kv_lmpop", "keys": ["queue"],
+             "where": "middle"},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 6 op(s), 5 audited, 1 not audited.",
+                      text)
+        self.assertIn(
+            'op 5: kv_lmpop where must be "left" or "right": '
+            "'middle'", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_lmpop 'queue' — pops every element, "
+            "deleting a list that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 3: kv_lmpop 'plain' — would fail with "
+            "WRONGTYPE: the first non-missing key is a string "
+            "of 1 bytes, so nothing is popped",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_lmpop 'queue' — removes 1 of 3 elements",
+            caution,
+        )
+        self.assertIn(
+            "op 2: kv_lmpop 'soon-queue' — pops every element "
+            "of a list of 2 elements that expires in ",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 4: kv_lmpop — no-op, every key is missing",
             safe,
         )
 
@@ -37763,6 +38042,236 @@ class LiveCinderZmpopTests(unittest.TestCase):
         safe = text.split("Safe (")[1].split("\n\n")[0]
         self.assertIn(
             "op 3: kv_zmpop — no-op, every key is missing",
+            safe,
+        )
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderLmpopTests(unittest.TestCase):
+    """kv_lmpop against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the command itself on cinder 0.111.0: LMPOP pops from the
+    first non-empty list in the key list and answers the key
+    plus the popped elements, or nil when every key is
+    missing; a wrong-type key met before any non-empty list
+    is WRONGTYPE and pops nothing, while keys after the one
+    popped from are never looked at; COUNT must be positive
+    and a count past the end pops the whole list, deleting
+    the key. BLMPOP does not exist in cinder, so there is no
+    blocking variant to expose. Runs on scratch port 7793
+    with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7793
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"), "cinder-mcp-live-lmpop-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_lmpop(self):
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "lm:a",
+                                    "elements": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "lm:b",
+                                    "elements": ["x", "y"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_lmpop",
+                       {"keys": ["lm:ghost", "lm:a", "lm:b"],
+                        "where": "left"}),
+            {"key": "lm:a", "elements": ["a"]})
+        self.assertEqual(
+            self._tool("kv_lmpop",
+                       {"keys": ["lm:a", "lm:b"], "where": "right",
+                        "count": 2}),
+            {"key": "lm:a", "elements": ["c", "b"]})
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "lm:a"}), 0)
+        self.assertEqual(
+            self._tool("kv_llen", {"key": "lm:b"}), 2)
+        self.assertEqual(
+            self._tool("kv_lmpop",
+                       {"keys": ["lm:b"], "where": "left",
+                        "count": 99}),
+            {"key": "lm:b", "elements": ["x", "y"]})
+        self.assertEqual(
+            self._tool("kv_lmpop",
+                       {"keys": ["lm:ghost1", "lm:ghost2"],
+                        "where": "left"}),
+            None)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "lm:plain",
+                                  "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "lm:aset",
+                                   "members": ["x"]}), 1)
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "lm:c",
+                                    "elements": ["p"]}), 1)
+        for keys in (["lm:plain", "lm:c"],
+                     ["lm:ghost", "lm:plain", "lm:c"],
+                     ["lm:aset", "lm:c"]):
+            reply = self._call("tools/call", 9, {
+                "name": "kv_lmpop",
+                "arguments": {"keys": keys, "where": "left"}})
+            self.assertIn("error", reply, keys)
+            self.assertEqual(reply["error"]["code"], -32000, keys)
+        self.assertEqual(
+            self._tool("kv_llen", {"key": "lm:c"}), 1)
+        self.assertEqual(
+            self._tool("kv_lmpop",
+                       {"keys": ["lm:c", "lm:plain"],
+                        "where": "left"}),
+            {"key": "lm:c", "elements": ["p"]})
+        # A partial pop keeps the key's TTL.
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "lm:ttl",
+                                    "elements": ["a", "b"]}), 2)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "lm:ttl",
+                                     "seconds": 3600}), 1)
+        self.assertEqual(
+            self._tool("kv_lmpop",
+                       {"keys": ["lm:ttl"], "where": "left"}),
+            {"key": "lm:ttl", "elements": ["a"]})
+        self.assertTrue(
+            3590 <= self._tool("kv_ttl", {"key": "lm:ttl"}) <= 3600)
+
+    def test_live_lmpop_in_plain_and_atomic_batch(self):
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_rpush", "key": "lm:s",
+             "elements": ["a", "b", "c"]},
+            {"op": "kv_rpush", "key": "lm:t",
+             "elements": ["x"]},
+            {"op": "kv_lmpop", "keys": ["lm:ghost", "lm:s", "lm:t"],
+             "where": "left"},
+            {"op": "kv_lmpop", "keys": ["lm:s", "lm:t"],
+             "where": "right", "count": 2},
+            {"op": "kv_lmpop", "keys": ["lm:ghost"],
+             "where": "left"},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        self.assertEqual(plain["results"][2]["result"],
+                         {"key": "lm:s", "elements": ["a"]})
+        self.assertEqual(plain["results"][3]["result"],
+                         {"key": "lm:s", "elements": ["c", "b"]})
+        self.assertEqual(plain["results"][4]["result"], None)
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_rpush", "key": "lm:s2",
+             "elements": ["a", "b"]},
+            {"op": "kv_lmpop", "keys": ["lm:ghost", "lm:s2"],
+             "where": "right", "count": 2},
+            {"op": "kv_llen", "key": "lm:s2"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(atomic["results"][1]["result"],
+                         {"key": "lm:s2", "elements": ["b", "a"]})
+        self.assertEqual(atomic["results"][2]["result"], 0)
+
+    def test_live_lmpop_write_safety_verdicts(self):
+        """kv_lmpop is a write, so the write-safety audit
+        probes the keys in order and verdicts the first
+        non-empty list, like kv_lpop."""
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "wl:queue",
+                                    "elements": ["a", "b", "c"]}), 3)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "wl:plain",
+                                  "value": "v"}), "OK")
+        plan = [
+            {"op": "kv_lmpop",
+             "keys": ["wl:ghost", "wl:queue", "wl:plain"],
+             "where": "left"},
+            {"op": "kv_lmpop", "keys": ["wl:queue"],
+             "where": "right", "count": 3},
+            {"op": "kv_lmpop", "keys": ["wl:plain", "wl:queue"],
+             "where": "left"},
+            {"op": "kv_lmpop", "keys": ["wl:ghost"],
+             "where": "left"},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 4 op(s), 4 audited, 0 not audited.",
+                      text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_lmpop 'wl:queue' — pops every element, "
+            "deleting a list that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 2: kv_lmpop 'wl:plain' — would fail with "
+            "WRONGTYPE",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_lmpop 'wl:queue' — removes 1 of 3 elements",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_lmpop — no-op, every key is missing",
             safe,
         )
 
