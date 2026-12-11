@@ -1234,6 +1234,30 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_bzpopmin",
+        "description": "Blocking single-member sorted-set pop: BZPOPMIN key [key ...] timeout. Takes `keys` as a list of key names, at most 1000, and `timeout` in seconds (a number, more than 0 and at most 4: cinder's 0 would wait forever and the socket to cinder times out after 5 seconds, so both fail here as invalid params instead of hanging). Pops the lowest-scoring member of the first non-empty sorted set in the list at once, answering {\"key\": ..., \"member\": ..., \"score\": ...}; when every key is missing it waits up to `timeout` seconds for a member to appear and answers null on timeout. Keys are scanned in order: a missing key is skipped, a wrong-type key met before any non-empty sorted set errors at once with WRONGTYPE and pops nothing, and keys after the one popped from are never looked at; a key that turns wrong-type while waiting is skipped, so a later key can still release the wait. Popping the last member deletes the key. Waiters on a key are served in the order they arrived. In an atomic kv_batch it tries once at EXEC instead of blocking, answering null when every key is missing. Use kv_bzmpop to pop several members or choose min/max per call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keys": {"type": "array", "items": {"type": "string"}},
+                "timeout": {"type": "number"},
+            },
+            "required": ["keys", "timeout"],
+        },
+    },
+    {
+        "name": "kv_bzpopmax",
+        "description": "Blocking single-member sorted-set pop: BZPOPMAX key [key ...] timeout. Takes `keys` as a list of key names, at most 1000, and `timeout` in seconds (a number, more than 0 and at most 4: cinder's 0 would wait forever and the socket to cinder times out after 5 seconds, so both fail here as invalid params instead of hanging). Pops the highest-scoring member of the first non-empty sorted set in the list at once, answering {\"key\": ..., \"member\": ..., \"score\": ...}; when every key is missing it waits up to `timeout` seconds for a member to appear and answers null on timeout. Keys are scanned in order: a missing key is skipped, a wrong-type key met before any non-empty sorted set errors at once with WRONGTYPE and pops nothing, and keys after the one popped from are never looked at; a key that turns wrong-type while waiting is skipped, so a later key can still release the wait. Popping the last member deletes the key. Waiters on a key are served in the order they arrived. In an atomic kv_batch it tries once at EXEC instead of blocking, answering null when every key is missing. Use kv_bzmpop to pop several members or choose min/max per call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keys": {"type": "array", "items": {"type": "string"}},
+                "timeout": {"type": "number"},
+            },
+            "required": ["keys", "timeout"],
+        },
+    },
+    {
         "name": "kv_zrandmember",
         "description": "A random member (or members) of a sorted set: ZRANDMEMBER key [count [WITHSCORES]]. Without a count returns one member as a string, or null when the key does not exist. With a count returns a list of member names: a positive count returns distinct members (at most the whole set), a negative count samples with replacement so members may repeat, and 0 returns an empty list. Pass withscores=true with a count for a list of {\"member\": ..., \"score\": ...} objects instead of plain member names. The set is not changed. At most 1000 members per call.",
         "inputSchema": {
@@ -1664,6 +1688,30 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_blpop",
+        "description": "Blocking single-element list pop from the head: BLPOP key [key ...] timeout. Takes `keys` as a list of key names, at most 1000, and `timeout` in seconds (a number, more than 0 and at most 4: cinder's 0 would wait forever and the socket to cinder times out after 5 seconds, so both fail here as invalid params instead of hanging). Pops the first element of the first non-empty list in the list at once, answering {\"key\": ..., \"element\": ...}; when every key is missing it waits up to `timeout` seconds for an element to appear and answers null on timeout. Keys are scanned in order: a missing key is skipped, a wrong-type key met before any non-empty list errors at once with WRONGTYPE and pops nothing, and keys after the one popped from are never looked at; a key that turns wrong-type while waiting is skipped, so a later key can still release the wait. Popping the last element deletes the key. Waiters on a key are served in the order they arrived. In an atomic kv_batch it tries once at EXEC instead of blocking, answering null when every key is missing. Use kv_blmpop to pop several elements or choose the end per call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keys": {"type": "array", "items": {"type": "string"}},
+                "timeout": {"type": "number"},
+            },
+            "required": ["keys", "timeout"],
+        },
+    },
+    {
+        "name": "kv_brpop",
+        "description": "Blocking single-element list pop from the tail: BRPOP key [key ...] timeout. Takes `keys` as a list of key names, at most 1000, and `timeout` in seconds (a number, more than 0 and at most 4: cinder's 0 would wait forever and the socket to cinder times out after 5 seconds, so both fail here as invalid params instead of hanging). Pops the last element of the first non-empty list in the list at once, answering {\"key\": ..., \"element\": ...}; when every key is missing it waits up to `timeout` seconds for an element to appear and answers null on timeout. Keys are scanned in order: a missing key is skipped, a wrong-type key met before any non-empty list errors at once with WRONGTYPE and pops nothing, and keys after the one popped from are never looked at; a key that turns wrong-type while waiting is skipped, so a later key can still release the wait. Popping the last element deletes the key. Waiters on a key are served in the order they arrived. In an atomic kv_batch it tries once at EXEC instead of blocking, answering null when every key is missing. Use kv_blmpop to pop several elements or choose the end per call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keys": {"type": "array", "items": {"type": "string"}},
+                "timeout": {"type": "number"},
+            },
+            "required": ["keys", "timeout"],
+        },
+    },
+    {
         "name": "kv_lindex",
         "description": "The element of a list at an index: LINDEX key index. Negative indices count from the end, as in Redis. Returns null when the key does not exist or the index is out of range.",
         "inputSchema": {
@@ -2014,7 +2062,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop or kv_bzmpop in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing; in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin or kv_bzpopmax in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing; in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2164,6 +2212,7 @@ BATCHABLE_TOOLS = {
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
     "kv_zincrby",
     "kv_zpopmin", "kv_zpopmax", "kv_zmpop", "kv_bzmpop",
+    "kv_bzpopmin", "kv_bzpopmax",
     "kv_zrandmember", "kv_zscan", "kv_zunion", "kv_zinter",
     "kv_zintercard", "kv_zdiff",
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
@@ -2173,7 +2222,7 @@ BATCHABLE_TOOLS = {
     "kv_georadiusbymember", "kv_georadius_ro",
     "kv_georadiusbymember_ro",
     "kv_lpush", "kv_rpush", "kv_lrange", "kv_llen", "kv_lpop", "kv_rpop",
-    "kv_lmpop", "kv_blmpop",
+    "kv_lmpop", "kv_blmpop", "kv_blpop", "kv_brpop",
     "kv_lindex", "kv_lset", "kv_linsert",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
@@ -2298,6 +2347,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
     "kv_zincrby",
     "kv_zpopmin", "kv_zpopmax", "kv_zmpop", "kv_bzmpop",
+    "kv_bzpopmin", "kv_bzpopmax",
     "kv_zrandmember", "kv_zscan", "kv_zunion", "kv_zinter",
     "kv_zintercard", "kv_zdiff",
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
@@ -2307,7 +2357,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_georadiusbymember", "kv_georadius_ro",
     "kv_georadiusbymember_ro",
     "kv_lpush", "kv_rpush", "kv_lrange", "kv_llen", "kv_lpop", "kv_rpop",
-    "kv_lmpop", "kv_blmpop",
+    "kv_lmpop", "kv_blmpop", "kv_blpop", "kv_brpop",
     "kv_lindex", "kv_lset", "kv_linsert",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
@@ -2656,6 +2706,16 @@ def _call_batch_atomic(client, ops, watch=None):
             # (or nil) inside the transaction; shape it like the
             # standalone tool does, into a key/members object.
             value = _zmpop_result(reply)
+        elif op_name in ("kv_bzpopmin", "kv_bzpopmax"):
+            # BZPOPMIN/BZPOPMAX came back as [key, member, score]
+            # (or nil) inside the transaction; shape it like the
+            # standalone tool does, into a key/member/score object.
+            value = _bzpop_result(reply)
+        elif op_name in ("kv_blpop", "kv_brpop"):
+            # BLPOP/BRPOP came back as [key, element] (or nil)
+            # inside the transaction; shape it like the standalone
+            # tool does, into a key/element object.
+            value = _bpop_result(reply)
         elif op_name in ("kv_lmpop", "kv_blmpop"):
             # LMPOP/BLMPOP came back as [key, [element, ...]] (or nil)
             # inside the transaction; shape it like the
@@ -3405,6 +3465,9 @@ def _op_argv(name, args):
         if count != 1:
             cmd += ["COUNT", count]
         return cmd
+    if name in ("kv_bzpopmin", "kv_bzpopmax"):
+        timeout, keys = _bpop_args(args, name)
+        return [name[3:].upper()] + list(keys) + [timeout]
     if name == "kv_zrandmember":
         key, count, withscores = _zrandmember_args(args)
         cmd = ["ZRANDMEMBER", key]
@@ -3610,6 +3673,9 @@ def _op_argv(name, args):
         if count != 1:
             cmd += ["COUNT", count]
         return cmd
+    if name in ("kv_blpop", "kv_brpop"):
+        timeout, keys = _bpop_args(args, name)
+        return [name[3:].upper()] + list(keys) + [timeout]
     if name == "kv_lindex":
         key, index = _list_index_args(args, name)
         return ["LINDEX", key, index]
@@ -7115,7 +7181,8 @@ def _call_zmpop(client, args):
     return _zmpop_result(client.command(*_op_argv("kv_zmpop", args)))
 
 
-# The longest a kv_blmpop / kv_bzmpop call may wait, in
+# The longest a blocking-pop call (kv_blmpop / kv_bzmpop /
+# kv_blpop / kv_brpop / kv_bzpopmin / kv_bzpopmax) may wait, in
 # seconds: the socket to cinder times out after 5 seconds, so
 # a longer wait would die as a connection error instead of a
 # clean null, and cinder's timeout 0 would wait forever.
@@ -7236,6 +7303,62 @@ def _call_blmpop(client, args):
     turns wrong-type while waiting is skipped, as in
     cinder."""
     return _lmpop_result(client.command(*_op_argv("kv_blmpop", args)))
+
+
+def _bpop_args(args, name):
+    """Validate a kv_blpop / kv_brpop / kv_bzpopmin /
+    kv_bzpopmax call: (timeout, keys). `keys` must be a
+    non-empty list of string key names, at most 1000, as
+    with kv_lmpop; `timeout` follows the kv_blmpop cap
+    (more than 0, at most 4 seconds). Cinder's syntax puts
+    the timeout last: BLPOP key [key ...] timeout."""
+    keys = args.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("%s keys must be a non-empty list" % name)
+    if len(keys) > MAX_LMPOP_KEYS:
+        raise ValueError(
+            "%s scans at most %d keys; narrow the list"
+            % (name, MAX_LMPOP_KEYS)
+        )
+    for key in keys:
+        if not isinstance(key, str):
+            raise ValueError("%s keys must be strings" % name)
+    return _mpop_timeout(args, name), list(keys)
+
+
+def _bpop_result(reply):
+    """Shape a BLPOP/BRPOP reply [key, element] into
+    {"key": ..., "element": ...}. Every key missing (or a
+    timed-out wait) replies nil, which becomes None."""
+    if reply is None:
+        return None
+    key, element = reply
+    return {"key": key, "element": element}
+
+
+def _bzpop_result(reply):
+    """Shape a BZPOPMIN/BZPOPMAX reply [key, member, score]
+    into {"key": ..., "member": ..., "score": ...} with the
+    score as a number. Every key missing (or a timed-out
+    wait) replies nil, which becomes None."""
+    if reply is None:
+        return None
+    key, member, score = reply
+    return {"key": key, "member": member, "score": float(score)}
+
+
+def _call_bpop(client, args, name):
+    """kv_blpop / kv_brpop / kv_bzpopmin / kv_bzpopmax: pop
+    one element/member from the first non-empty key in the
+    list, waiting up to `timeout` seconds for one to appear
+    when every key is missing and answering None on timeout.
+    A wrong-type key met before any non-empty key errors at
+    once; one that turns wrong-type while waiting is
+    skipped, as in cinder."""
+    reply = client.command(*_op_argv(name, args))
+    if name in ("kv_bzpopmin", "kv_bzpopmax"):
+        return _bzpop_result(reply)
+    return _bpop_result(reply)
 
 
 # The most members one kv_zrandmember count call returns, in
@@ -8014,6 +8137,9 @@ def _call_single(client, name, args):
         return _call_lmpop(client, args)
     if name == "kv_blmpop":
         return _call_blmpop(client, args)
+    if name in ("kv_blpop", "kv_brpop",
+                "kv_bzpopmin", "kv_bzpopmax"):
+        return _call_bpop(client, args, name)
     if name == "kv_zrandmember":
         return _call_zrandmember(client, args)
     if name == "kv_object":

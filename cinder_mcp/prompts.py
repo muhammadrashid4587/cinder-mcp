@@ -152,6 +152,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_hpersist",
     "kv_hset", "kv_hdel",
     "kv_zpopmin", "kv_zpopmax", "kv_zmpop", "kv_bzmpop",
+    "kv_bzpopmin", "kv_bzpopmax",
     "kv_zadd", "kv_zrem", "kv_zincrby",
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
@@ -162,6 +163,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
+    "kv_blpop", "kv_brpop",
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_xadd", "kv_xreadgroup", "kv_xgroup_create", "kv_xack",
@@ -3246,7 +3248,7 @@ def _audit_smove(client, op):
 
 def _zmpop_audit_args(op, name="kv_zmpop"):
     """The keys, where, count, and timeout for a kv_zmpop /
-    kv_bzmpop op in a write
+    kv_bzmpop / kv_bzpopmin / kv_bzpopmax op in a write
     plan, validated like the tool's own arguments. Anything
     else raises ValueError, so the caller reports the op as
     not audited instead of guessing."""
@@ -3264,31 +3266,39 @@ def _zmpop_audit_args(op, name="kv_zmpop"):
             raise ValueError(
                 "%s keys must be strings: %r" % (name, key)
             )
-    where = op.get("where")
-    if not isinstance(where, str) or where.lower() not in ("min", "max"):
-        raise ValueError(
-            '%s where must be "min" or "max": %r' % (name, where)
-        )
-    count = op.get("count", 1)
-    if not _is_int(count) or int(count) < 1:
-        raise ValueError(
-            "%s count is not a positive integer: %r" % (name, count)
-        )
+    if name in ("kv_bzpopmin", "kv_bzpopmax"):
+        # Single-member pops: no where/count, count is 1.
+        where, count = name[-3:], 1
+    else:
+        where = op.get("where")
+        if not isinstance(where, str) or \
+                where.lower() not in ("min", "max"):
+            raise ValueError(
+                '%s where must be "min" or "max": %r'
+                % (name, where)
+            )
+        count = op.get("count", 1)
+        if not _is_int(count) or int(count) < 1:
+            raise ValueError(
+                "%s count is not a positive integer: %r"
+                % (name, count)
+            )
     timeout = None
-    if name == "kv_bzmpop":
+    if name != "kv_zmpop":
         timeout = op.get("timeout")
         if isinstance(timeout, bool) or \
                 not isinstance(timeout, (int, float)) or \
                 timeout != timeout or timeout <= 0 or timeout > 4:
             raise ValueError(
-                "kv_bzmpop timeout must be a number more than "
-                "0 and at most 4 seconds: %r" % (timeout,)
+                "%s timeout must be a number more than "
+                "0 and at most 4 seconds: %r" % (name, timeout)
             )
     return list(keys), where.upper(), int(count), timeout
 
 
 def _audit_zmpop(client, op, name="kv_zmpop"):
-    """Audit one kv_zmpop / kv_bzmpop op: the keys are probed live in
+    """Audit one kv_zmpop / kv_bzmpop / kv_bzpopmin /
+    kv_bzpopmax op: the keys are probed live in
     order, because the pop lands on the first non-empty sorted
     set — a missing key is skipped, a wrong-type key met
     before any non-empty set is a WRONGTYPE error that pops
@@ -3355,7 +3365,7 @@ def _audit_zmpop(client, op, name="kv_zmpop"):
 
 def _lmpop_audit_args(op, name="kv_lmpop"):
     """The keys, where, count, and timeout for a kv_lmpop /
-    kv_blmpop op in a write
+    kv_blmpop / kv_blpop / kv_brpop op in a write
     plan, validated like the tool's own arguments. Anything
     else raises ValueError, so the caller reports the op as
     not audited instead of guessing."""
@@ -3373,31 +3383,40 @@ def _lmpop_audit_args(op, name="kv_lmpop"):
             raise ValueError(
                 "%s keys must be strings: %r" % (name, key)
             )
-    where = op.get("where")
-    if not isinstance(where, str) or where.lower() not in ("left", "right"):
-        raise ValueError(
-            '%s where must be "left" or "right": %r' % (name, where)
-        )
-    count = op.get("count", 1)
-    if not _is_int(count) or int(count) < 1:
-        raise ValueError(
-            "%s count is not a positive integer: %r" % (name, count)
-        )
+    if name in ("kv_blpop", "kv_brpop"):
+        # Single-element pops: no where/count, count is 1.
+        where = "left" if name == "kv_blpop" else "right"
+        count = 1
+    else:
+        where = op.get("where")
+        if not isinstance(where, str) or \
+                where.lower() not in ("left", "right"):
+            raise ValueError(
+                '%s where must be "left" or "right": %r'
+                % (name, where)
+            )
+        count = op.get("count", 1)
+        if not _is_int(count) or int(count) < 1:
+            raise ValueError(
+                "%s count is not a positive integer: %r"
+                % (name, count)
+            )
     timeout = None
-    if name == "kv_blmpop":
+    if name != "kv_lmpop":
         timeout = op.get("timeout")
         if isinstance(timeout, bool) or \
                 not isinstance(timeout, (int, float)) or \
                 timeout != timeout or timeout <= 0 or timeout > 4:
             raise ValueError(
-                "kv_blmpop timeout must be a number more than "
-                "0 and at most 4 seconds: %r" % (timeout,)
+                "%s timeout must be a number more than "
+                "0 and at most 4 seconds: %r" % (name, timeout)
             )
     return list(keys), where.upper(), int(count), timeout
 
 
 def _audit_lmpop(client, op, name="kv_lmpop"):
-    """Audit one kv_lmpop / kv_blmpop op: the keys are probed live in
+    """Audit one kv_lmpop / kv_blmpop / kv_blpop / kv_brpop
+    op: the keys are probed live in
     order, because the pop lands on the first non-empty list
     — a missing key is skipped, a wrong-type key met before
     any non-empty list is a WRONGTYPE error that pops
@@ -5290,12 +5309,15 @@ def _audit_write_op(client, op):
         # SMOVE writes two keys at once — a source and a
         # destination — so it is audited on its own.
         return _audit_smove(client, op)
-    if name in ("kv_zmpop", "kv_bzmpop"):
-        # ZMPOP/BZMPOP pop from the first non-empty sorted
+    if name in ("kv_zmpop", "kv_bzmpop",
+                "kv_bzpopmin", "kv_bzpopmax"):
+        # ZMPOP/BZMPOP/BZPOPMIN/BZPOPMAX pop from the first
+        # non-empty sorted
         # set in a key list, so they are audited on their own.
         return _audit_zmpop(client, op, name)
-    if name in ("kv_lmpop", "kv_blmpop"):
-        # LMPOP/BLMPOP pop from the first non-empty list in
+    if name in ("kv_lmpop", "kv_blmpop", "kv_blpop", "kv_brpop"):
+        # LMPOP/BLMPOP/BLPOP/BRPOP pop from the first
+        # non-empty list in
         # a key list, so they are audited on their own.
         return _audit_lmpop(client, op, name)
     if name in ("kv_rename", "kv_renamenx"):
