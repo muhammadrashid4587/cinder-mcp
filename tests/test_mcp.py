@@ -3,8 +3,8 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LMPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
-ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
+LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
 Keys in the fake store may also hold a list, set, dict, or sorted-set
@@ -356,6 +356,10 @@ class FakeCinder(threading.Thread):
         # key recreated later starts idle at 0 instead of
         # inheriting the old key's clock.
         self.last_access = {}
+        # Set while EXEC dispatches queued commands, so a
+        # queued BLMPOP/BZMPOP tries once instead of parking,
+        # as in real cinder.
+        self._local = threading.local()
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -794,9 +798,14 @@ class FakeCinder(threading.Thread):
                             # never runs, as in real cinder.
                             self._reply(conn, "*-1\r\n")
                         else:
-                            out = "*%d\r\n" % len(queued) + "".join(
-                                self._dispatch_tracked(c) for c in queued
-                            )
+                            self._local.in_exec = True
+                            try:
+                                out = "*%d\r\n" % len(queued) + "".join(
+                                    self._dispatch_tracked(c)
+                                    for c in queued
+                                )
+                            finally:
+                                self._local.in_exec = False
                             self._reply(conn, out)
                 elif in_multi:
                     if name in ("XREAD", "XREADGROUP") and _xread_has_block(cmd):
@@ -1525,6 +1534,87 @@ class FakeCinder(threading.Thread):
                     out += self._bulk(element)
                 return out
             return self._bulk(None)
+        elif name == "BLMPOP" and len(args) >= 4:
+            # BLMPOP timeout numkeys key [key ...] <LEFT|RIGHT>
+            # [COUNT count]: blocking LMPOP, as in real cinder
+            # 0.112.0. Pops at once when a key can pop;
+            # otherwise parks (polling the store) until a push
+            # makes a key poppable or the timeout passes,
+            # answering a nil array. A wrong-type key met
+            # before any non-empty list errors at once; one
+            # that turns wrong-type while parked is skipped.
+            # Inside EXEC it tries once instead of parking.
+            try:
+                timeout = float(args[0])
+            except ValueError:
+                return ("-ERR timeout is not a float or out of "
+                        "range\r\n")
+            if timeout != timeout or timeout in (
+                    float("inf"), float("-inf")):
+                return ("-ERR timeout is not a float or out of "
+                        "range\r\n")
+            if timeout < 0:
+                return "-ERR timeout is negative\r\n"
+            try:
+                numkeys = int(args[1])
+            except ValueError:
+                return ("-ERR at least 1 input key is needed for "
+                        "'blmpop' command\r\n")
+            if numkeys < 1 or len(args) < 3 + numkeys:
+                return ("-ERR wrong number of arguments for "
+                        "'blmpop' command\r\n")
+            where = args[2 + numkeys].upper()
+            if where not in ("LEFT", "RIGHT"):
+                return "-ERR syntax error\r\n"
+            count = 1
+            rest = args[3 + numkeys:]
+            if rest:
+                if len(rest) != 2 or rest[0].upper() != "COUNT":
+                    return "-ERR syntax error\r\n"
+                try:
+                    count = int(rest[1])
+                except ValueError:
+                    return ("-ERR value is not an integer or out "
+                            "of range\r\n")
+                if count < 1:
+                    return ("-ERR value is out of range, must be "
+                            "positive\r\n")
+            deadline = time.time() + timeout
+            parked = False
+            while True:
+                for key in args[2:2 + numkeys]:
+                    value = self._get(key)
+                    if value is None:
+                        continue
+                    if not isinstance(value, list):
+                        if not parked:
+                            return ("-WRONGTYPE Operation against "
+                                    "a key holding the wrong kind "
+                                    "of value\r\n")
+                        continue
+                    if not value:
+                        continue
+                    if where == "LEFT":
+                        popped = value[:count]
+                        del value[:count]
+                    else:
+                        popped = value[-count:][::-1] \
+                            if count <= len(value) else value[::-1]
+                        del value[-len(popped):]
+                    if not value:
+                        del self.store[key]
+                    out = "*2\r\n" + self._bulk(key)
+                    out += "*%d\r\n" % len(popped)
+                    for element in popped:
+                        out += self._bulk(element)
+                    return out
+                if getattr(self._local, "in_exec", False):
+                    return "*-1\r\n"
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return "*-1\r\n"
+                parked = True
+                time.sleep(min(0.01, remaining))
         elif name == "LINDEX" and len(args) == 2:
             value = self._get(args[0])
             if value is None:
@@ -3706,6 +3796,88 @@ class FakeCinder(threading.Thread):
                     out += self._bulk(repr(score))
                 return out
             return self._bulk(None)
+        elif name == "BZMPOP" and len(args) >= 4:
+            # BZMPOP timeout numkeys key [key ...] <MIN|MAX>
+            # [COUNT count]: blocking ZMPOP, as in real cinder
+            # 0.112.0. Pops at once when a key can pop;
+            # otherwise parks (polling the store) until a push
+            # makes a key poppable or the timeout passes,
+            # answering a nil array. A wrong-type key met
+            # before any non-empty set errors at once; one
+            # that turns wrong-type while parked is skipped.
+            # Inside EXEC it tries once instead of parking.
+            try:
+                timeout = float(args[0])
+            except ValueError:
+                return ("-ERR timeout is not a float or out of "
+                        "range\r\n")
+            if timeout != timeout or timeout in (
+                    float("inf"), float("-inf")):
+                return ("-ERR timeout is not a float or out of "
+                        "range\r\n")
+            if timeout < 0:
+                return "-ERR timeout is negative\r\n"
+            try:
+                numkeys = int(args[1])
+            except ValueError:
+                return ("-ERR at least 1 input key is needed for "
+                        "'bzmpop' command\r\n")
+            if numkeys < 1 or len(args) < 3 + numkeys:
+                return ("-ERR wrong number of arguments for "
+                        "'bzmpop' command\r\n")
+            where = args[2 + numkeys].upper()
+            if where not in ("MIN", "MAX"):
+                return "-ERR syntax error\r\n"
+            count = 1
+            rest = args[3 + numkeys:]
+            if rest:
+                if len(rest) != 2 or rest[0].upper() != "COUNT":
+                    return "-ERR syntax error\r\n"
+                try:
+                    count = int(rest[1])
+                except ValueError:
+                    return ("-ERR value is not an integer or out "
+                            "of range\r\n")
+                if count < 1:
+                    return ("-ERR value is out of range, must be "
+                            "positive\r\n")
+            deadline = time.time() + timeout
+            parked = False
+            while True:
+                for key in args[2:2 + numkeys]:
+                    value = self._get(key)
+                    if value is None:
+                        continue
+                    if not isinstance(value, ZSet):
+                        if not parked:
+                            return ("-WRONGTYPE Operation against "
+                                    "a key holding the wrong kind "
+                                    "of value\r\n")
+                        continue
+                    if not value.members:
+                        continue
+                    ordered = value.ordered()
+                    if where == "MAX":
+                        ordered.reverse()
+                    popped = [(m, value.members[m])
+                              for m in ordered[:count]]
+                    for member, _score in popped:
+                        del value.members[member]
+                    if not value.members:
+                        del self.store[key]
+                    out = "*2\r\n" + self._bulk(key)
+                    out += "*%d\r\n" % len(popped)
+                    for member, score in popped:
+                        out += "*2\r\n" + self._bulk(member)
+                        out += self._bulk(repr(score))
+                    return out
+                if getattr(self._local, "in_exec", False):
+                    return "*-1\r\n"
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return "*-1\r\n"
+                parked = True
+                time.sleep(min(0.01, remaining))
         elif name == "ZRANDMEMBER" and len(args) in (1, 2, 3):
             # ZRANDMEMBER key [count [WITHSCORES]]: one random
             # member, or `count` of them — a positive count returns
@@ -5734,7 +5906,7 @@ class McpTests(unittest.TestCase):
                     "kv_zremrangebyscore", "kv_zremrangebyrank",
                     "kv_zremrangebylex",
                     "kv_zincrby",
-                    "kv_zpopmin", "kv_zpopmax", "kv_zmpop",
+                    "kv_zpopmin", "kv_zpopmax", "kv_zmpop", "kv_bzmpop",
                     "kv_zrandmember", "kv_zscan", "kv_zunion", "kv_zinter",
                     "kv_zintercard", "kv_zdiff", "kv_zunionstore", "kv_zinterstore",
                     "kv_zdiffstore",
@@ -5744,7 +5916,7 @@ class McpTests(unittest.TestCase):
                     "kv_georadiusbymember", "kv_georadius_ro",
                     "kv_georadiusbymember_ro",
                     "kv_lpush", "kv_rpush", "kv_lrange", "kv_llen",
-                    "kv_lpop", "kv_rpop", "kv_lmpop",
+                    "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
                     "kv_lindex", "kv_lset", "kv_linsert",
                     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
                     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
@@ -21977,6 +22149,214 @@ class McpTests(unittest.TestCase):
         self.assertEqual(summary["results"][2]["result"], 0)
 
 
+    def test_tools_call_blmpop_bzmpop(self):
+        self._call("tools/call", 1, {
+            "name": "kv_rpush",
+            "arguments": {"key": "bl1", "elements": ["a", "b", "c"]},
+        })
+        # A poppable key answers at once, like kv_lmpop.
+        first = self._call("tools/call", 2, {
+            "name": "kv_blmpop",
+            "arguments": {"timeout": 0.5, "keys": ["ghost", "bl1"],
+                          "where": "left", "count": 2},
+        })
+        self.assertEqual(
+            json.loads(first["result"]["content"][0]["text"]),
+            {"key": "bl1", "elements": ["a", "b"]},
+        )
+        # Every key missing waits out the timeout, then null.
+        started = time.time()
+        none = self._call("tools/call", 3, {
+            "name": "kv_blmpop",
+            "arguments": {"timeout": 0.25, "keys": ["ghost"],
+                          "where": "right"},
+        })
+        self.assertGreaterEqual(time.time() - started, 0.2)
+        self.assertEqual(
+            json.loads(none["result"]["content"][0]["text"]), None)
+        # A push while parked wakes the wait; COUNT takes what
+        # is there at wake time, not the full count.
+        def push_later():
+            time.sleep(0.15)
+            RespClient("127.0.0.1", self.fake.port).command(
+                "RPUSH", "blq", "only")
+        threading.Thread(target=push_later, daemon=True).start()
+        started = time.time()
+        woke = self._call("tools/call", 4, {
+            "name": "kv_blmpop",
+            "arguments": {"timeout": 2, "keys": ["blq"],
+                          "where": "left", "count": 5},
+        })
+        self.assertLess(time.time() - started, 1.5)
+        self.assertEqual(
+            json.loads(woke["result"]["content"][0]["text"]),
+            {"key": "blq", "elements": ["only"]},
+        )
+        # BZMPOP: immediate pop, timeout null, wake on ZADD.
+        self._call("tools/call", 5, {
+            "name": "kv_zadd",
+            "arguments": {"key": "bz1",
+                          "members": {"a": 1, "b": 2, "c": 3}},
+        })
+        popped = self._call("tools/call", 6, {
+            "name": "kv_bzmpop",
+            "arguments": {"timeout": 0.5, "keys": ["ghost", "bz1"],
+                          "where": "max", "count": 2},
+        })
+        self.assertEqual(
+            json.loads(popped["result"]["content"][0]["text"]),
+            {"key": "bz1",
+             "members": [{"member": "c", "score": 3.0},
+                         {"member": "b", "score": 2.0}]},
+        )
+        started = time.time()
+        none = self._call("tools/call", 7, {
+            "name": "kv_bzmpop",
+            "arguments": {"timeout": 0.25, "keys": ["ghost"],
+                          "where": "min"},
+        })
+        self.assertGreaterEqual(time.time() - started, 0.2)
+        self.assertEqual(
+            json.loads(none["result"]["content"][0]["text"]), None)
+        def zadd_later():
+            time.sleep(0.15)
+            RespClient("127.0.0.1", self.fake.port).command(
+                "ZADD", "bzq", "9", "only")
+        threading.Thread(target=zadd_later, daemon=True).start()
+        woke = self._call("tools/call", 8, {
+            "name": "kv_bzmpop",
+            "arguments": {"timeout": 2, "keys": ["bzq"],
+                          "where": "min", "count": 5},
+        })
+        self.assertEqual(
+            json.loads(woke["result"]["content"][0]["text"]),
+            {"key": "bzq",
+             "members": [{"member": "only", "score": 9.0}]},
+        )
+
+    def test_tools_call_blmpop_bzmpop_rejects_bad_arguments(self):
+        cases = []
+        for name, where in (("kv_blmpop", "left"),
+                            ("kv_bzmpop", "min")):
+            base = {"timeout": 0.5, "keys": ["k"], "where": where}
+            for bad in ({}, {"keys": ["k"], "where": where},
+                        dict(base, timeout=0),
+                        dict(base, timeout=-1),
+                        dict(base, timeout=4.5),
+                        dict(base, timeout="0.5"),
+                        dict(base, timeout=True),
+                        dict(base, timeout=float("inf")),
+                        dict(base, timeout=float("nan")),
+                        dict(base, keys=[]),
+                        dict(base, keys=["k", 7]),
+                        dict(base, where="middle"),
+                        dict(base, count=0),
+                        dict(base, count="2")):
+                cases.append({"name": name, "arguments": bad})
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_blmpop_bzmpop_wrong_type(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_rpush",
+            "arguments": {"key": "blc", "elements": ["p"]},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_zadd",
+            "arguments": {"key": "bzc", "members": {"m": 1}},
+        })
+        # A wrong-type key met first errors at once, without
+        # waiting out the timeout, and pops nothing.
+        for i, (name, keys, where) in enumerate([
+                ("kv_blmpop", ["ghost", "plain", "blc"], "left"),
+                ("kv_bzmpop", ["plain", "bzc"], "min")]):
+            started = time.time()
+            reply = self._call("tools/call", i + 4, {
+                "name": name,
+                "arguments": {"timeout": 2, "keys": keys,
+                              "where": where},
+            })
+            self.assertLess(time.time() - started, 1.0)
+            self.assertIn("error", reply, keys)
+            self.assertEqual(reply["error"]["code"], -32000, keys)
+        # A key that turns wrong-type while parked is skipped,
+        # so a later key still releases the wait.
+        def spoil_then_push():
+            client = RespClient("127.0.0.1", self.fake.port)
+            time.sleep(0.15)
+            client.command("SET", "wk1", "str")
+            time.sleep(0.15)
+            client.command("RPUSH", "wk2", "y")
+        threading.Thread(target=spoil_then_push,
+                         daemon=True).start()
+        woke = self._call("tools/call", 6, {
+            "name": "kv_blmpop",
+            "arguments": {"timeout": 2, "keys": ["wk1", "wk2"],
+                          "where": "left"},
+        })
+        self.assertEqual(
+            json.loads(woke["result"]["content"][0]["text"]),
+            {"key": "wk2", "elements": ["y"]},
+        )
+
+    def test_tools_call_blmpop_bzmpop_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_rpush", "key": "bm1",
+                 "elements": ["a", "b"]},
+                {"op": "kv_blmpop", "timeout": 0.5,
+                 "keys": ["ghost", "bm1"], "where": "right",
+                 "count": 2},
+                {"op": "kv_blmpop", "timeout": 0.2,
+                 "keys": ["ghost"], "where": "left"},
+                {"op": "kv_zadd", "key": "bm2",
+                 "members": {"a": 1}},
+                {"op": "kv_bzmpop", "timeout": 0.5,
+                 "keys": ["bm2"], "where": "min"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][1]["result"],
+                         {"key": "bm1", "elements": ["b", "a"]})
+        self.assertEqual(summary["results"][2]["result"], None)
+        self.assertEqual(
+            summary["results"][4]["result"],
+            {"key": "bm2",
+             "members": [{"member": "a", "score": 1.0}]})
+        # Atomic: tries once at EXEC instead of blocking, so a
+        # missing key answers null at once despite timeout 4.
+        started = time.time()
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_blmpop", "timeout": 4,
+                 "keys": ["ghost"], "where": "left"},
+                {"op": "kv_bzmpop", "timeout": 4,
+                 "keys": ["ghost"], "where": "min"},
+                {"op": "kv_rpush", "key": "bm3",
+                 "elements": ["x"]},
+                {"op": "kv_blmpop", "timeout": 4,
+                 "keys": ["bm3"], "where": "left"},
+            ]},
+        })
+        self.assertLess(time.time() - started, 2.0)
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["results"][0]["result"], None)
+        self.assertEqual(summary["results"][1]["result"], None)
+        self.assertEqual(summary["results"][3]["result"],
+                         {"key": "bm3", "elements": ["x"]})
+
+
     def test_tools_call_zremrangebyscore_zremrangebyrank(self):
         self._call("tools/call", 1, {
             "name": "kv_zadd",
@@ -24618,6 +24998,60 @@ class McpTests(unittest.TestCase):
         safe = text.split("Safe (")[1].split("\n\n")[0]
         self.assertIn(
             "op 4: kv_lmpop — no-op, every key is missing",
+            safe,
+        )
+
+
+    def test_prompts_get_write_safety_covers_blmpop_bzmpop_ops(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self.fake.store["queue"] = (["a", "b", "c"], None)
+        self._call("tools/call", 2, {
+            "name": "kv_zadd",
+            "arguments": {"key": "board",
+                          "members": {"a": 1, "b": 2, "c": 3}},
+        })
+        plan = [
+            {"op": "kv_blmpop", "timeout": 0.5,
+             "keys": ["ghost", "queue", "plain"], "where": "left"},
+            {"op": "kv_bzmpop", "timeout": 0.5,
+             "keys": ["board"], "where": "max", "count": 3},
+            {"op": "kv_blmpop", "timeout": 0.5,
+             "keys": ["plain", "queue"], "where": "left"},
+            {"op": "kv_bzmpop", "timeout": 1.5,
+             "keys": ["ghost"], "where": "min"},
+            {"op": "kv_blmpop", "timeout": 0,
+             "keys": ["queue"], "where": "left"},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 5 op(s), 4 audited, 1 not audited.",
+                      text)
+        self.assertIn(
+            "op 4: kv_blmpop timeout must be a number more "
+            "than 0 and at most 4 seconds: 0", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_bzmpop 'board' — pops every member, "
+            "deleting a sorted set that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 2: kv_blmpop 'plain' — would fail with "
+            "WRONGTYPE",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_blmpop 'queue' — removes 1 of 3 elements",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_bzmpop — every key is missing now; "
+            "waits up to 1.5s for one to appear, then no-op "
+            "if none does",
             safe,
         )
 
@@ -38274,6 +38708,291 @@ class LiveCinderLmpopTests(unittest.TestCase):
             "op 3: kv_lmpop — no-op, every key is missing",
             safe,
         )
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderBlmpopBzmpopTests(unittest.TestCase):
+    """kv_blmpop / kv_bzmpop against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the commands themselves on cinder 0.112.0: BLMPOP/BZMPOP
+    pop at once from the first non-empty list/sorted set,
+    park when every key is missing until a push/ZADD wakes
+    them (COUNT taking what is there at wake time) or the
+    timeout answers nil, serve waiters in arrival order,
+    error at once on a wrong-type key met first, skip a key
+    that turns wrong-type while parked, and try once at EXEC
+    inside MULTI instead of blocking. Runs on scratch port
+    7794 with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7794
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-blmpop-bzmpop-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_blmpop_bzmpop(self):
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "bl:a",
+                                    "elements": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_blmpop",
+                       {"timeout": 0.5,
+                        "keys": ["bl:ghost", "bl:a"],
+                        "where": "left", "count": 2}),
+            {"key": "bl:a", "elements": ["a", "b"]})
+        # Timeout answers null after waiting.
+        started = time.time()
+        self.assertEqual(
+            self._tool("kv_blmpop",
+                       {"timeout": 0.3, "keys": ["bl:ghost"],
+                        "where": "left"}),
+            None)
+        self.assertGreaterEqual(time.time() - started, 0.25)
+        # A push wakes a parked waiter; COUNT takes what is
+        # there at wake time.
+        def push_later():
+            time.sleep(0.2)
+            RespClient("127.0.0.1", self.PORT).command(
+                "RPUSH", "bl:q", "only")
+        threading.Thread(target=push_later, daemon=True).start()
+        started = time.time()
+        self.assertEqual(
+            self._tool("kv_blmpop",
+                       {"timeout": 3, "keys": ["bl:q"],
+                        "where": "left", "count": 5}),
+            {"key": "bl:q", "elements": ["only"]})
+        self.assertLess(time.time() - started, 2.0)
+        # Waiters are served in arrival order.
+        results = {}
+
+        def waiter(name):
+            server = MCPServer(RespClient("127.0.0.1", self.PORT))
+            reply = server.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "kv_blmpop",
+                           "arguments": {"timeout": 3,
+                                         "keys": ["bl:fifo"],
+                                         "where": "left"}}})
+            results[name] = json.loads(
+                reply["result"]["content"][0]["text"])
+        first = threading.Thread(target=waiter, args=("first",),
+                                 daemon=True)
+        first.start()
+        time.sleep(0.3)
+        second = threading.Thread(target=waiter, args=("second",),
+                                  daemon=True)
+        second.start()
+        time.sleep(0.3)
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "bl:fifo",
+                                    "elements": ["one"]}), 1)
+        first.join(timeout=3)
+        self.assertEqual(results.get("first"),
+                         {"key": "bl:fifo", "elements": ["one"]})
+        self.assertTrue(second.is_alive())
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "bl:fifo",
+                                    "elements": ["two"]}), 1)
+        second.join(timeout=3)
+        self.assertEqual(results.get("second"),
+                         {"key": "bl:fifo", "elements": ["two"]})
+        # Wrong-type met first errors at once; a key turning
+        # wrong-type while parked is skipped.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "bl:plain",
+                                  "value": "v"}), "OK")
+        started = time.time()
+        reply = self._call("tools/call", 9, {
+            "name": "kv_blmpop",
+            "arguments": {"timeout": 3,
+                          "keys": ["bl:ghost", "bl:plain"],
+                          "where": "left"}})
+        self.assertLess(time.time() - started, 1.5)
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+
+        def spoil_then_push():
+            client = RespClient("127.0.0.1", self.PORT)
+            time.sleep(0.2)
+            client.command("SET", "bl:wk1", "str")
+            time.sleep(0.3)
+            client.command("RPUSH", "bl:wk2", "y")
+        threading.Thread(target=spoil_then_push,
+                         daemon=True).start()
+        self.assertEqual(
+            self._tool("kv_blmpop",
+                       {"timeout": 3,
+                        "keys": ["bl:wk1", "bl:wk2"],
+                        "where": "left"}),
+            {"key": "bl:wk2", "elements": ["y"]})
+        # BZMPOP: immediate, timeout, wake.
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "bz:a",
+                                   "members": {"a": 1, "b": 2,
+                                               "c": 3}}), 3)
+        self.assertEqual(
+            self._tool("kv_bzmpop",
+                       {"timeout": 0.5,
+                        "keys": ["bz:ghost", "bz:a"],
+                        "where": "max", "count": 2}),
+            {"key": "bz:a",
+             "members": [{"member": "c", "score": 3.0},
+                         {"member": "b", "score": 2.0}]})
+        self.assertEqual(
+            self._tool("kv_bzmpop",
+                       {"timeout": 0.3, "keys": ["bz:ghost"],
+                        "where": "min"}),
+            None)
+        reply = self._call("tools/call", 10, {
+            "name": "kv_bzmpop",
+            "arguments": {"timeout": 0.5, "keys": ["bl:plain"],
+                          "where": "min"}})
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+
+        def zadd_later():
+            time.sleep(0.2)
+            RespClient("127.0.0.1", self.PORT).command(
+                "ZADD", "bz:q", "9", "only")
+        threading.Thread(target=zadd_later, daemon=True).start()
+        self.assertEqual(
+            self._tool("kv_bzmpop",
+                       {"timeout": 3, "keys": ["bz:q"],
+                        "where": "min", "count": 5}),
+            {"key": "bz:q",
+             "members": [{"member": "only", "score": 9.0}]})
+
+    def test_live_blmpop_bzmpop_in_plain_and_atomic_batch(self):
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_rpush", "key": "bm:s",
+             "elements": ["a", "b"]},
+            {"op": "kv_blmpop", "timeout": 0.5,
+             "keys": ["bm:ghost", "bm:s"], "where": "right",
+             "count": 2},
+            {"op": "kv_blmpop", "timeout": 0.3,
+             "keys": ["bm:ghost"], "where": "left"},
+            {"op": "kv_zadd", "key": "bm:z",
+             "members": {"a": 1}},
+            {"op": "kv_bzmpop", "timeout": 0.5,
+             "keys": ["bm:z"], "where": "min"},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        self.assertEqual(plain["results"][1]["result"],
+                         {"key": "bm:s", "elements": ["b", "a"]})
+        self.assertEqual(plain["results"][2]["result"], None)
+        self.assertEqual(
+            plain["results"][4]["result"],
+            {"key": "bm:z",
+             "members": [{"member": "a", "score": 1.0}]})
+        # Atomic tries once at EXEC: null at once, no parking.
+        started = time.time()
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_blmpop", "timeout": 4,
+             "keys": ["bm:ghost"], "where": "left"},
+            {"op": "kv_bzmpop", "timeout": 4,
+             "keys": ["bm:ghost"], "where": "min"},
+            {"op": "kv_rpush", "key": "bm:s2",
+             "elements": ["x"]},
+            {"op": "kv_blmpop", "timeout": 4,
+             "keys": ["bm:s2"], "where": "left"},
+        ]})
+        self.assertLess(time.time() - started, 2.0)
+        self.assertEqual(atomic["ok"], 4)
+        self.assertEqual(atomic["results"][0]["result"], None)
+        self.assertEqual(atomic["results"][1]["result"], None)
+        self.assertEqual(atomic["results"][3]["result"],
+                         {"key": "bm:s2", "elements": ["x"]})
+
+    def test_live_blmpop_bzmpop_write_safety_verdicts(self):
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "wb:queue",
+                                    "elements": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "wb:plain",
+                                  "value": "v"}), "OK")
+        plan = [
+            {"op": "kv_blmpop", "timeout": 0.5,
+             "keys": ["wb:ghost", "wb:queue", "wb:plain"],
+             "where": "left"},
+            {"op": "kv_blmpop", "timeout": 0.5,
+             "keys": ["wb:plain", "wb:queue"], "where": "left"},
+            {"op": "kv_bzmpop", "timeout": 1.5,
+             "keys": ["wb:ghost"], "where": "min"},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 3 op(s), 3 audited, 0 not audited.",
+                      text)
+        self.assertIn(
+            "op 1: kv_blmpop 'wb:plain' — would fail with "
+            "WRONGTYPE", text)
+        self.assertIn(
+            "op 0: kv_blmpop 'wb:queue' — removes 1 of 3 "
+            "elements", text)
+        self.assertIn(
+            "op 2: kv_bzmpop — every key is missing now; "
+            "waits up to 1.5s for one to appear, then no-op "
+            "if none does", text)
 
 
 if __name__ == "__main__":
