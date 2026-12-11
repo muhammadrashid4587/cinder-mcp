@@ -320,8 +320,8 @@ PROMPTS = [
             "ZPOPs that would drain a sorted set, SPOPs that would "
             "drain a set, HDELs, SREMs and "
             "ZREMs that would remove every field or member of a "
-            "container, LPOPs and RPOPs that would take the last "
-            "element of a list, ZREMRANGEBYSCOREs, "
+            "container, LPOPs and RPOPs that would drain a "
+            "list, ZREMRANGEBYSCOREs, "
             "ZREMRANGEBYRANKs and ZREMRANGEBYLEXes that would drain "
             "one, LPUSHXes and "
             "RPUSHXes that would fail on a container, LTRIMs that "
@@ -5236,8 +5236,8 @@ def _audit_write_op(client, op):
     a ZPOP that would drain a never-expiring or large
     sorted set, an HDEL, SREM or ZREM that would remove every
     field or member of a never-expiring or large container, an
-    LPOP or RPOP that would take the last element of a
-    never-expiring list, a PFMERGE that would discard a never-expiring
+    LPOP or RPOP that would drain a never-expiring or
+    large list, a PFMERGE that would discard a never-expiring
     destination's registers, an XADD with a MAXLEN that would trim
     entries off a never-expiring stream, or a MAXLEN 0 that would
     delete a stream outright, an XREADGROUP on a missing key or a
@@ -5277,8 +5277,8 @@ def _audit_write_op(client, op):
     that never expires, a GETEX that gives a never-expiring key
     an expiry or removes one, a ZPOP that takes some but not all
     members, an HDEL, SREM or ZREM that removes some but not all
-    fields or members, an LPOP or RPOP that takes one element of
-    a list with more to spare, a ZREMRANGEBYSCORE, ZREMRANGEBYRANK or ZREMRANGEBYLEX that removes
+    fields or members, an LPOP or RPOP that takes some but not
+    all elements of a list, a ZREMRANGEBYSCORE, ZREMRANGEBYRANK or ZREMRANGEBYLEX that removes
     some but not all members, an LSET that replaces one element
     of a list, or an
     LINSERT that adds one element to a list, an LPUSHX or RPUSHX
@@ -5820,7 +5820,18 @@ def _audit_write_op(client, op):
             )
         if name in ("kv_lpop", "kv_rpop"):
             # LPOP/RPOP on a missing key answers nil and changes
-            # nothing, as in Redis.
+            # nothing, as in Redis — but the count still has to
+            # parse: a negative or over-cap count fails in the
+            # tool, so the audit reports it as not audited.
+            count = op.get("count")
+            if count is not None and (
+                    isinstance(count, bool)
+                    or not isinstance(count, int)
+                    or count < 0 or count > 1000):
+                raise ValueError(
+                    "%s count is not an integer between 0 and "
+                    "1000: %r" % (name, count)
+                )
             return "safe", (
                 "%s %r — no-op, the key does not exist" % (name, key)
             )
@@ -6891,35 +6902,74 @@ def _audit_write_op(client, op):
             % (name, key, len(elements), size, ttl_text)
         )
     if name in ("kv_lpop", "kv_rpop"):
-        # LPOP/RPOP take one element off an end: the element is
+        # LPOP/RPOP take elements off an end: the elements are
         # handed back, not destroyed, but taking the last one
-        # deletes the key outright. Cinder has no count
-        # argument, so one pop is always exactly one element.
+        # deletes the key outright. A bare pop takes one; a
+        # count pop takes up to that many, and a count of 0
+        # takes nothing (but still fails WRONGTYPE on a
+        # non-list, as cinder 0.115.0 answers).
+        count = op.get("count")
+        if count is not None and (
+                isinstance(count, bool)
+                or not isinstance(count, int)
+                or count < 0 or count > 1000):
+            raise ValueError(
+                "%s count is not an integer between 0 and "
+                "1000: %r" % (name, count)
+            )
+        count = 1 if count is None else int(count)
         if kind != "list":
             return "risky", (
                 "%s %r — would fail with WRONGTYPE: the key is "
                 "a %s of %s" % (name, key, kind, size)
             )
-        if size_value == 1:
-            # Popping the only element deletes the key outright.
+        if count == 0:
+            return "safe", (
+                "%s %r — no-op, a count of 0 pops nothing"
+                % (name, key)
+            )
+        if count >= size_value:
+            # Popping every element deletes the key outright.
+            if size_value == 1:
+                flags = []
+                if ttl == -1:
+                    flags.append(
+                        "pops the last element, deleting a list "
+                        "that never expires"
+                    )
+                if large:
+                    flags.append(
+                        "pops the last element of a large list "
+                        "(%s)" % size
+                    )
+                if flags:
+                    return "risky", "%s %r — %s" % (
+                        name, key, "; ".join(flags))
+                return "caution", (
+                    "%s %r — pops the last element of a list "
+                    "of %s that %s" % (name, key, size, ttl_text)
+                )
             flags = []
             if ttl == -1:
                 flags.append(
-                    "pops the last element, deleting a list that "
+                    "pops every element, deleting a list that "
                     "never expires"
                 )
             if large:
                 flags.append(
-                    "pops the last element of a large list (%s)" % size
+                    "pops every element of a large list (%s)"
+                    % size
                 )
             if flags:
-                return "risky", "%s %r — %s" % (name, key, "; ".join(flags))
+                return "risky", "%s %r — %s" % (
+                    name, key, "; ".join(flags))
             return "caution", (
-                "%s %r — pops the last element of a list of %s "
+                "%s %r — pops every element of a list of %s "
                 "that %s" % (name, key, size, ttl_text)
             )
         return "caution", (
-            "%s %r — pops 1 of %d elements" % (name, key, size_value)
+            "%s %r — pops %d of %d elements"
+            % (name, key, count, size_value)
         )
     if name == "kv_ltrim":
         start, stop = _ltrim_audit_args(op)

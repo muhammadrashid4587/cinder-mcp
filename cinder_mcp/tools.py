@@ -1644,19 +1644,25 @@ TOOLS = [
     },
     {
         "name": "kv_lpop",
-        "description": "Remove and return the first element of a list: LPOP key. Returns null when the key does not exist or the list is empty; popping the last element deletes the key, as in Redis. Cinder has no LPOP count argument — one element at a time.",
+        "description": "Remove and return the first element of a list: LPOP key [count]. Without count, returns one element, or null when the key does not exist. With count (0 to 1000), returns up to that many elements as a list in pop order, head first — a count past the end pops the whole list, and null when the key does not exist or count is 0, as cinder 0.115.0 answers. Popping the last element deletes the key, as in Redis; a partial pop keeps the TTL.",
         "inputSchema": {
             "type": "object",
-            "properties": {"key": {"type": "string"}},
+            "properties": {
+                "key": {"type": "string"},
+                "count": {"type": "integer"},
+            },
             "required": ["key"],
         },
     },
     {
         "name": "kv_rpop",
-        "description": "Remove and return the last element of a list: RPOP key. Returns null when the key does not exist or the list is empty; popping the last element deletes the key, as in Redis. Cinder has no RPOP count argument — one element at a time.",
+        "description": "Remove and return the last element of a list: RPOP key [count]. Without count, returns one element, or null when the key does not exist. With count (0 to 1000), returns up to that many elements as a list in pop order, tail first — a count past the end pops the whole list, and null when the key does not exist or count is 0, as cinder 0.115.0 answers. Popping the last element deletes the key, as in Redis; a partial pop keeps the TTL.",
         "inputSchema": {
             "type": "object",
-            "properties": {"key": {"type": "string"}},
+            "properties": {
+                "key": {"type": "string"},
+                "count": {"type": "integer"},
+            },
             "required": ["key"],
         },
     },
@@ -3673,10 +3679,12 @@ def _op_argv(name, args):
         return ["LRANGE", key, start, stop]
     if name == "kv_llen":
         return ["LLEN", _require(args, "key")]
-    if name == "kv_lpop":
-        return ["LPOP", _require(args, "key")]
-    if name == "kv_rpop":
-        return ["RPOP", _require(args, "key")]
+    if name in ("kv_lpop", "kv_rpop"):
+        key, count = _lpop_args(args, name)
+        cmd = [name[3:].upper(), key]
+        if count is not None:
+            cmd.append(count)
+        return cmd
     if name == "kv_lmpop":
         keys, where, count = _lmpop_args(args)
         cmd = ["LMPOP", len(keys)] + list(keys) + [where]
@@ -7551,6 +7559,50 @@ def _call_srandmember(client, args):
     return list(reply or [])
 
 
+# The most elements one kv_lpop / kv_rpop count call returns:
+# a count is capped so one call cannot dump a huge list into
+# one tool result, like kv_spop's cap.
+MAX_LPOP_COUNT = 1000
+
+
+def _lpop_args(args, name):
+    """Validate a kv_lpop / kv_rpop call: (key, count). count
+    is optional: without it the call pops one element (or null
+    for a missing key); with it, that many elements as a list
+    in pop order (at most the whole list), and 0 pops nothing
+    and answers null, as cinder 0.115.0 does. A negative count
+    is out of range in cinder, so it fails here as invalid
+    params instead of as a server error. count is at most
+    MAX_LPOP_COUNT."""
+    key = _require(args, "key")
+    count = args.get("count")
+    if count is not None:
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise ValueError("%s count must be an integer" % name)
+        if count < 0 or count > MAX_LPOP_COUNT:
+            raise ValueError(
+                "%s count must be between 0 and %d"
+                % (name, MAX_LPOP_COUNT)
+            )
+    return key, count
+
+
+def _call_lpop(client, args, name):
+    """kv_lpop / kv_rpop: pop one element, or `count` of them.
+    A bare call returns one element string, or null for a
+    missing key; a count call returns a list of elements in
+    pop order — head first for kv_lpop, tail first for
+    kv_rpop — or null for a count of 0 or a missing key, as
+    cinder answers. Popping the last element deletes the key,
+    as in Redis, and the TTL is preserved while elements
+    remain."""
+    _key, count = _lpop_args(args, name)
+    reply = client.command(*_op_argv(name, args))
+    if count is None or reply is None:
+        return reply
+    return list(reply)
+
+
 # The most members one kv_spop count call returns: a count is
 # capped by the set's size in cinder, so the bound is only on the
 # reply the tool asks for.
@@ -8187,6 +8239,8 @@ def _call_single(client, name, args):
         return _call_srandmember(client, args)
     if name == "kv_spop":
         return _call_spop(client, args)
+    if name in ("kv_lpop", "kv_rpop"):
+        return _call_lpop(client, args, name)
     if name == "kv_sdiff":
         return _call_sdiff(client, args)
     if name == "kv_sdiffstore":

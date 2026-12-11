@@ -1461,8 +1461,25 @@ class FakeCinder(threading.Thread):
                 else:
                     value.append(element)
             return ":%d\r\n" % len(value)
-        elif name in ("LPOP", "RPOP") and len(args) == 1:
+        elif name in ("LPOP", "RPOP") and len(args) in (1, 2):
+            # LPOP/RPOP key [count]: a bare pop answers one bulk
+            # element; a count pop answers an array in pop
+            # order (head first / tail first), at most the
+            # whole list, and nil for a missing key or a count
+            # of 0, as in real cinder 0.115.0. A negative count
+            # is out of range; WRONGTYPE beats a count of 0.
             value = self._get(args[0])
+            if len(args) == 2:
+                try:
+                    count = int(args[1])
+                except ValueError:
+                    return ("-ERR value is not an integer or out "
+                            "of range\r\n")
+                if count < 0:
+                    return ("-ERR value is out of range, must be "
+                            "positive\r\n")
+            else:
+                count = None
             if value is None:
                 return self._bulk(None)
             if not isinstance(value, list):
@@ -1470,11 +1487,26 @@ class FakeCinder(threading.Thread):
                         "wrong kind of value\r\n")
             if not value:
                 return self._bulk(None)
-            element = value.pop(0) if name == "LPOP" else value.pop()
+            if count is None:
+                element = value.pop(0) if name == "LPOP" \
+                    else value.pop()
+                if not value:
+                    # A list emptied by popping is gone, as in
+                    # Redis.
+                    del self.store[args[0]]
+                return self._bulk(element)
+            if count == 0:
+                return self._bulk(None)
+            popped = []
+            for _ in range(min(count, len(value))):
+                popped.append(
+                    value.pop(0) if name == "LPOP" else value.pop())
             if not value:
-                # A list emptied by popping is gone, as in Redis.
                 del self.store[args[0]]
-            return self._bulk(element)
+            out = "*%d\r\n" % len(popped)
+            for element in popped:
+                out += self._bulk(element)
+            return out
         elif name == "LMPOP" and len(args) >= 3:
             # LMPOP numkeys key [key ...] <LEFT|RIGHT> [COUNT
             # count]: pop from the first non-empty list in the
@@ -19093,6 +19125,8 @@ class McpTests(unittest.TestCase):
             ("kv_llen", {"key": "plain"}),
             ("kv_lpop", {"key": "plain"}),
             ("kv_rpop", {"key": "plain"}),
+            ("kv_lpop", {"key": "plain", "count": 2}),
+            ("kv_rpop", {"key": "plain", "count": 0}),
             ("kv_lindex", {"key": "plain", "index": 0}),
             ("kv_lset", {"key": "plain", "index": 0, "value": "x"}),
             ("kv_linsert", {"key": "plain", "where": "before",
@@ -19155,6 +19189,104 @@ class McpTests(unittest.TestCase):
             "name": "kv_exists", "arguments": {"key": "q3"},
         })
         self.assertEqual(untouched["result"]["content"][0]["text"], "0")
+
+    def test_tools_call_lpop_rpop_count(self):
+        def tool(name, arguments):
+            reply = self._call("tools/call", 1, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            return json.loads(reply["result"]["content"][0]["text"])
+
+        self.assertEqual(
+            tool("kv_rpush", {"key": "q",
+                              "elements": ["a", "b", "c", "d", "e"]}), 5)
+        # Count pops answer a list in pop order, head first.
+        self.assertEqual(tool("kv_lpop", {"key": "q", "count": 2}),
+                         ["a", "b"])
+        self.assertEqual(tool("kv_lrange", {"key": "q"}),
+                         ["c", "d", "e"])
+        # Tail first for kv_rpop; count 1 is still a list.
+        self.assertEqual(tool("kv_rpop", {"key": "q", "count": 1}),
+                         ["e"])
+        # A count past the end pops the whole list and deletes
+        # the key.
+        self.assertEqual(tool("kv_rpop", {"key": "q", "count": 10}),
+                         ["d", "c"])
+        self.assertEqual(tool("kv_exists", {"key": "q"}), 0)
+        # Count 0 and a missing key both answer null, and a
+        # count of 0 changes nothing.
+        self.assertEqual(
+            tool("kv_rpush", {"key": "q2", "elements": ["x", "y"]}), 2)
+        self.assertIsNone(tool("kv_lpop", {"key": "q2", "count": 0}))
+        self.assertEqual(tool("kv_lrange", {"key": "q2"}), ["x", "y"])
+        self.assertIsNone(tool("kv_lpop", {"key": "ghost",
+                                            "count": 3}))
+        self.assertIsNone(tool("kv_rpop", {"key": "ghost",
+                                            "count": 0}))
+        # Bad counts fail as invalid params, nothing popped.
+        for bad in (-1, 1001, 1.5, "2", True):
+            reply = self._call("tools/call", 2, {
+                "name": "kv_lpop",
+                "arguments": {"key": "q2", "count": bad}})
+            self.assertIn("error", reply, bad)
+        self.assertEqual(tool("kv_lrange", {"key": "q2"}), ["x", "y"])
+        # Plain and atomic batches carry the count form.
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_lpop", "key": "q2", "count": 1},
+            {"op": "kv_rpop", "key": "q2", "count": 5},
+        ]})
+        self.assertEqual(plain["ok"], 2)
+        self.assertEqual(plain["results"][0]["result"], ["x"])
+        self.assertEqual(plain["results"][1]["result"], ["y"])
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_rpush", "key": "q3",
+             "elements": ["p", "q", "r"]},
+            {"op": "kv_lpop", "key": "q3", "count": 2},
+            {"op": "kv_lpop", "key": "ghost", "count": 2},
+        ]})
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(atomic["results"][1]["result"], ["p", "q"])
+        self.assertIsNone(atomic["results"][2]["result"])
+
+    def test_write_safety_lpop_rpop_count_verdicts(self):
+        def tool(name, arguments):
+            reply = self._call("tools/call", 1, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            return json.loads(reply["result"]["content"][0]["text"])
+
+        tool("kv_rpush", {"key": "ws:q", "elements": ["a", "b", "c"]})
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "ws:plain", "value": "v"}})
+        plan = [
+            {"op": "kv_lpop", "key": "ws:q", "count": 2},
+            {"op": "kv_rpop", "key": "ws:q", "count": 3},
+            {"op": "kv_lpop", "key": "ws:q", "count": 0},
+            {"op": "kv_lpop", "key": "ws:plain", "count": 0},
+            {"op": "kv_lpop", "key": "ws:ghost", "count": 2},
+            {"op": "kv_lpop", "key": "ws:q", "count": -1},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 6 op(s), 5 audited, 1 not audited.",
+                      text)
+        self.assertIn(
+            "op 0: kv_lpop 'ws:q' — pops 2 of 3 elements", text)
+        self.assertIn(
+            "op 1: kv_rpop 'ws:q' — pops every element, "
+            "deleting a list that never expires", text)
+        self.assertIn(
+            "op 2: kv_lpop 'ws:q' — no-op, a count of 0 pops "
+            "nothing", text)
+        self.assertIn(
+            "op 3: kv_lpop 'ws:plain' — would fail with "
+            "WRONGTYPE", text)
+        self.assertIn(
+            "op 4: kv_lpop 'ws:ghost' — no-op, the key does "
+            "not exist", text)
 
     def test_tools_call_list_index_set_insert(self):
         self._call("tools/call", 1, {
@@ -40000,6 +40132,167 @@ class LiveCinderBlpopBzpopTests(unittest.TestCase):
             "op 2: kv_bzpopmin — every key is missing now; "
             "waits up to 1.5s for one to appear, then no-op "
             "if none does", text)
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderLpopRpopCountTests(unittest.TestCase):
+    """kv_lpop / kv_rpop count against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the count argument itself on cinder 0.115.0: a count pop
+    answers an array in pop order (head first / tail first),
+    a count past the end pops the whole list and deletes the
+    key, a missing key and a count of 0 answer nil, a partial
+    pop keeps the TTL, and WRONGTYPE beats a count of 0.
+    Runs on scratch port 7796 with a throwaway data dir
+    under ~/tmp.
+    """
+
+    PORT = 7796
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-lpop-rpop-count-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_lpop_rpop_count(self):
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "lc:q",
+                                    "elements": ["a", "b", "c",
+                                                 "d", "e"]}), 5)
+        self.assertEqual(
+            self._tool("kv_lpop", {"key": "lc:q", "count": 2}),
+            ["a", "b"])
+        self.assertEqual(
+            self._tool("kv_rpop", {"key": "lc:q", "count": 2}),
+            ["e", "d"])
+        self.assertEqual(
+            self._tool("kv_lrange", {"key": "lc:q"}), ["c"])
+        # A count past the end pops the whole list, key gone.
+        self.assertEqual(
+            self._tool("kv_lpop", {"key": "lc:q", "count": 10}),
+            ["c"])
+        self.assertEqual(self._tool("kv_exists", {"key": "lc:q"}), 0)
+        # Missing key and count 0 answer null; count 0 is a
+        # no-op on a live list.
+        self.assertIsNone(
+            self._tool("kv_lpop", {"key": "lc:ghost", "count": 3}))
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "lc:t",
+                                    "elements": ["1", "2", "3"]}), 3)
+        self.assertIsNone(
+            self._tool("kv_rpop", {"key": "lc:t", "count": 0}))
+        self.assertEqual(
+            self._tool("kv_lrange", {"key": "lc:t"}),
+            ["1", "2", "3"])
+        # A partial pop keeps the TTL.
+        self.assertEqual(
+            self._tool("kv_pexpire",
+                       {"key": "lc:t", "milliseconds": 100000}), 1)
+        self.assertEqual(
+            self._tool("kv_lpop", {"key": "lc:t", "count": 1}),
+            ["1"])
+        self.assertGreater(
+            self._tool("kv_pttl", {"key": "lc:t"}), 0)
+        # WRONGTYPE, even with a count of 0.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "lc:plain",
+                                  "value": "v"}), "OK")
+        for count in (0, 2):
+            reply = self._call("tools/call", 2, {
+                "name": "kv_lpop",
+                "arguments": {"key": "lc:plain", "count": count}})
+            self.assertIn("error", reply)
+        # Plain and atomic batches carry the count form.
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_lpop", "key": "lc:t", "count": 1},
+        ]})
+        self.assertEqual(plain["results"][0]["result"], ["2"])
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_rpop", "key": "lc:t", "count": 5},
+            {"op": "kv_lpop", "key": "lc:ghost", "count": 2},
+        ]})
+        self.assertEqual(atomic["ok"], 2)
+        self.assertEqual(atomic["results"][0]["result"], ["3"])
+        self.assertIsNone(atomic["results"][1]["result"])
+
+    def test_live_lpop_rpop_count_write_safety_verdicts(self):
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "lw:q",
+                                    "elements": ["a", "b", "c"]}), 3)
+        plan = [
+            {"op": "kv_lpop", "key": "lw:q", "count": 2},
+            {"op": "kv_rpop", "key": "lw:q", "count": 9},
+            {"op": "kv_lpop", "key": "lw:q", "count": 0},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 3 op(s), 3 audited, 0 not audited.",
+                      text)
+        self.assertIn(
+            "op 0: kv_lpop 'lw:q' — pops 2 of 3 elements", text)
+        self.assertIn(
+            "op 1: kv_rpop 'lw:q' — pops every element, "
+            "deleting a list that never expires", text)
+        self.assertIn(
+            "op 2: kv_lpop 'lw:q' — no-op, a count of 0 pops "
+            "nothing", text)
+
 
 
 if __name__ == "__main__":
