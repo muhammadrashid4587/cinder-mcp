@@ -158,7 +158,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_pfadd", "kv_pfmerge",
     "kv_geoadd",
     "kv_sadd", "kv_srem", "kv_spop", "kv_sdiffstore",
-    "kv_sinterstore", "kv_sunionstore",
+    "kv_sinterstore", "kv_sunionstore", "kv_smove",
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop",
@@ -1610,6 +1610,30 @@ def _lmove_audit_args(op):
             "kv_lmove to must be \"left\" or \"right\": %r" % (to_side,)
         )
     return source, destination, from_side.lower(), to_side.lower()
+
+
+def _smove_audit_args(op):
+    """The source, destination, and member for a kv_smove op in
+    a write plan, validated like the tool's own arguments.
+    Anything else raises ValueError, so the caller reports the
+    op as not audited instead of guessing."""
+    source = op.get("source")
+    if not isinstance(source, str):
+        raise ValueError(
+            "kv_smove source must be a string: %r" % (source,)
+        )
+    destination = op.get("destination")
+    if not isinstance(destination, str):
+        raise ValueError(
+            "kv_smove destination must be a string: %r"
+            % (destination,)
+        )
+    member = op.get("member")
+    if not isinstance(member, str):
+        raise ValueError(
+            "kv_smove member must be a string: %r" % (member,)
+        )
+    return source, destination, member
 
 
 def _is_float(text):
@@ -3120,6 +3144,101 @@ def _audit_lmove(client, op):
         )
     return "safe", (
         "kv_lmove %r — moves one element from a list of %s that %s, "
+        "%s" % (source, size,
+                "expires in %s" % _format_ttl(ttl), dest_text)
+    )
+
+def _audit_smove(client, op):
+    """Audit one kv_smove op: the source and the destination are
+    both probed live, because the move reads the source, writes
+    the destination, and deletes the source when its last member
+    leaves. Cinder answers 0 for a missing source before looking
+    at the destination, but type-checks an existing destination
+    before membership, so a wrong-type destination errors even
+    for a member the source does not hold; both are checked in
+    that order. Returns (verdict, line)."""
+    source, destination, member = _smove_audit_args(op)
+    if client.command("EXISTS", source) == 0:
+        return "safe", (
+            "kv_smove %r — no-op, the source key does not exist"
+            % source
+        )
+    ttl = client.command("TTL", source)
+    if ttl == -2:
+        return "safe", (
+            "kv_smove %r — no-op, the source expired while auditing"
+            % source
+        )
+    try:
+        kind, size_value, size, _sample = _inspect_key(client, source)
+    except ValueError:
+        return "safe", (
+            "kv_smove %r — no-op, the source expired while auditing"
+            % source
+        )
+    if kind != "set":
+        return "risky", (
+            "kv_smove %r — would fail with WRONGTYPE: the source is "
+            "a %s of %s" % (source, kind, size)
+        )
+    dest_exists = client.command("EXISTS", destination) != 0
+    dest_holds = False
+    dest_text = "into %r" % destination
+    if dest_exists and destination != source:
+        try:
+            dest_kind, _dv, dest_size, _ds = _inspect_key(
+                client, destination)
+        except ValueError:
+            # The destination expired while auditing; the move
+            # creates it.
+            dest_exists = False
+            dest_text = "creating %r" % destination
+        else:
+            if dest_kind != "set":
+                return "risky", (
+                    "kv_smove %r — would fail with WRONGTYPE: the "
+                    "destination %r is a %s of %s"
+                    % (source, destination, dest_kind, dest_size)
+                )
+            dest_holds = client.command(
+                "SISMEMBER", destination, member) == 1
+            if dest_holds:
+                dest_text = (
+                    "into %r, which already holds the member, so "
+                    "only the source changes" % destination)
+    elif not dest_exists:
+        dest_text = "creating %r" % destination
+    if client.command("SISMEMBER", source, member) != 1:
+        return "safe", (
+            "kv_smove %r — no-op, the source does not hold %r"
+            % (source, member)
+        )
+    if source == destination:
+        # A move within one key changes nothing: the member is
+        # already where it would land.
+        return "safe", (
+            "kv_smove %r — no-op, %r is already in the set it "
+            "would move to" % (source, member)
+        )
+    if size_value <= 1:
+        # The only member leaves: the source key is deleted.
+        if ttl == -1:
+            return "risky", (
+                "kv_smove %r — moves the only member out of a set "
+                "that never expires, deleting the key, %s"
+                % (source, dest_text)
+            )
+        return "caution", (
+            "kv_smove %r — moves the only member out, deleting "
+            "the source key, %s" % (source, dest_text)
+        )
+    if ttl == -1:
+        return "caution", (
+            "kv_smove %r — moves one member from a set of %s that "
+            "never expires, %s" % (source, size, dest_text)
+        )
+    return "safe", (
+        "kv_smove %r — moves one member from a set of %s that %s, "
         "%s" % (source, size,
                 "expires in %s" % _format_ttl(ttl), dest_text)
     )
@@ -4915,8 +5034,9 @@ def _audit_write_op(client, op):
     destination to delete, or a no-op on a missing key.
     kv_mset has no single key — it writes several at once — so it
     is audited by _audit_mset instead of the single-key flow below.
-    kv_lmove has two keys — a source and a destination — so it is
-    audited by _audit_lmove instead. kv_rename and kv_renamenx
+    kv_lmove and kv_smove have two keys — a source and a
+    destination — so they are audited by _audit_lmove and
+    _audit_smove instead. kv_rename and kv_renamenx
     have two keys too — a source and a destination — so they are
     audited by _audit_rename instead. kv_copy has two keys too —
     a source and a destination — so it is audited by _audit_copy
@@ -4948,6 +5068,10 @@ def _audit_write_op(client, op):
         # LMOVE writes two keys at once — a source and a
         # destination — so it is audited on its own.
         return _audit_lmove(client, op)
+    if name == "kv_smove":
+        # SMOVE writes two keys at once — a source and a
+        # destination — so it is audited on its own.
+        return _audit_smove(client, op)
     if name in ("kv_rename", "kv_renamenx"):
         # RENAME / RENAMENX move a value between two keys — a
         # source and a destination — so they are audited on their

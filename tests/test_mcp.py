@@ -3,7 +3,7 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
@@ -2000,6 +2000,41 @@ class FakeCinder(threading.Thread):
             if result:
                 self.store[destination] = (set(result), None)
             return ":%d\r\n" % len(result)
+        elif name == "SMOVE" and len(args) == 3:
+            # SMOVE source destination member: move one member
+            # between sets and answer 1, as in real cinder
+            # 0.108.0. A missing source answers 0 before the
+            # destination is looked at, and the destination is
+            # not created; an existing destination is
+            # type-checked before membership, so a wrong-type
+            # destination is WRONGTYPE even for a member the
+            # source does not hold. A member the destination
+            # already holds still leaves the source; emptying
+            # the source deletes it; both keys keep their TTLs;
+            # a same-key move of a present member answers 1 and
+            # changes nothing.
+            source = self._get(args[0])
+            if source is None:
+                return ":0\r\n"
+            if not isinstance(source, set):
+                return ("-WRONGTYPE Operation against a key holding the "
+                        "wrong kind of value\r\n")
+            dest = self._get(args[1])
+            if dest is not None and not isinstance(dest, set):
+                return ("-WRONGTYPE Operation against a key holding the "
+                        "wrong kind of value\r\n")
+            if args[2] not in source:
+                return ":0\r\n"
+            if args[0] == args[1]:
+                return ":1\r\n"
+            source.discard(args[2])
+            if not source:
+                del self.store[args[0]]
+            if dest is None:
+                dest = set()
+                self.store[args[1]] = (dest, None)
+            dest.add(args[2])
+            return ":1\r\n"
         elif name == "OBJECT":
             # OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ key, or OBJECT
             # HELP: introspection on a key, as in Redis. ENCODING
@@ -5550,7 +5585,7 @@ class McpTests(unittest.TestCase):
                     "kv_object", "kv_smismember", "kv_srandmember",
                     "kv_spop", "kv_sdiff", "kv_sdiffstore",
                     "kv_sinter", "kv_sinterstore", "kv_sintercard",
-                    "kv_sunion", "kv_sunionstore",
+                    "kv_sunion", "kv_sunionstore", "kv_smove",
                     "kv_batch"]
         )
 
@@ -23503,6 +23538,308 @@ class McpTests(unittest.TestCase):
         })
         self.assertEqual(untouched["result"]["content"][0]["text"], "0")
 
+    def test_tools_call_smove(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "src",
+                          "members": ["a", "b", "c"]},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "dst", "members": ["c", "d"]},
+        })
+        cases = [
+            # A plain move, then a member the destination
+            # already holds still leaves the source.
+            ({"source": "src", "destination": "dst",
+              "member": "a"}, "1"),
+            ({"source": "src", "destination": "dst",
+              "member": "c"}, "1"),
+            # An absent member moves nothing and does not
+            # create the destination; neither does a missing
+            # source.
+            ({"source": "src", "destination": "dst",
+              "member": "zzz"}, "0"),
+            ({"source": "src", "destination": "new",
+              "member": "zzz"}, "0"),
+            ({"source": "ghost", "destination": "new",
+              "member": "a"}, "0"),
+            # A same-key move of a present member answers 1
+            # and changes nothing; an absent one answers 0.
+            ({"source": "src", "destination": "src",
+              "member": "b"}, "1"),
+            ({"source": "src", "destination": "src",
+              "member": "zzz"}, "0"),
+        ]
+        for i, (arguments, expected) in enumerate(cases):
+            reply = self._call("tools/call", i + 3, {
+                "name": "kv_smove", "arguments": arguments,
+            })
+            self.assertEqual(
+                reply["result"]["content"][0]["text"], expected,
+                arguments)
+        members = self._call("tools/call", 20, {
+            "name": "kv_smembers", "arguments": {"key": "src"},
+        })
+        self.assertEqual(
+            json.loads(members["result"]["content"][0]["text"]),
+            ["b"])
+        members = self._call("tools/call", 21, {
+            "name": "kv_smembers", "arguments": {"key": "dst"},
+        })
+        self.assertEqual(
+            set(json.loads(
+                members["result"]["content"][0]["text"])),
+            {"a", "c", "d"})
+        exists = self._call("tools/call", 22, {
+            "name": "kv_exists", "arguments": {"key": "new"},
+        })
+        self.assertEqual(
+            exists["result"]["content"][0]["text"], "0")
+        # Moving the last member out deletes the source and
+        # creates the destination.
+        reply = self._call("tools/call", 23, {
+            "name": "kv_smove",
+            "arguments": {"source": "src", "destination": "new",
+                          "member": "b"},
+        })
+        self.assertEqual(
+            reply["result"]["content"][0]["text"], "1")
+        exists = self._call("tools/call", 24, {
+            "name": "kv_exists", "arguments": {"key": "src"},
+        })
+        self.assertEqual(
+            exists["result"]["content"][0]["text"], "0")
+        members = self._call("tools/call", 25, {
+            "name": "kv_smembers", "arguments": {"key": "new"},
+        })
+        self.assertEqual(
+            json.loads(members["result"]["content"][0]["text"]),
+            ["b"])
+
+    def test_tools_call_smove_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_smove", "arguments": {}},
+            {"name": "kv_smove",
+             "arguments": {"source": "a", "destination": "b"}},
+            {"name": "kv_smove",
+             "arguments": {"source": 1, "destination": "b",
+                           "member": "m"}},
+            {"name": "kv_smove",
+             "arguments": {"source": "a", "destination": 1,
+                           "member": "m"}},
+            {"name": "kv_smove",
+             "arguments": {"source": "a", "destination": "b",
+                           "member": 1}},
+            {"name": "kv_smove",
+             "arguments": {"source": "a", "destination": "b",
+                           "member": None}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_smove_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "s", "members": ["a", "b"]},
+        })
+        # WRONGTYPE on a string source, on a string
+        # destination, and on a string destination even for a
+        # member the source does not hold — the destination is
+        # type-checked before membership.
+        for i, arguments in enumerate([
+            {"source": "plain", "destination": "s",
+             "member": "a"},
+            {"source": "s", "destination": "plain",
+             "member": "a"},
+            {"source": "s", "destination": "plain",
+             "member": "zzz"},
+        ]):
+            reply = self._call("tools/call", i + 3, {
+                "name": "kv_smove", "arguments": arguments,
+            })
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32000,
+                             arguments)
+        # But a missing source answers 0 before the
+        # destination is looked at, wrong type or not.
+        reply = self._call("tools/call", 6, {
+            "name": "kv_smove",
+            "arguments": {"source": "ghost",
+                          "destination": "plain", "member": "a"},
+        })
+        self.assertEqual(
+            reply["result"]["content"][0]["text"], "0")
+        # The failed moves changed nothing.
+        card = self._call("tools/call", 7, {
+            "name": "kv_scard", "arguments": {"key": "s"},
+        })
+        self.assertEqual(
+            card["result"]["content"][0]["text"], "2")
+
+    def test_tools_call_smove_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_sadd", "key": "s",
+                 "members": ["a", "b", "c"]},
+                {"op": "kv_sadd", "key": "t",
+                 "members": ["c", "d"]},
+                {"op": "kv_smove", "source": "s",
+                 "destination": "t", "member": "a"},
+                {"op": "kv_smove", "source": "s",
+                 "destination": "t", "member": "zzz"},
+                {"op": "kv_scard", "key": "s"},
+                {"op": "kv_scard", "key": "t"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 6)
+        self.assertEqual(summary["results"][2]["result"], 1)
+        self.assertEqual(summary["results"][3]["result"], 0)
+        self.assertEqual(summary["results"][4]["result"], 2)
+        self.assertEqual(summary["results"][5]["result"], 3)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s2",
+                 "members": ["x", "y"]},
+                {"op": "kv_smove", "source": "s2",
+                 "destination": "t2", "member": "x"},
+                {"op": "kv_smove", "source": "ghost",
+                 "destination": "t2", "member": "x"},
+                {"op": "kv_scard", "key": "t2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["results"][1]["result"], 1)
+        self.assertEqual(summary["results"][2]["result"], 0)
+        self.assertEqual(summary["results"][3]["result"], 1)
+        # A bad SMOVE fails an atomic batch up front, before
+        # anything runs.
+        bad = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s3", "members": ["a"]},
+                {"op": "kv_smove", "source": "s3",
+                 "destination": "t3", "member": 1},
+            ]},
+        })
+        self.assertIn("error", bad)
+        self.assertEqual(bad["error"]["code"], -32602)
+        untouched = self._call("tools/call", 4, {
+            "name": "kv_exists", "arguments": {"key": "s3"},
+        })
+        self.assertEqual(
+            untouched["result"]["content"][0]["text"], "0")
+
+    def test_prompts_get_write_safety_covers_smove_ops(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self.fake.store["src"] = ({"a", "b", "c"}, None)
+        self.fake.store["dst"] = ({"c", "d"}, None)
+        self.fake.store["soon-src"] = (
+            {"x", "y"}, time.time() + 3600)
+        self.fake.store["solo"] = ({"only"}, None)
+        self.fake.store["soon-solo"] = (
+            {"only"}, time.time() + 3600)
+        plan = [
+            {"op": "kv_smove", "source": "src",
+             "destination": "dst", "member": "a"},
+            {"op": "kv_smove", "source": "src",
+             "destination": "dst", "member": "c"},
+            {"op": "kv_smove", "source": "soon-src",
+             "destination": "new-dst", "member": "x"},
+            {"op": "kv_smove", "source": "solo",
+             "destination": "dst", "member": "only"},
+            {"op": "kv_smove", "source": "soon-solo",
+             "destination": "dst", "member": "only"},
+            {"op": "kv_smove", "source": "src",
+             "destination": "src", "member": "a"},
+            {"op": "kv_smove", "source": "src",
+             "destination": "dst", "member": "zzz"},
+            {"op": "kv_smove", "source": "ghost",
+             "destination": "plain", "member": "a"},
+            {"op": "kv_smove", "source": "plain",
+             "destination": "dst", "member": "a"},
+            {"op": "kv_smove", "source": "src",
+             "destination": "plain", "member": "zzz"},
+            {"op": "kv_smove", "source": "src",
+             "destination": "dst", "member": 1},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 11 op(s), 10 audited, 1 not audited.",
+                      text)
+        self.assertIn(
+            "op 10: kv_smove member must be a string: 1", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_smove 'solo' — moves the only member out "
+            "of a set that never expires, deleting the key, "
+            "into 'dst'",
+            risky,
+        )
+        self.assertIn(
+            "op 8: kv_smove 'plain' — would fail with "
+            "WRONGTYPE: the source is a string of 1 bytes",
+            risky,
+        )
+        self.assertIn(
+            "op 9: kv_smove 'src' — would fail with WRONGTYPE: "
+            "the destination 'plain' is a string of 1 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_smove 'src' — moves one member from a "
+            "set of 3 elements that never expires, into 'dst'",
+            caution,
+        )
+        self.assertIn(
+            "op 1: kv_smove 'src' — moves one member from a "
+            "set of 3 elements that never expires, into 'dst', "
+            "which already holds the member, so only the "
+            "source changes",
+            caution,
+        )
+        self.assertIn(
+            "op 4: kv_smove 'soon-solo' — moves the only "
+            "member out, deleting the source key, into 'dst'",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 2: kv_smove 'soon-src' — moves one member "
+            "from a set of 2 elements that expires in ",
+            safe,
+        )
+        self.assertIn("creating 'new-dst'", safe)
+        self.assertIn(
+            "op 5: kv_smove 'src' — no-op, 'a' is already in "
+            "the set it would move to",
+            safe,
+        )
+        self.assertIn(
+            "op 6: kv_smove 'src' — no-op, the source does "
+            "not hold 'zzz'",
+            safe,
+        )
+        self.assertIn(
+            "op 7: kv_smove 'ghost' — no-op, the source key "
+            "does not exist",
+            safe,
+        )
+
     def test_resources_read_key_string_returns_value_and_type(self):
         self._call("tools/call", 1, {
             "name": "kv_set", "arguments": {"key": "hello", "value": "world"},
@@ -36212,6 +36549,268 @@ class LiveCinderSintercardTests(unittest.TestCase):
         self.assertIn(
             "op 0: kv_sintercard is a read, not a write",
             text.split("Not audited (")[1].split("\n\n")[0],
+        )
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderSmoveTests(unittest.TestCase):
+    """kv_smove against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the command itself on cinder 0.108.0: SMOVE moves one
+    member between sets and answers 1, answers 0 for a missing
+    source or an absent member without creating the
+    destination, still removes a member the destination
+    already holds, deletes an emptied source, keeps both
+    TTLs, answers 1 for a same-key move while changing
+    nothing, and is WRONGTYPE on a wrong-type destination
+    even for an absent member while a missing source answers
+    0 before the destination is looked at. Runs on scratch
+    port 7790 with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7790
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"), "cinder-mcp-live-smove-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_smove(self):
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sm:src",
+                                   "members": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sm:dst",
+                                   "members": ["c", "d"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_smove", {"source": "sm:src",
+                                    "destination": "sm:dst",
+                                    "member": "a"}), 1)
+        self.assertEqual(
+            set(self._tool("kv_smembers", {"key": "sm:src"})),
+            {"b", "c"})
+        self.assertEqual(
+            self._tool("kv_smembers", {"key": "sm:dst"}),
+            ["c", "d", "a"])
+        # A member the destination already holds still leaves
+        # the source.
+        self.assertEqual(
+            self._tool("kv_smove", {"source": "sm:src",
+                                    "destination": "sm:dst",
+                                    "member": "c"}), 1)
+        self.assertEqual(
+            self._tool("kv_smembers", {"key": "sm:src"}), ["b"])
+        self.assertEqual(
+            self._tool("kv_smembers", {"key": "sm:dst"}),
+            ["c", "d", "a"])
+        # An absent member and a missing source answer 0 and
+        # do not create the destination.
+        self.assertEqual(
+            self._tool("kv_smove", {"source": "sm:src",
+                                    "destination": "sm:new",
+                                    "member": "zzz"}), 0)
+        self.assertEqual(
+            self._tool("kv_smove", {"source": "sm:ghost",
+                                    "destination": "sm:new",
+                                    "member": "a"}), 0)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "sm:new"}), 0)
+        # A same-key move answers 1 and changes nothing; an
+        # absent member answers 0.
+        self.assertEqual(
+            self._tool("kv_smove", {"source": "sm:src",
+                                    "destination": "sm:src",
+                                    "member": "b"}), 1)
+        self.assertEqual(
+            self._tool("kv_smove", {"source": "sm:src",
+                                    "destination": "sm:src",
+                                    "member": "zzz"}), 0)
+        # Both TTLs are kept, and emptying the source deletes
+        # it.
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "sm:src",
+                                     "seconds": 100}), 1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "sm:dst",
+                                     "seconds": 100}), 1)
+        self.assertEqual(
+            self._tool("kv_smove", {"source": "sm:src",
+                                    "destination": "sm:dst",
+                                    "member": "b"}), 1)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "sm:src"}), 0)
+        self.assertTrue(
+            99 <= self._tool("kv_ttl", {"key": "sm:dst"}) <= 100)
+        # WRONGTYPE on a string source and destination — the
+        # destination even for an absent member — while a
+        # missing source answers 0 before the destination is
+        # looked at.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "sm:plain",
+                                  "value": "v"}), "OK")
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sm:s",
+                                   "members": ["x", "y"]}), 2)
+        for arguments in (
+                {"source": "sm:plain", "destination": "sm:dst",
+                 "member": "x"},
+                {"source": "sm:s", "destination": "sm:plain",
+                 "member": "x"},
+                {"source": "sm:s", "destination": "sm:plain",
+                 "member": "zzz"}):
+            reply = self._call("tools/call", 9, {
+                "name": "kv_smove", "arguments": arguments})
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32000,
+                             arguments)
+        self.assertEqual(
+            self._tool("kv_smove", {"source": "sm:ghost",
+                                    "destination": "sm:plain",
+                                    "member": "x"}), 0)
+        self.assertEqual(
+            self._tool("kv_scard", {"key": "sm:s"}), 2)
+
+    def test_live_smove_in_plain_and_atomic_batch(self):
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_sadd", "key": "sm:s",
+             "members": ["a", "b", "c"]},
+            {"op": "kv_sadd", "key": "sm:t",
+             "members": ["c", "d"]},
+            {"op": "kv_smove", "source": "sm:s",
+             "destination": "sm:t", "member": "a"},
+            {"op": "kv_smove", "source": "sm:s",
+             "destination": "sm:t", "member": "zzz"},
+            {"op": "kv_scard", "key": "sm:t"},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        self.assertEqual(plain["results"][2]["result"], 1)
+        self.assertEqual(plain["results"][3]["result"], 0)
+        self.assertEqual(plain["results"][4]["result"], 3)
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sadd", "key": "sm:s2",
+             "members": ["x", "y"]},
+            {"op": "kv_smove", "source": "sm:s2",
+             "destination": "sm:t2", "member": "x"},
+            {"op": "kv_smove", "source": "sm:ghost",
+             "destination": "sm:t2", "member": "x"},
+            {"op": "kv_scard", "key": "sm:t2"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 4)
+        self.assertEqual(atomic["results"][1]["result"], 1)
+        self.assertEqual(atomic["results"][2]["result"], 0)
+        self.assertEqual(atomic["results"][3]["result"], 1)
+
+    def test_live_smove_write_safety_verdicts(self):
+        """kv_smove is a write, so the write-safety audit
+        classifies it instead of reporting it not a write op."""
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "wm:src",
+                                   "members": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "wm:dst",
+                                   "members": ["c", "d"]}), 2)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "wm:solo",
+                                   "members": ["only"]}), 1)
+        plan = [
+            {"op": "kv_smove", "source": "wm:src",
+             "destination": "wm:dst", "member": "a"},
+            {"op": "kv_smove", "source": "wm:src",
+             "destination": "wm:dst", "member": "c"},
+            {"op": "kv_smove", "source": "wm:solo",
+             "destination": "wm:dst", "member": "only"},
+            {"op": "kv_smove", "source": "wm:src",
+             "destination": "wm:src", "member": "a"},
+            {"op": "kv_smove", "source": "wm:ghost",
+             "destination": "wm:dst", "member": "a"},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 5 op(s), 5 audited, 0 not audited.",
+                      text)
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_smove 'wm:src' — moves one member from "
+            "a set of 3 elements that never expires, into "
+            "'wm:dst'",
+            caution,
+        )
+        self.assertIn("already holds the member", caution)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 2: kv_smove 'wm:solo' — moves the only member "
+            "out of a set that never expires, deleting the key",
+            risky,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_smove 'wm:src' — no-op, 'a' is already "
+            "in the set it would move to",
+            safe,
+        )
+        self.assertIn(
+            "op 4: kv_smove 'wm:ghost' — no-op, the source "
+            "key does not exist",
+            safe,
         )
 
 
