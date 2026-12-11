@@ -1261,6 +1261,18 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_zintercard",
+        "description": "How many members the sorted sets have in common, without returning them: ZINTERCARD numkeys key [key ...] [LIMIT limit]. Takes `keys` as a list of key names, at most 1000, and returns the cardinality of their intersection; scores play no part. A missing key counts as an empty set, so an intersection with any missing key counts 0, and a single key counts the whole set. The optional `limit` stops counting as soon as the cardinality reaches it, so a result equal to the limit means at least that many; `limit: 0` (the default) means no limit, and a negative limit fails. The sorted sets are not changed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keys": {"type": "array", "items": {"type": "string"}},
+                "limit": {"type": "integer"},
+            },
+            "required": ["keys"],
+        },
+    },
+    {
         "name": "kv_zdiff",
         "description": "The difference of several sorted sets: ZDIFF numkeys key [key ...] [WITHSCORES]. Takes `keys` as a list of key names, at most 1000. The members of the first set that are in none of the other sets, once each, in the first set's score order, member name breaking ties, with the first set's scores. A missing key counts as an empty set, so a difference against only missing keys is the whole first set, and a missing first key diffs to nothing. Pass `withscores: true` for a list of {\"member\": ..., \"score\": ...} objects instead of plain member names. The difference holds at most 1000 members; a wider difference fails instead of returning a truncated list. Use `kv_zdiffstore` to store the difference at a destination key instead of returning it.",
         "inputSchema": {
@@ -1948,7 +1960,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2097,7 +2109,8 @@ BATCHABLE_TOOLS = {
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
     "kv_zincrby",
     "kv_zpopmin", "kv_zpopmax",
-    "kv_zrandmember", "kv_zscan", "kv_zunion", "kv_zinter", "kv_zdiff",
+    "kv_zrandmember", "kv_zscan", "kv_zunion", "kv_zinter",
+    "kv_zintercard", "kv_zdiff",
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
     "kv_pfadd", "kv_pfcount", "kv_pfmerge",
     "kv_geoadd", "kv_geodist", "kv_geopos", "kv_geohash",
@@ -2229,7 +2242,8 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
     "kv_zincrby",
     "kv_zpopmin", "kv_zpopmax",
-    "kv_zrandmember", "kv_zscan", "kv_zunion", "kv_zinter", "kv_zdiff",
+    "kv_zrandmember", "kv_zscan", "kv_zunion", "kv_zinter",
+    "kv_zintercard", "kv_zdiff",
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
     "kv_pfadd", "kv_pfcount", "kv_pfmerge",
     "kv_geoadd", "kv_geodist", "kv_geopos", "kv_geohash",
@@ -3343,6 +3357,12 @@ def _op_argv(name, args):
             cmd += ["AGGREGATE", aggregate.upper()]
         if withscores:
             cmd.append("WITHSCORES")
+        return cmd
+    if name == "kv_zintercard":
+        keys, limit = _zintercard_args(args)
+        cmd = ["ZINTERCARD", len(keys)] + list(keys)
+        if limit is not None:
+            cmd += ["LIMIT", limit]
         return cmd
     if name == "kv_zdiff":
         keys, withscores = _zdiff_args(args)
@@ -5881,6 +5901,52 @@ def _call_zinter(client, args):
     )
 
 
+# The most keys one kv_zintercard call reads; a wider call
+# fails instead of sending a half-formed ZINTERCARD.
+MAX_ZINTERCARD_KEYS = 1000
+
+
+def _zintercard_args(args):
+    """Validate a kv_zintercard call: (keys, limit). `keys` must
+    be a non-empty list of string key names, at most
+    MAX_ZINTERCARD_KEYS; `limit` is optional: without it (or 0)
+    the whole intersection is counted, with a positive limit
+    counting stops as soon as the cardinality reaches it. A
+    negative limit is an error in cinder ("LIMIT can't be
+    negative"), so it fails here as invalid params instead of
+    as a server error."""
+    keys = args.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("kv_zintercard keys must be a non-empty list")
+    if len(keys) > MAX_ZINTERCARD_KEYS:
+        raise ValueError(
+            "kv_zintercard reads at most %d keys; narrow the list"
+            % MAX_ZINTERCARD_KEYS
+        )
+    for key in keys:
+        if not isinstance(key, str):
+            raise ValueError("kv_zintercard keys must be strings")
+    limit = args.get("limit")
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("kv_zintercard limit must be an integer")
+        if limit < 0:
+            raise ValueError("kv_zintercard limit must be 0 or more")
+    return list(keys), limit
+
+
+def _call_zintercard(client, args):
+    """kv_zintercard: the cardinality of the intersection of
+    several sorted sets, without returning the members; scores
+    play no part. A missing key counts as an empty set, so an
+    intersection with any missing key counts 0 and a single key
+    counts the whole set, as in cinder. With a positive `limit`
+    the count stops at the limit, so a result equal to it means
+    at least that many. The call is read-only: the sorted sets
+    are untouched, so the audit treats it as a read op."""
+    return client.command(*_op_argv("kv_zintercard", args))
+
+
 # The most keys one kv_zdiff call reads; a wider call fails
 # instead of sending a half-formed ZDIFF with a huge argv.
 MAX_ZDIFF_KEYS = 1000
@@ -7630,6 +7696,8 @@ def _call_single(client, name, args):
         return _call_zunion(client, args)
     if name == "kv_zinter":
         return _call_zinter(client, args)
+    if name == "kv_zintercard":
+        return _call_zintercard(client, args)
     if name == "kv_zdiff":
         return _call_zdiff(client, args)
     if name == "kv_zunionstore":
