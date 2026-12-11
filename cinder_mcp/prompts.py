@@ -151,7 +151,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_hexpire", "kv_hpexpire", "kv_hexpireat", "kv_hpexpireat",
     "kv_hpersist",
     "kv_hset", "kv_hdel",
-    "kv_zpopmin", "kv_zpopmax",
+    "kv_zpopmin", "kv_zpopmax", "kv_zmpop",
     "kv_zadd", "kv_zrem", "kv_zincrby",
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
@@ -3244,6 +3244,98 @@ def _audit_smove(client, op):
     )
 
 
+def _zmpop_audit_args(op):
+    """The keys, where, and count for a kv_zmpop op in a write
+    plan, validated like the tool's own arguments. Anything
+    else raises ValueError, so the caller reports the op as
+    not audited instead of guessing."""
+    keys = op.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise ValueError(
+            "kv_zmpop keys must be a non-empty list: %r" % (keys,)
+        )
+    if len(keys) > 1000:
+        raise ValueError(
+            "kv_zmpop scans at most 1000 keys; narrow the list"
+        )
+    for key in keys:
+        if not isinstance(key, str):
+            raise ValueError(
+                "kv_zmpop keys must be strings: %r" % (key,)
+            )
+    where = op.get("where")
+    if not isinstance(where, str) or where.lower() not in ("min", "max"):
+        raise ValueError(
+            'kv_zmpop where must be "min" or "max": %r' % (where,)
+        )
+    count = op.get("count", 1)
+    if not _is_int(count) or int(count) < 1:
+        raise ValueError(
+            "kv_zmpop count is not a positive integer: %r" % (count,)
+        )
+    return list(keys), where.upper(), int(count)
+
+
+def _audit_zmpop(client, op):
+    """Audit one kv_zmpop op: the keys are probed live in
+    order, because the pop lands on the first non-empty sorted
+    set — a missing key is skipped, a wrong-type key met
+    before any non-empty set is a WRONGTYPE error that pops
+    nothing, and keys after the one popped from are never
+    looked at, as in cinder. The verdict then mirrors the
+    kv_zpopmin / kv_zpopmax one for that key. Returns
+    (verdict, line)."""
+    keys, _where, count = _zmpop_audit_args(op)
+    for key in keys:
+        if client.command("EXISTS", key) == 0:
+            continue
+        ttl = client.command("TTL", key)
+        if ttl == -2:
+            # Expired while auditing: cinder would skip it.
+            continue
+        try:
+            kind, size_value, size, _sample = _inspect_key(client, key)
+        except ValueError:
+            continue
+        if kind != "zset":
+            return "risky", (
+                "kv_zmpop %r — would fail with WRONGTYPE: the "
+                "first non-missing key is a %s of %s, so nothing "
+                "is popped" % (key, kind, size)
+            )
+        if size_value == 0:
+            continue
+        ttl_text = ("no expiry" if ttl == -1
+                    else "expires in %s" % _format_ttl(ttl))
+        if count >= size_value:
+            # Popping every member deletes the key outright.
+            flags = []
+            if ttl == -1:
+                flags.append(
+                    "pops every member, deleting a sorted set "
+                    "that never expires"
+                )
+            if size_value >= HEALTH_BIG_CONTAINER_ELEMENTS:
+                flags.append(
+                    "pops every member of a large sorted set "
+                    "(%s)" % size
+                )
+            if flags:
+                return "risky", "kv_zmpop %r — %s" % (
+                    key, "; ".join(flags))
+            return "caution", (
+                "kv_zmpop %r — pops every member of a sorted "
+                "set of %s that %s" % (key, size, ttl_text)
+            )
+        return "caution", (
+            "kv_zmpop %r — removes %d of %d members"
+            % (key, count, size_value)
+        )
+    return "safe", (
+        "kv_zmpop — no-op, every key is missing"
+    )
+
+
 def _rename_audit_args(op, name):
     """The source and destination for a kv_rename / kv_renamenx op
     in a write plan, validated like the tool's own arguments.
@@ -5072,6 +5164,10 @@ def _audit_write_op(client, op):
         # SMOVE writes two keys at once — a source and a
         # destination — so it is audited on its own.
         return _audit_smove(client, op)
+    if name == "kv_zmpop":
+        # ZMPOP pops from the first non-empty sorted set in a
+        # key list, so it is audited on its own.
+        return _audit_zmpop(client, op)
     if name in ("kv_rename", "kv_renamenx"):
         # RENAME / RENAMENX move a value between two keys — a
         # source and a destination — so they are audited on their

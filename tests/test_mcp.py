@@ -4,7 +4,7 @@ The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
-ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
+ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
 Keys in the fake store may also hold a list, set, dict, or sorted-set
@@ -3586,6 +3586,67 @@ class FakeCinder(threading.Thread):
                 flat.append(member)
                 flat.append(repr(score))
             return "*%d\r\n" % len(flat) + "".join(self._bulk(v) for v in flat)
+        elif name == "ZMPOP" and len(args) >= 3:
+            # ZMPOP numkeys key [key ...] <MIN|MAX> [COUNT
+            # count]: pop from the first non-empty sorted set
+            # in the list, answering [key, [[member, score],
+            # ...]] with nested pairs, or nil when every key
+            # is missing, as in real cinder 0.110.0. Keys are
+            # scanned in order: a missing key is skipped, a
+            # wrong-type key met before any non-empty set is
+            # WRONGTYPE, and keys after the one popped from
+            # are never looked at. COUNT defaults to 1 and
+            # must be positive; popping the last member
+            # deletes the key.
+            try:
+                numkeys = int(args[0])
+            except ValueError:
+                return ("-ERR at least 1 input key is needed for "
+                        "'zmpop' command\r\n")
+            if numkeys < 1 or len(args) < 2 + numkeys:
+                return ("-ERR wrong number of arguments for "
+                        "'zmpop' command\r\n")
+            where = args[1 + numkeys].upper()
+            if where not in ("MIN", "MAX"):
+                return "-ERR syntax error\r\n"
+            count = 1
+            rest = args[2 + numkeys:]
+            if rest:
+                if len(rest) != 2 or rest[0].upper() != "COUNT":
+                    return "-ERR syntax error\r\n"
+                try:
+                    count = int(rest[1])
+                except ValueError:
+                    return ("-ERR value is not an integer or out "
+                            "of range\r\n")
+                if count < 1:
+                    return ("-ERR value is out of range, must be "
+                            "positive\r\n")
+            for key in args[1:1 + numkeys]:
+                value = self._get(key)
+                if value is None:
+                    continue
+                if not isinstance(value, ZSet):
+                    return ("-WRONGTYPE Operation against a key "
+                            "holding the wrong kind of value\r\n")
+                if not value.members:
+                    continue
+                ordered = value.ordered()
+                if where == "MAX":
+                    ordered.reverse()
+                popped = [(m, value.members[m])
+                          for m in ordered[:count]]
+                for member, _score in popped:
+                    del value.members[member]
+                if not value.members:
+                    del self.store[key]
+                out = "*2\r\n" + self._bulk(key)
+                out += "*%d\r\n" % len(popped)
+                for member, score in popped:
+                    out += "*2\r\n" + self._bulk(member)
+                    out += self._bulk(repr(score))
+                return out
+            return self._bulk(None)
         elif name == "ZRANDMEMBER" and len(args) in (1, 2, 3):
             # ZRANDMEMBER key [count [WITHSCORES]]: one random
             # member, or `count` of them — a positive count returns
@@ -5614,7 +5675,7 @@ class McpTests(unittest.TestCase):
                     "kv_zremrangebyscore", "kv_zremrangebyrank",
                     "kv_zremrangebylex",
                     "kv_zincrby",
-                    "kv_zpopmin", "kv_zpopmax",
+                    "kv_zpopmin", "kv_zpopmax", "kv_zmpop",
                     "kv_zrandmember", "kv_zscan", "kv_zunion", "kv_zinter",
                     "kv_zintercard", "kv_zdiff", "kv_zunionstore", "kv_zinterstore",
                     "kv_zdiffstore",
@@ -21513,6 +21574,187 @@ class McpTests(unittest.TestCase):
                           {"member": "b", "score": 2.0}])
         self.assertEqual(summary["results"][2]["result"], 0)
 
+    def test_tools_call_zmpop(self):
+        self._call("tools/call", 1, {
+            "name": "kv_zadd",
+            "arguments": {"key": "za",
+                          "members": {"a": 1, "b": 2, "c": 3}},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_zadd",
+            "arguments": {"key": "zb", "members": {"x": 10, "y": 20}},
+        })
+        # A missing key is skipped; the pop lands on za.
+        first = self._call("tools/call", 3, {
+            "name": "kv_zmpop",
+            "arguments": {"keys": ["ghost", "za", "zb"],
+                          "where": "min"},
+        })
+        self.assertEqual(
+            json.loads(first["result"]["content"][0]["text"]),
+            {"key": "za",
+             "members": [{"member": "a", "score": 1.0}]},
+        )
+        # MAX with a count pops the rest of za and deletes it;
+        # zb is never looked at.
+        rest = self._call("tools/call", 4, {
+            "name": "kv_zmpop",
+            "arguments": {"keys": ["za", "zb"], "where": "MAX",
+                          "count": 2},
+        })
+        self.assertEqual(
+            json.loads(rest["result"]["content"][0]["text"]),
+            {"key": "za",
+             "members": [{"member": "c", "score": 3.0},
+                         {"member": "b", "score": 2.0}]},
+        )
+        gone = self._call("tools/call", 5, {
+            "name": "kv_exists", "arguments": {"key": "za"},
+        })
+        self.assertEqual(gone["result"]["content"][0]["text"], "0")
+        card = self._call("tools/call", 6, {
+            "name": "kv_zcard", "arguments": {"key": "zb"},
+        })
+        self.assertEqual(card["result"]["content"][0]["text"], "2")
+        # A count past the end pops the whole set.
+        everything = self._call("tools/call", 7, {
+            "name": "kv_zmpop",
+            "arguments": {"keys": ["zb"], "where": "min",
+                          "count": 99},
+        })
+        self.assertEqual(
+            json.loads(everything["result"]["content"][0]["text"]),
+            {"key": "zb",
+             "members": [{"member": "x", "score": 10.0},
+                         {"member": "y", "score": 20.0}]},
+        )
+        # Every key missing answers null.
+        none = self._call("tools/call", 8, {
+            "name": "kv_zmpop",
+            "arguments": {"keys": ["ghost1", "ghost2"],
+                          "where": "max"},
+        })
+        self.assertEqual(
+            json.loads(none["result"]["content"][0]["text"]), None)
+
+    def test_tools_call_zmpop_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_zmpop", "arguments": {}},
+            {"name": "kv_zmpop",
+             "arguments": {"keys": [], "where": "min"}},
+            {"name": "kv_zmpop",
+             "arguments": {"keys": "za", "where": "min"}},
+            {"name": "kv_zmpop",
+             "arguments": {"keys": ["za", 7], "where": "min"}},
+            {"name": "kv_zmpop",
+             "arguments": {"keys": ["k%d" % i for i in range(1001)],
+                           "where": "min"}},
+            {"name": "kv_zmpop", "arguments": {"keys": ["za"]}},
+            {"name": "kv_zmpop",
+             "arguments": {"keys": ["za"], "where": "middle"}},
+            {"name": "kv_zmpop",
+             "arguments": {"keys": ["za"], "where": 1}},
+            {"name": "kv_zmpop",
+             "arguments": {"keys": ["za"], "where": "min",
+                           "count": 0}},
+            {"name": "kv_zmpop",
+             "arguments": {"keys": ["za"], "where": "min",
+                           "count": -1}},
+            {"name": "kv_zmpop",
+             "arguments": {"keys": ["za"], "where": "min",
+                           "count": "2"}},
+            {"name": "kv_zmpop",
+             "arguments": {"keys": ["za"], "where": "min",
+                           "count": True}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_zmpop_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_zadd",
+            "arguments": {"key": "zc", "members": {"p": 5}},
+        })
+        # A wrong-type key before any non-empty set errors and
+        # pops nothing, even after a missing key.
+        for i, keys in enumerate([["plain", "zc"],
+                                  ["ghost", "plain", "zc"]]):
+            reply = self._call("tools/call", i + 3, {
+                "name": "kv_zmpop",
+                "arguments": {"keys": keys, "where": "min"},
+            })
+            self.assertIn("error", reply, keys)
+            self.assertEqual(reply["error"]["code"], -32000, keys)
+        card = self._call("tools/call", 5, {
+            "name": "kv_zcard", "arguments": {"key": "zc"},
+        })
+        self.assertEqual(card["result"]["content"][0]["text"], "1")
+        # A wrong-type key after the one popped from is never
+        # looked at.
+        popped = self._call("tools/call", 6, {
+            "name": "kv_zmpop",
+            "arguments": {"keys": ["zc", "plain"], "where": "min"},
+        })
+        self.assertEqual(
+            json.loads(popped["result"]["content"][0]["text"]),
+            {"key": "zc",
+             "members": [{"member": "p", "score": 5.0}]},
+        )
+
+    def test_tools_call_zmpop_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_zadd", "key": "zm1",
+                 "members": {"a": 1, "b": 2, "c": 3}},
+                {"op": "kv_zadd", "key": "zm2",
+                 "members": {"x": 10}},
+                {"op": "kv_zmpop", "keys": ["ghost", "zm1", "zm2"],
+                 "where": "min"},
+                {"op": "kv_zmpop", "keys": ["zm1", "zm2"],
+                 "where": "max", "count": 2},
+                {"op": "kv_zmpop", "keys": ["ghost"], "where": "min"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][2]["result"],
+                         {"key": "zm1",
+                          "members": [{"member": "a",
+                                       "score": 1.0}]})
+        self.assertEqual(summary["results"][3]["result"],
+                         {"key": "zm1",
+                          "members": [{"member": "c", "score": 3.0},
+                                      {"member": "b",
+                                       "score": 2.0}]})
+        self.assertEqual(summary["results"][4]["result"], None)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_zadd", "key": "zm3",
+                 "members": {"a": 1, "b": 2}},
+                {"op": "kv_zmpop", "keys": ["ghost", "zm3"],
+                 "where": "max", "count": 2},
+                {"op": "kv_zcard", "key": "zm3"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][1]["result"],
+                         {"key": "zm3",
+                          "members": [{"member": "b", "score": 2.0},
+                                      {"member": "a",
+                                       "score": 1.0}]})
+        self.assertEqual(summary["results"][2]["result"], 0)
+
+
     def test_tools_call_zremrangebyscore_zremrangebyrank(self):
         self._call("tools/call", 1, {
             "name": "kv_zadd",
@@ -24033,6 +24275,73 @@ class McpTests(unittest.TestCase):
             "does not exist",
             safe,
         )
+
+    def test_prompts_get_write_safety_covers_zmpop_ops(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        board = ZSet()
+        board.members = {"a": 1.0, "b": 2.0, "c": 3.0}
+        self.fake.store["board"] = (board, None)
+        soon = ZSet()
+        soon.members = {"x": 1.0, "y": 2.0}
+        self.fake.store["soon-board"] = (soon, time.time() + 3600)
+        plan = [
+            # Skips the missing key, removes 1 of 3 from board;
+            # the wrong-type key after it is never looked at.
+            {"op": "kv_zmpop", "keys": ["ghost", "board", "plain"],
+             "where": "min"},
+            # Popping every member of a never-expiring set.
+            {"op": "kv_zmpop", "keys": ["board"], "where": "max",
+             "count": 3},
+            # Popping every member of an expiring set.
+            {"op": "kv_zmpop", "keys": ["soon-board"],
+             "where": "min", "count": 99},
+            # A wrong-type key first errors and pops nothing.
+            {"op": "kv_zmpop", "keys": ["plain", "board"],
+             "where": "min"},
+            # Every key missing is a no-op.
+            {"op": "kv_zmpop", "keys": ["ghost1", "ghost2"],
+             "where": "max"},
+            # A bad where is not audited.
+            {"op": "kv_zmpop", "keys": ["board"],
+             "where": "middle"},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 6 op(s), 5 audited, 1 not audited.",
+                      text)
+        self.assertIn(
+            'op 5: kv_zmpop where must be "min" or "max": '
+            "'middle'", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_zmpop 'board' — pops every member, "
+            "deleting a sorted set that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 3: kv_zmpop 'plain' — would fail with "
+            "WRONGTYPE: the first non-missing key is a string "
+            "of 1 bytes, so nothing is popped",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_zmpop 'board' — removes 1 of 3 members",
+            caution,
+        )
+        self.assertIn(
+            "op 2: kv_zmpop 'soon-board' — pops every member "
+            "of a sorted set of 2 elements that expires in ",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 4: kv_zmpop — no-op, every key is missing",
+            safe,
+        )
+
 
     def test_resources_read_key_string_returns_value_and_type(self):
         self._call("tools/call", 1, {
@@ -37199,6 +37508,262 @@ class LiveCinderZintercardTests(unittest.TestCase):
         self.assertIn(
             "op 0: kv_zintercard is a read, not a write",
             text.split("Not audited (")[1].split("\n\n")[0],
+        )
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderZmpopTests(unittest.TestCase):
+    """kv_zmpop against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the command itself on cinder 0.110.0: ZMPOP pops from the
+    first non-empty sorted set in the key list and answers
+    the key plus nested member/score pairs, or nil when every
+    key is missing; a wrong-type key met before any non-empty
+    set is WRONGTYPE and pops nothing, while keys after the
+    one popped from are never looked at; COUNT must be
+    positive and a count past the end pops the whole set,
+    deleting the key. BZMPOP does not exist in cinder, so
+    there is no blocking variant to expose. Runs on scratch
+    port 7792 with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7792
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"), "cinder-mcp-live-zmpop-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_zmpop(self):
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "zm:a",
+                                   "members": {"a": 1, "b": 2,
+                                               "c": 3}}),
+            3)
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "zm:b",
+                                   "members": {"x": 10, "y": 20}}),
+            2)
+        # A missing key is skipped; the pop lands on zm:a.
+        self.assertEqual(
+            self._tool("kv_zmpop",
+                       {"keys": ["zm:ghost", "zm:a", "zm:b"],
+                        "where": "min"}),
+            {"key": "zm:a",
+             "members": [{"member": "a", "score": 1.0}]})
+        # MAX with a count pops the rest of zm:a, deleting
+        # it; zm:b is untouched.
+        self.assertEqual(
+            self._tool("kv_zmpop",
+                       {"keys": ["zm:a", "zm:b"], "where": "max",
+                        "count": 2}),
+            {"key": "zm:a",
+             "members": [{"member": "c", "score": 3.0},
+                         {"member": "b", "score": 2.0}]})
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "zm:a"}), 0)
+        self.assertEqual(
+            self._tool("kv_zcard", {"key": "zm:b"}), 2)
+        # A count past the end pops the whole set.
+        self.assertEqual(
+            self._tool("kv_zmpop",
+                       {"keys": ["zm:b"], "where": "min",
+                        "count": 99}),
+            {"key": "zm:b",
+             "members": [{"member": "x", "score": 10.0},
+                         {"member": "y", "score": 20.0}]})
+        # Every key missing answers null.
+        self.assertEqual(
+            self._tool("kv_zmpop",
+                       {"keys": ["zm:ghost1", "zm:ghost2"],
+                        "where": "min"}),
+            None)
+        # WRONGTYPE on a string or plain-set key met before
+        # any non-empty set pops nothing; a wrong-type key
+        # after the one popped from is never looked at.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "zm:plain",
+                                  "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "zm:aset",
+                                   "members": ["x"]}), 1)
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "zm:c",
+                                   "members": {"p": 5}}), 1)
+        for keys in (["zm:plain", "zm:c"],
+                     ["zm:ghost", "zm:plain", "zm:c"],
+                     ["zm:aset", "zm:c"]):
+            reply = self._call("tools/call", 9, {
+                "name": "kv_zmpop",
+                "arguments": {"keys": keys, "where": "min"}})
+            self.assertIn("error", reply, keys)
+            self.assertEqual(reply["error"]["code"], -32000, keys)
+        self.assertEqual(
+            self._tool("kv_zcard", {"key": "zm:c"}), 1)
+        self.assertEqual(
+            self._tool("kv_zmpop",
+                       {"keys": ["zm:c", "zm:plain"],
+                        "where": "min"}),
+            {"key": "zm:c",
+             "members": [{"member": "p", "score": 5.0}]})
+        # A partial pop keeps the key's TTL.
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "zm:ttl",
+                                   "members": {"a": 1, "b": 2}}),
+            2)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "zm:ttl",
+                                     "seconds": 3600}), 1)
+        self.assertEqual(
+            self._tool("kv_zmpop",
+                       {"keys": ["zm:ttl"], "where": "min"}),
+            {"key": "zm:ttl",
+             "members": [{"member": "a", "score": 1.0}]})
+        self.assertTrue(
+            3590 <= self._tool("kv_ttl", {"key": "zm:ttl"}) <= 3600)
+
+    def test_live_zmpop_in_plain_and_atomic_batch(self):
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_zadd", "key": "zm:s",
+             "members": {"a": 1, "b": 2, "c": 3}},
+            {"op": "kv_zadd", "key": "zm:t",
+             "members": {"x": 10}},
+            {"op": "kv_zmpop", "keys": ["zm:ghost", "zm:s", "zm:t"],
+             "where": "min"},
+            {"op": "kv_zmpop", "keys": ["zm:s", "zm:t"],
+             "where": "max", "count": 2},
+            {"op": "kv_zmpop", "keys": ["zm:ghost"],
+             "where": "min"},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        self.assertEqual(plain["results"][2]["result"],
+                         {"key": "zm:s",
+                          "members": [{"member": "a",
+                                       "score": 1.0}]})
+        self.assertEqual(plain["results"][3]["result"],
+                         {"key": "zm:s",
+                          "members": [{"member": "c", "score": 3.0},
+                                      {"member": "b",
+                                       "score": 2.0}]})
+        self.assertEqual(plain["results"][4]["result"], None)
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_zadd", "key": "zm:s2",
+             "members": {"a": 1, "b": 2}},
+            {"op": "kv_zmpop", "keys": ["zm:ghost", "zm:s2"],
+             "where": "max", "count": 2},
+            {"op": "kv_zcard", "key": "zm:s2"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(atomic["results"][1]["result"],
+                         {"key": "zm:s2",
+                          "members": [{"member": "b", "score": 2.0},
+                                      {"member": "a",
+                                       "score": 1.0}]})
+        self.assertEqual(atomic["results"][2]["result"], 0)
+
+    def test_live_zmpop_write_safety_verdicts(self):
+        """kv_zmpop is a write, so the write-safety audit
+        probes the keys in order and verdicts the first
+        non-empty sorted set, like kv_zpopmin."""
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "wz:board",
+                                   "members": {"a": 1, "b": 2,
+                                               "c": 3}}), 3)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "wz:plain",
+                                  "value": "v"}), "OK")
+        plan = [
+            {"op": "kv_zmpop",
+             "keys": ["wz:ghost", "wz:board", "wz:plain"],
+             "where": "min"},
+            {"op": "kv_zmpop", "keys": ["wz:board"],
+             "where": "max", "count": 3},
+            {"op": "kv_zmpop", "keys": ["wz:plain", "wz:board"],
+             "where": "min"},
+            {"op": "kv_zmpop", "keys": ["wz:ghost"],
+             "where": "min"},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 4 op(s), 4 audited, 0 not audited.",
+                      text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_zmpop 'wz:board' — pops every member, "
+            "deleting a sorted set that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 2: kv_zmpop 'wz:plain' — would fail with "
+            "WRONGTYPE",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_zmpop 'wz:board' — removes 1 of 3 members",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 3: kv_zmpop — no-op, every key is missing",
+            safe,
         )
 
 

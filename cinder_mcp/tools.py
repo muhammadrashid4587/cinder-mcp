@@ -1207,6 +1207,19 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_zmpop",
+        "description": "Remove and return member(s) from the first non-empty sorted set in a key list: ZMPOP numkeys key [key ...] <MIN|MAX> [COUNT count]. Takes `keys` as a list of key names, at most 1000, and `where` as \"min\" or \"max\" (any case) for the lowest- or highest-scoring members; `count` defaults to 1 and must be positive. Returns {\"key\": ..., \"members\": [{\"member\": ..., \"score\": ...}]} naming the key popped from, or null when every key is missing. Keys are scanned in order: a missing key is skipped, a wrong-type key met before any non-empty sorted set is a WRONGTYPE error that pops nothing, and keys after the one popped from are never looked at. A count past the end pops the whole set, and popping the last member deletes the key. There is no blocking variant: cinder has no BZMPOP, so this never waits for a member to appear.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keys": {"type": "array", "items": {"type": "string"}},
+                "where": {"type": "string"},
+                "count": {"type": "integer"},
+            },
+            "required": ["keys", "where"],
+        },
+    },
+    {
         "name": "kv_zrandmember",
         "description": "A random member (or members) of a sorted set: ZRANDMEMBER key [count [WITHSCORES]]. Without a count returns one member as a string, or null when the key does not exist. With a count returns a list of member names: a positive count returns distinct members (at most the whole set), a negative count samples with replacement so members may repeat, and 0 returns an empty list. Pass withscores=true with a count for a list of {\"member\": ..., \"score\": ...} objects instead of plain member names. The set is not changed. At most 1000 members per call.",
         "inputSchema": {
@@ -1960,7 +1973,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2108,7 +2121,7 @@ BATCHABLE_TOOLS = {
     "kv_zscore", "kv_zmscore", "kv_zrank", "kv_zrevrank", "kv_zrem",
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
     "kv_zincrby",
-    "kv_zpopmin", "kv_zpopmax",
+    "kv_zpopmin", "kv_zpopmax", "kv_zmpop",
     "kv_zrandmember", "kv_zscan", "kv_zunion", "kv_zinter",
     "kv_zintercard", "kv_zdiff",
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
@@ -2241,7 +2254,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_zscore", "kv_zmscore", "kv_zrank", "kv_zrevrank", "kv_zrem",
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
     "kv_zincrby",
-    "kv_zpopmin", "kv_zpopmax",
+    "kv_zpopmin", "kv_zpopmax", "kv_zmpop",
     "kv_zrandmember", "kv_zscan", "kv_zunion", "kv_zinter",
     "kv_zintercard", "kv_zdiff",
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
@@ -2594,6 +2607,11 @@ def _call_batch_atomic(client, ops, watch=None):
             # transaction; shape it like the standalone tool does,
             # into member/score objects.
             value = _zpop_result(reply or [])
+        elif op_name == "kv_zmpop":
+            # ZMPOP came back as [key, [[member, score], ...]]
+            # (or nil) inside the transaction; shape it like the
+            # standalone tool does, into a key/members object.
+            value = _zmpop_result(reply)
         elif op_name == "kv_zrandmember":
             # ZRANDMEMBER came back as one bulk string (or nil) for
             # a bare call, or a flat list for a count call; shape
@@ -3326,6 +3344,12 @@ def _op_argv(name, args):
     if name == "kv_zpopmax":
         key, count = _zpop_args(args, name)
         return ["ZPOPMAX", key] if count == 1 else ["ZPOPMAX", key, count]
+    if name == "kv_zmpop":
+        keys, where, count = _zmpop_args(args)
+        cmd = ["ZMPOP", len(keys)] + list(keys) + [where]
+        if count != 1:
+            cmd += ["COUNT", count]
+        return cmd
     if name == "kv_zrandmember":
         key, count, withscores = _zrandmember_args(args)
         cmd = ["ZRANDMEMBER", key]
@@ -6958,6 +6982,72 @@ def _call_zpop(client, args, name):
     return _zpop_result(client.command(*_op_argv(name, args)) or [])
 
 
+# The most keys one kv_zmpop call scans; a wider call fails
+# instead of sending a half-formed ZMPOP with a huge argv.
+MAX_ZMPOP_KEYS = 1000
+
+
+def _zmpop_args(args):
+    """Validate a kv_zmpop call: (keys, where, count). `keys`
+    must be a non-empty list of string key names, at most
+    MAX_ZMPOP_KEYS; `where` is "min" or "max", in any case —
+    cinder compares it case-insensitively — and is sent as MIN
+    or MAX; `count` defaults to 1 and must be a positive
+    integer, as cinder rejects 0 or a negative count as out of
+    range. Anything else fails here as invalid params instead
+    of as a server error."""
+    keys = args.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("kv_zmpop keys must be a non-empty list")
+    if len(keys) > MAX_ZMPOP_KEYS:
+        raise ValueError(
+            "kv_zmpop scans at most %d keys; narrow the list"
+            % MAX_ZMPOP_KEYS
+        )
+    for key in keys:
+        if not isinstance(key, str):
+            raise ValueError("kv_zmpop keys must be strings")
+    where = _require(args, "where")
+    if not isinstance(where, str) or where.lower() not in ("min", "max"):
+        raise ValueError('kv_zmpop where must be "min" or "max"')
+    count = args.get("count", 1)
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise ValueError("kv_zmpop count must be an integer")
+    if count < 1:
+        raise ValueError(
+            "kv_zmpop count must be 1 or more, got %d" % count
+        )
+    return list(keys), where.upper(), count
+
+
+def _zmpop_result(reply):
+    """Shape a ZMPOP reply [key, [[member, score], ...]] into
+    {"key": ..., "members": [{"member": ..., "score": ...}]},
+    the scores parsed as numbers, lowest score first for MIN
+    and highest first for MAX. Every key missing replies nil,
+    which becomes None."""
+    if reply is None:
+        return None
+    key, pairs = reply
+    return {
+        "key": key,
+        "members": [
+            {"member": member, "score": float(score)}
+            for member, score in pairs
+        ],
+    }
+
+
+def _call_zmpop(client, args):
+    """kv_zmpop: pop from the first non-empty sorted set in the
+    key list and shape the reply into a key/members object, or
+    None when every key is missing. Keys are scanned in order,
+    so a wrong-type key met before any non-empty set errors
+    and pops nothing, and keys after the one popped from are
+    never looked at, as in cinder."""
+    return _zmpop_result(client.command(*_op_argv("kv_zmpop", args)))
+
+
 # The most members one kv_zrandmember count call returns, in
 # either direction: a positive count is naturally capped by the
 # set's size, but a negative count samples with replacement and
@@ -7726,6 +7816,8 @@ def _call_single(client, name, args):
         return _call_type(client, args)
     if name in ("kv_zpopmin", "kv_zpopmax"):
         return _call_zpop(client, args, name)
+    if name == "kv_zmpop":
+        return _call_zmpop(client, args)
     if name == "kv_zrandmember":
         return _call_zrandmember(client, args)
     if name == "kv_object":
