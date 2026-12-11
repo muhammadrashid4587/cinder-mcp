@@ -3,7 +3,7 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
@@ -2587,6 +2587,19 @@ class FakeCinder(threading.Thread):
                 return ("-WRONGTYPE Operation against a key holding the "
                         "wrong kind of value\r\n")
             return ":1\r\n" if args[1] in value else ":0\r\n"
+        elif name == "HSTRLEN" and len(args) == 2:
+            value = self._get(args[0])
+            if value is None:
+                return ":0\r\n"
+            if not isinstance(value, dict):
+                return ("-WRONGTYPE Operation against a key holding the "
+                        "wrong kind of value\r\n")
+            field_value = value.get(args[1])
+            if field_value is None:
+                return ":0\r\n"
+            # Byte length, as in real cinder: a multi-byte
+            # character counts by its UTF-8 bytes.
+            return ":%d\r\n" % len(field_value.encode("utf-8"))
         elif name == "HMGET" and len(args) >= 2:
             value = self._get(args[0])
             if value is None:
@@ -6216,6 +6229,7 @@ class McpTests(unittest.TestCase):
                     "kv_bitfield",
                     "kv_hset", "kv_hget", "kv_hgetall",
                     "kv_hdel", "kv_hexists", "kv_hlen",
+                    "kv_hstrlen",
                     "kv_hmget", "kv_hsetnx", "kv_hincrby",
                     "kv_hscan",
                     "kv_hkeys", "kv_hvals", "kv_hincrbyfloat",
@@ -8626,6 +8640,91 @@ class McpTests(unittest.TestCase):
             "name": "kv_exists", "arguments": {"key": "h3"},
         })
         self.assertEqual(untouched["result"]["content"][0]["text"], "0")
+
+    def test_tools_call_hstrlen(self):
+        self._call("tools/call", 1, {
+            "name": "kv_hset",
+            "arguments": {"key": "user:1",
+                          "fields": {"name": "mammu", "empty": "",
+                                     "uni": "héllo"}},
+        })
+        # Byte length of the value; a multi-byte character
+        # counts by its bytes, as in real cinder 0.118.0.
+        for msg_id, field, expected in (
+                (2, "name", "5"), (3, "empty", "0"),
+                (4, "uni", "6"), (5, "missing", "0")):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_hstrlen",
+                "arguments": {"key": "user:1", "field": field},
+            })
+            self.assertEqual(
+                reply["result"]["content"][0]["text"], expected,
+                field)
+        # A missing key is 0, not an error.
+        ghost = self._call("tools/call", 6, {
+            "name": "kv_hstrlen",
+            "arguments": {"key": "ghost", "field": "f"},
+        })
+        self.assertEqual(ghost["result"]["content"][0]["text"], "0")
+
+    def test_tools_call_hstrlen_rejects_bad_arguments(self):
+        for i, arguments in enumerate([
+                {"key": "h"}, {"field": "a"}, {}]):
+            reply = self._call("tools/call", i + 1, {
+                "name": "kv_hstrlen", "arguments": arguments})
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32602,
+                             arguments)
+
+    def test_tools_call_hstrlen_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        reply = self._call("tools/call", 2, {
+            "name": "kv_hstrlen",
+            "arguments": {"key": "plain", "field": "f"},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+
+    def test_tools_call_hstrlen_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_hset", "key": "h",
+                 "fields": {"a": "hello", "b": ""}},
+                {"op": "kv_hstrlen", "key": "h", "field": "a"},
+                {"op": "kv_hstrlen", "key": "h", "field": "b"},
+                {"op": "kv_hstrlen", "key": "ghost",
+                 "field": "a"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(
+            [r["result"] for r in summary["results"][1:]],
+            [5, 0, 0])
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_hset", "key": "h2",
+                 "fields": {"x": "héllo"}},
+                {"op": "kv_hstrlen", "key": "h2", "field": "x"},
+            ]},
+        })
+        summary = json.loads(
+            atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][1]["result"], 6)
+
+    def test_prompts_get_write_safety_hstrlen_is_a_read(self):
+        text = self._write_safety_text([
+            {"op": "kv_hstrlen", "key": "h", "field": "a"},
+        ])
+        self.assertIn("op 0: kv_hstrlen is a read, not a write",
+                      text)
 
     def test_tools_call_hash_multi_get_setnx_and_incrby(self):
         self._call("tools/call", 1, {
