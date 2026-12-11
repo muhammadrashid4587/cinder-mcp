@@ -157,7 +157,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_zunionstore", "kv_zinterstore", "kv_zdiffstore",
     "kv_pfadd", "kv_pfmerge",
     "kv_geoadd",
-    "kv_sadd", "kv_srem",
+    "kv_sadd", "kv_srem", "kv_spop",
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop",
@@ -313,7 +313,8 @@ PROMPTS = [
             "would fail on a container or with a bad offset or a bad "
             "value, GETEXes that "
             "would change or remove a TTL, "
-            "ZPOPs that would drain a sorted set, HDELs, SREMs and "
+            "ZPOPs that would drain a sorted set, SPOPs that would "
+            "drain a set, HDELs, SREMs and "
             "ZREMs that would remove every field or member of a "
             "container, LPOPs and RPOPs that would take the last "
             "element of a list, ZREMRANGEBYSCOREs, "
@@ -5146,6 +5147,21 @@ def _audit_write_op(client, op):
             return "safe", (
                 "%s %r — no-op, the key does not exist" % (name, key)
             )
+        if name == "kv_spop":
+            # SPOP on a missing key answers nil for a bare call
+            # and an empty list for a count call, and changes
+            # nothing, as in Redis — but the arguments still have
+            # to parse. A count of 0 pops nothing, and a negative
+            # count is out of range in cinder.
+            count = op.get("count")
+            if count is not None and (not _is_int(count) or int(count) < 0):
+                raise ValueError(
+                    "kv_spop count is not a non-negative integer: %r"
+                    % (count,)
+                )
+            return "safe", (
+                "kv_spop %r — no-op, the key does not exist" % key
+            )
         if name == "kv_zremrangebyscore":
             # A bad bound fails the audit instead of being
             # reported as a safe no-op on a missing key.
@@ -6485,6 +6501,46 @@ def _audit_write_op(client, op):
         return "caution", (
             "%s %r — removes %d of %d members"
             % (name, key, count, size_value)
+        )
+    if name == "kv_spop":
+        count = op.get("count")
+        if count is not None and (not _is_int(count) or int(count) < 0):
+            raise ValueError(
+                "kv_spop count is not a non-negative integer: %r"
+                % (count,)
+            )
+        count = 1 if count is None else int(count)
+        if kind != "set":
+            return "risky", (
+                "kv_spop %r — would fail with WRONGTYPE: the key is "
+                "a %s of %s" % (key, kind, size)
+            )
+        if count == 0:
+            # A count of 0 pops nothing, whatever the key holds.
+            return "safe", (
+                "kv_spop %r — no-op, a count of 0 pops nothing" % key
+            )
+        if count >= size_value:
+            # Popping every member deletes the key outright.
+            flags = []
+            if ttl == -1:
+                flags.append(
+                    "pops every member, deleting a set that never "
+                    "expires"
+                )
+            if large:
+                flags.append(
+                    "pops every member of a large set (%s)" % size
+                )
+            if flags:
+                return "risky", "kv_spop %r — %s" % (key, "; ".join(flags))
+            return "caution", (
+                "kv_spop %r — pops every member of a set of %s that "
+                "%s" % (key, size, ttl_text)
+            )
+        return "caution", (
+            "kv_spop %r — removes %d of %d members"
+            % (key, count, size_value)
         )
     if name == "kv_zremrangebyscore":
         min_b, max_b = _zremrangebyscore_audit_bounds(op)

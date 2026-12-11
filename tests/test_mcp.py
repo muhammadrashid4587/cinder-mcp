@@ -3,7 +3,7 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
@@ -1729,6 +1729,52 @@ class FakeCinder(threading.Thread):
                 picked = random.sample(members, min(count, len(members)))
             else:
                 picked = [random.choice(members) for _ in range(-count)]
+            return "*%d\r\n" % len(picked) + "".join(
+                self._bulk(m) for m in picked)
+        elif name == "SPOP" and len(args) in (1, 2):
+            # SPOP key [count]: remove and return one random member,
+            # or `count` distinct members (at most the whole set);
+            # a count of 0 pops nothing, and a negative count is out
+            # of range in cinder — unlike SRANDMEMBER there is no
+            # with-replacement form. A missing key is nil for the
+            # bare form and an empty array for the count form, and
+            # popping the last member deletes the key, as in real
+            # cinder.
+            count = None
+            if len(args) == 2:
+                try:
+                    count = int(args[1])
+                except ValueError:
+                    return ("-ERR value is not an integer or out of "
+                            "range\r\n")
+                if count < 0:
+                    return "-ERR value is out of range\r\n"
+            value = self._get(args[0])
+            if value is None:
+                if count is None:
+                    return self._bulk(None)
+                return "*0\r\n"
+            if not isinstance(value, set):
+                return ("-WRONGTYPE Operation against a key holding the "
+                        "wrong kind of value\r\n")
+            members = sorted(value)
+            if not members:
+                if count is None:
+                    return self._bulk(None)
+                return "*0\r\n"
+            if count is None:
+                picked = random.choice(members)
+                value.discard(picked)
+                if not value:
+                    del self.store[args[0]]
+                return self._bulk(picked)
+            if count == 0:
+                return "*0\r\n"
+            picked = random.sample(members, min(count, len(members)))
+            for member in picked:
+                value.discard(member)
+            if not value:
+                del self.store[args[0]]
             return "*%d\r\n" % len(picked) + "".join(
                 self._bulk(m) for m in picked)
         elif name == "OBJECT":
@@ -5279,6 +5325,7 @@ class McpTests(unittest.TestCase):
                     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard",
                     "kv_srem", "kv_sismember",
                     "kv_object", "kv_smismember", "kv_srandmember",
+                    "kv_spop",
                     "kv_batch"]
         )
 
@@ -22002,6 +22049,172 @@ class McpTests(unittest.TestCase):
                          "cinder://group/{key}/{group}")
         self.assertEqual(resources[6]["mimeType"], "application/json")
 
+    def test_tools_call_spop(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "tags", "members": ["a", "b", "c"]},
+        })
+        # The bare form pops one member of the set; the member is
+        # random, so the test checks membership, not identity —
+        # and that the set shrank by one.
+        one = self._call("tools/call", 2, {
+            "name": "kv_spop", "arguments": {"key": "tags"},
+        })
+        self.assertIn(
+            one["result"]["content"][0]["text"], ["a", "b", "c"])
+        remaining = self._call("tools/call", 3, {
+            "name": "kv_scard", "arguments": {"key": "tags"},
+        })
+        self.assertEqual(remaining["result"]["content"][0]["text"], "2")
+        # A count pops that many distinct members.
+        two = self._call("tools/call", 4, {
+            "name": "kv_spop",
+            "arguments": {"key": "tags", "count": 2},
+        })
+        members = json.loads(two["result"]["content"][0]["text"])
+        self.assertEqual(len(members), 2)
+        self.assertEqual(len(set(members)), 2)
+        # Popping the last member deletes the key.
+        gone = self._call("tools/call", 5, {
+            "name": "kv_exists", "arguments": {"key": "tags"},
+        })
+        self.assertEqual(gone["result"]["content"][0]["text"], "0")
+        # A count past the end pops the whole set.
+        self._call("tools/call", 6, {
+            "name": "kv_sadd",
+            "arguments": {"key": "more", "members": ["a", "b"]},
+        })
+        everything = self._call("tools/call", 7, {
+            "name": "kv_spop",
+            "arguments": {"key": "more", "count": 99},
+        })
+        self.assertEqual(
+            set(json.loads(everything["result"]["content"][0]["text"])),
+            {"a", "b"},
+        )
+        gone = self._call("tools/call", 8, {
+            "name": "kv_exists", "arguments": {"key": "more"},
+        })
+        self.assertEqual(gone["result"]["content"][0]["text"], "0")
+        # A count of 0 pops nothing and leaves the key alone.
+        self._call("tools/call", 9, {
+            "name": "kv_sadd",
+            "arguments": {"key": "stay", "members": ["a"]},
+        })
+        none = self._call("tools/call", 10, {
+            "name": "kv_spop",
+            "arguments": {"key": "stay", "count": 0},
+        })
+        self.assertEqual(
+            json.loads(none["result"]["content"][0]["text"]), [])
+        still_there = self._call("tools/call", 11, {
+            "name": "kv_scard", "arguments": {"key": "stay"},
+        })
+        self.assertEqual(still_there["result"]["content"][0]["text"], "1")
+        # A missing key is null for the bare form and an empty list
+        # for the count form.
+        ghost = self._call("tools/call", 12, {
+            "name": "kv_spop", "arguments": {"key": "ghost"},
+        })
+        self.assertEqual(ghost["result"]["content"][0]["text"], "null")
+        ghost_many = self._call("tools/call", 13, {
+            "name": "kv_spop",
+            "arguments": {"key": "ghost", "count": 2},
+        })
+        self.assertEqual(
+            json.loads(ghost_many["result"]["content"][0]["text"]), [])
+
+    def test_tools_call_spop_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_spop", "arguments": {}},
+            {"name": "kv_spop",
+             "arguments": {"key": "s", "count": "2"}},
+            {"name": "kv_spop",
+             "arguments": {"key": "s", "count": True}},
+            {"name": "kv_spop",
+             "arguments": {"key": "s", "count": -1}},
+            {"name": "kv_spop",
+             "arguments": {"key": "s", "count": 1001}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_spop_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        for i, call in enumerate([
+            {"name": "kv_spop", "arguments": {"key": "plain"}},
+            {"name": "kv_spop",
+             "arguments": {"key": "plain", "count": 2}},
+        ]):
+            reply = self._call("tools/call", i + 2, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32000, call)
+
+    def test_tools_call_spop_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_sadd", "key": "s",
+                 "members": ["a", "b", "c"]},
+                {"op": "kv_spop", "key": "s", "count": 2},
+                {"op": "kv_scard", "key": "s"},
+                {"op": "kv_spop", "key": "s"},
+                {"op": "kv_exists", "key": "s"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][0]["result"], 3)
+        members = summary["results"][1]["result"]
+        self.assertEqual(len(members), 2)
+        self.assertEqual(len(set(members)), 2)
+        self.assertTrue(set(members) <= {"a", "b", "c"})
+        self.assertEqual(summary["results"][2]["result"], 1)
+        self.assertIn(summary["results"][3]["result"], ["a", "b", "c"])
+        self.assertEqual(summary["results"][4]["result"], 0)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s2",
+                 "members": ["x", "y", "z"]},
+                {"op": "kv_spop", "key": "s2", "count": 2},
+                {"op": "kv_scard", "key": "s2"},
+                {"op": "kv_spop", "key": "s2"},
+                {"op": "kv_exists", "key": "s2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][0]["result"], 3)
+        members = summary["results"][1]["result"]
+        self.assertEqual(len(members), 2)
+        self.assertEqual(len(set(members)), 2)
+        self.assertTrue(set(members) <= {"x", "y", "z"})
+        self.assertEqual(summary["results"][2]["result"], 1)
+        self.assertIn(summary["results"][3]["result"], ["x", "y", "z"])
+        self.assertEqual(summary["results"][4]["result"], 0)
+        # A bad SPOP count fails an atomic batch up front, before
+        # anything runs.
+        bad = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s3", "members": ["a"]},
+                {"op": "kv_spop", "key": "s3", "count": -1},
+            ]},
+        })
+        self.assertIn("error", bad)
+        self.assertEqual(bad["error"]["code"], -32602)
+        untouched = self._call("tools/call", 4, {
+            "name": "kv_exists", "arguments": {"key": "s3"},
+        })
+        self.assertEqual(untouched["result"]["content"][0]["text"], "0")
+
     def test_resources_read_key_string_returns_value_and_type(self):
         self._call("tools/call", 1, {
             "name": "kv_set", "arguments": {"key": "hello", "value": "world"},
@@ -32528,6 +32741,276 @@ class LiveCinderObjectSmismemberSrandmemberTests(unittest.TestCase):
         self.assertEqual(atomic["results"][0]["result"], 2)
         self.assertEqual(atomic["results"][1]["result"], 0)
         self.assertIn(atomic["results"][2]["result"], ["x", "y"])
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderSpopTests(unittest.TestCase):
+    """kv_spop against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves the
+    command itself on cinder 0.103.0: SPOP pops one random member,
+    or `count` distinct members (at most the whole set), 0 pops
+    nothing, a negative count is out of range, a missing key is
+    null bare and an empty list counted, WRONGTYPE on a string
+    key, popping the last member deletes the key, and the TTL is
+    preserved while members remain. Runs on scratch port 7785
+    with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7785
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"), "cinder-mcp-live-spop-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            # Scalar results (a popped member, "OK") are raw text.
+            return text
+
+    def test_live_spop(self):
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sp:set",
+                                   "members": ["a", "b", "c"]}),
+            3)
+        self.assertIn(
+            self._tool("kv_spop", {"key": "sp:set"}),
+            ["a", "b", "c"])
+        self.assertEqual(self._tool("kv_scard", {"key": "sp:set"}), 2)
+        two = self._tool("kv_spop", {"key": "sp:set", "count": 2})
+        self.assertEqual(len(two), 2)
+        self.assertEqual(len(set(two)), 2)
+        # Popping the last member deletes the key.
+        self.assertEqual(self._tool("kv_exists", {"key": "sp:set"}), 0)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sp:more",
+                                   "members": ["a", "b"]}),
+            2)
+        self.assertEqual(
+            set(self._tool("kv_spop",
+                           {"key": "sp:more", "count": 99})),
+            {"a", "b"})
+        self.assertEqual(self._tool("kv_exists", {"key": "sp:more"}), 0)
+        # A count of 0 pops nothing and leaves the key alone.
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sp:stay",
+                                   "members": ["a"]}),
+            1)
+        self.assertEqual(
+            self._tool("kv_spop", {"key": "sp:stay", "count": 0}), [])
+        self.assertEqual(self._tool("kv_scard", {"key": "sp:stay"}), 1)
+        # A missing key is null bare and an empty list counted.
+        self.assertIsNone(self._tool("kv_spop", {"key": "sp:ghost"}))
+        self.assertEqual(
+            self._tool("kv_spop", {"key": "sp:ghost", "count": 3}), [])
+        # WRONGTYPE on a string key, bare and counted.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "sp:plain", "value": "v"}),
+            "OK")
+        for arguments in ({"key": "sp:plain"},
+                         {"key": "sp:plain", "count": 2}):
+            reply = self._call("tools/call", 1, {
+                "name": "kv_spop", "arguments": arguments,
+            })
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32000, arguments)
+        # A negative count is out of range in cinder, so the tool
+        # fails it as invalid params instead.
+        reply = self._call("tools/call", 2, {
+            "name": "kv_spop",
+            "arguments": {"key": "sp:stay", "count": -1},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(self._tool("kv_scard", {"key": "sp:stay"}), 1)
+        # The TTL is preserved while members remain.
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sp:ttl",
+                                   "members": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "sp:ttl", "seconds": 3600}),
+            1)
+        self.assertIn(
+            self._tool("kv_spop", {"key": "sp:ttl"}),
+            ["a", "b", "c"])
+        ttl = self._tool("kv_ttl", {"key": "sp:ttl"})
+        self.assertGreater(ttl, 0)
+        self.assertLessEqual(ttl, 3600)
+
+    def test_live_spop_in_plain_and_atomic_batch(self):
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_sadd", "key": "bsp",
+             "members": ["a", "b", "c"]},
+            {"op": "kv_spop", "key": "bsp", "count": 2},
+            {"op": "kv_scard", "key": "bsp"},
+            {"op": "kv_spop", "key": "bsp"},
+            {"op": "kv_exists", "key": "bsp"},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        self.assertEqual(plain["results"][0]["result"], 3)
+        members = plain["results"][1]["result"]
+        self.assertEqual(len(members), 2)
+        self.assertEqual(len(set(members)), 2)
+        self.assertTrue(set(members) <= {"a", "b", "c"})
+        self.assertEqual(plain["results"][2]["result"], 1)
+        self.assertIn(plain["results"][3]["result"], ["a", "b", "c"])
+        self.assertEqual(plain["results"][4]["result"], 0)
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sadd", "key": "bsp2",
+             "members": ["x", "y", "z"]},
+            {"op": "kv_spop", "key": "bsp2", "count": 2},
+            {"op": "kv_scard", "key": "bsp2"},
+            {"op": "kv_spop", "key": "bsp2"},
+            {"op": "kv_exists", "key": "bsp2"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 5)
+        self.assertEqual(atomic["results"][0]["result"], 3)
+        members = atomic["results"][1]["result"]
+        self.assertEqual(len(members), 2)
+        self.assertEqual(len(set(members)), 2)
+        self.assertTrue(set(members) <= {"x", "y", "z"})
+        self.assertEqual(atomic["results"][2]["result"], 1)
+        self.assertIn(atomic["results"][3]["result"], ["x", "y", "z"])
+        self.assertEqual(atomic["results"][4]["result"], 0)
+
+    def test_live_spop_write_safety_verdicts(self):
+        """The write-safety audit for kv_spop against a real
+        cinder: a partial pop, a drain of a never-expiring set, a
+        drain of an expiring one, a count of 0 that pops nothing,
+        a no-op on a missing key, WRONGTYPE on a string key, and
+        a bad count rejected as not audited instead of guessed
+        at."""
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:team",
+                                   "members": ["amy", "bo"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:solo",
+                                   "members": ["only"]}),
+            1)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:soon-set",
+                                   "members": ["x"]}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "ws:soon-set",
+                                     "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "ws:name", "value": "alice"}),
+            "OK")
+        plan = [
+            {"op": "kv_spop", "key": "ws:team"},
+            {"op": "kv_spop", "key": "ws:team", "count": 2},
+            {"op": "kv_spop", "key": "ws:solo"},
+            {"op": "kv_spop", "key": "ws:soon-set"},
+            {"op": "kv_spop", "key": "ws:team", "count": 0},
+            {"op": "kv_spop", "key": "ws:ghost"},
+            {"op": "kv_spop", "key": "ws:ghost", "count": 3},
+            {"op": "kv_spop", "key": "ws:name"},
+            {"op": "kv_spop", "key": "ws:team", "count": -1},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 9 op(s), 8 audited, 1 not audited.", text)
+        self.assertIn(
+            "op 8: kv_spop count is not a non-negative integer: -1",
+            text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_spop 'ws:team' — pops every member, deleting "
+            "a set that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 2: kv_spop 'ws:solo' — pops every member, deleting "
+            "a set that never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 7: kv_spop 'ws:name' — would fail with WRONGTYPE: "
+            "the key is a string of 5 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_spop 'ws:team' — removes 1 of 2 members",
+            caution,
+        )
+        self.assertIn(
+            "op 3: kv_spop 'ws:soon-set' — pops every member of a "
+            "set of 1 elements that expires in ",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 4: kv_spop 'ws:team' — no-op, a count of 0 pops "
+            "nothing",
+            safe,
+        )
+        self.assertIn(
+            "op 5: kv_spop 'ws:ghost' — no-op, the key does not "
+            "exist",
+            safe,
+        )
+        self.assertIn(
+            "op 6: kv_spop 'ws:ghost' — no-op, the key does not "
+            "exist",
+            safe,
+        )
 
 
 if __name__ == "__main__":
