@@ -3,7 +3,7 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SUNION, SUNIONSTORE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
@@ -1896,6 +1896,52 @@ class FakeCinder(threading.Thread):
             if result:
                 self.store[destination] = (set(result), None)
             return ":%d\r\n" % len(result)
+        elif name == "SINTERCARD" and len(args) >= 2:
+            # SINTERCARD numkeys key [key ...] [LIMIT limit]:
+            # the cardinality of the intersection, as in real
+            # cinder 0.107.0. A missing key counts as an empty
+            # set, so one missing input makes the answer 0; the
+            # type of every input key is checked before any set
+            # is read, so a non-set key is WRONGTYPE even after
+            # a missing key. LIMIT stops counting at the limit,
+            # 0 means no limit, and a negative limit is an error.
+            try:
+                numkeys = int(args[0])
+            except ValueError:
+                return ("-ERR at least 1 input key is needed for "
+                        "'sintercard' command\r\n")
+            if numkeys < 1:
+                return ("-ERR at least 1 input key is needed for "
+                        "'sintercard' command\r\n")
+            if len(args) < 1 + numkeys:
+                return ("-ERR wrong number of arguments for "
+                        "'sintercard' command\r\n")
+            limit = 0
+            rest = args[1 + numkeys:]
+            if rest:
+                if len(rest) != 2 or rest[0].upper() != "LIMIT":
+                    return "-ERR syntax error\r\n"
+                try:
+                    limit = int(rest[1])
+                except ValueError:
+                    return ("-ERR value is not an integer or out "
+                            "of range\r\n")
+                if limit < 0:
+                    return "-ERR LIMIT can't be negative\r\n"
+            sets = []
+            for key in args[1:1 + numkeys]:
+                value = self._get(key)
+                if value is None:
+                    sets.append(set())
+                elif not isinstance(value, set):
+                    return ("-WRONGTYPE Operation against a key holding the "
+                            "wrong kind of value\r\n")
+                else:
+                    sets.append(set(value))
+            count = len(set.intersection(*sets))
+            if limit > 0:
+                count = min(count, limit)
+            return ":%d\r\n" % count
         elif name == "SUNION" and len(args) >= 1:
             # SUNION key [key ...]: the members present in any
             # of the sets, once each, as in real cinder. A
@@ -5503,7 +5549,7 @@ class McpTests(unittest.TestCase):
                     "kv_srem", "kv_sismember",
                     "kv_object", "kv_smismember", "kv_srandmember",
                     "kv_spop", "kv_sdiff", "kv_sdiffstore",
-                    "kv_sinter", "kv_sinterstore",
+                    "kv_sinter", "kv_sinterstore", "kv_sintercard",
                     "kv_sunion", "kv_sunionstore",
                     "kv_batch"]
         )
@@ -23313,6 +23359,150 @@ class McpTests(unittest.TestCase):
         })
         self.assertEqual(untouched["result"]["content"][0]["text"], "0")
 
+    def test_tools_call_sintercard(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "a",
+                          "members": ["x", "y", "z", "w"]},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "b",
+                          "members": ["y", "z", "w", "v"]},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_sadd",
+            "arguments": {"key": "c", "members": ["z", "w", "u"]},
+        })
+        cases = [
+            ({"keys": ["a", "b"]}, "3"),
+            ({"keys": ["a", "b", "c"]}, "2"),
+            # A single key counts the whole set, and the same
+            # key twice does too.
+            ({"keys": ["a"]}, "4"),
+            ({"keys": ["a", "a"]}, "4"),
+            # A missing key counts as an empty set, so the
+            # intersection counts 0 on either side.
+            ({"keys": ["a", "ghost"]}, "0"),
+            ({"keys": ["ghost", "a"]}, "0"),
+            ({"keys": ["ghost"]}, "0"),
+            # LIMIT stops counting at the limit; 0 is no limit
+            # and a limit past the cardinality counts it all.
+            ({"keys": ["a", "b"], "limit": 1}, "1"),
+            ({"keys": ["a", "b"], "limit": 2}, "2"),
+            ({"keys": ["a", "b"], "limit": 0}, "3"),
+            ({"keys": ["a", "b"], "limit": 99}, "3"),
+        ]
+        for i, (arguments, expected) in enumerate(cases):
+            reply = self._call("tools/call", i + 4, {
+                "name": "kv_sintercard", "arguments": arguments,
+            })
+            self.assertEqual(
+                reply["result"]["content"][0]["text"], expected,
+                arguments)
+        # The sets are untouched by the read.
+        still_there = self._call("tools/call", 20, {
+            "name": "kv_scard", "arguments": {"key": "a"},
+        })
+        self.assertEqual(still_there["result"]["content"][0]["text"], "4")
+
+    def test_tools_call_sintercard_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_sintercard", "arguments": {}},
+            {"name": "kv_sintercard", "arguments": {"keys": []}},
+            {"name": "kv_sintercard", "arguments": {"keys": "a"}},
+            {"name": "kv_sintercard",
+             "arguments": {"keys": ["a", 1]}},
+            {"name": "kv_sintercard",
+             "arguments": {"keys": ["a"] * 1001}},
+            {"name": "kv_sintercard",
+             "arguments": {"keys": ["a"], "limit": -1}},
+            {"name": "kv_sintercard",
+             "arguments": {"keys": ["a"], "limit": "1"}},
+            {"name": "kv_sintercard",
+             "arguments": {"keys": ["a"], "limit": True}},
+            {"name": "kv_sintercard",
+             "arguments": {"keys": ["a"], "limit": 1.5}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_sintercard_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "s", "members": ["a"]},
+        })
+        # WRONGTYPE on a string key first or later — and even
+        # after a missing key, which counts as empty but does
+        # not skip the type check of the rest.
+        for i, call in enumerate([
+            {"name": "kv_sintercard",
+             "arguments": {"keys": ["plain", "s"]}},
+            {"name": "kv_sintercard",
+             "arguments": {"keys": ["s", "plain"]}},
+            {"name": "kv_sintercard",
+             "arguments": {"keys": ["ghost", "plain"]}},
+        ]):
+            reply = self._call("tools/call", i + 3, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32000, call)
+
+    def test_tools_call_sintercard_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_sadd", "key": "s",
+                 "members": ["a", "b", "c"]},
+                {"op": "kv_sadd", "key": "t",
+                 "members": ["b", "c", "d"]},
+                {"op": "kv_sintercard", "keys": ["s", "t"]},
+                {"op": "kv_sintercard", "keys": ["s", "t"],
+                 "limit": 1},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["results"][2]["result"], 2)
+        self.assertEqual(summary["results"][3]["result"], 1)
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s2",
+                 "members": ["x", "y", "z"]},
+                {"op": "kv_sadd", "key": "t2",
+                 "members": ["y", "z", "w"]},
+                {"op": "kv_sintercard", "keys": ["s2", "t2"]},
+                {"op": "kv_sintercard", "keys": ["s2", "ghost"]},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["results"][2]["result"], 2)
+        self.assertEqual(summary["results"][3]["result"], 0)
+        # A bad SINTERCARD fails an atomic batch up front,
+        # before anything runs.
+        bad = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s3", "members": ["a"]},
+                {"op": "kv_sintercard", "keys": ["s3"],
+                 "limit": -1},
+            ]},
+        })
+        self.assertIn("error", bad)
+        self.assertEqual(bad["error"]["code"], -32602)
+        untouched = self._call("tools/call", 4, {
+            "name": "kv_exists", "arguments": {"key": "s3"},
+        })
+        self.assertEqual(untouched["result"]["content"][0]["text"], "0")
+
     def test_resources_read_key_string_returns_value_and_type(self):
         self._call("tools/call", 1, {
             "name": "kv_set", "arguments": {"key": "hello", "value": "world"},
@@ -24232,25 +24422,34 @@ class McpTests(unittest.TestCase):
             )
 
     def test_prompts_cleanup_plan_same_result_at_any_batch_size(self):
-        # TTLs sit mid-bucket and mid-rendering-unit, so a second of
-        # drift between runs cannot reclassify or reword a key.
+        # TTLs sit mid-bucket and mid-rendering-unit, so drift
+        # between runs cannot reclassify or reword a key: every
+        # TTL is 30s past a whole minute (the rendering floors
+        # to minutes under a day) and the keep TTLs are also
+        # 30m past a whole hour (the rendering floors to hours
+        # over a day), so even half a minute of drift between
+        # the baseline and a later batch size changes nothing.
+        # The old steps (10s / 1000s) put some TTLs exactly on
+        # a minute boundary, so those keys reworded themselves
+        # ("expires in 32m" -> "31m") whenever a run took a
+        # few seconds, and the test failed on unmodified HEAD.
         for i in range(30):
             self._call("tools/call", 1, {
                 "name": "kv_set",
                 "arguments": {"key": "safe:%03d" % i, "value": "v",
-                              "ex": 1900 + i * 10},
+                              "ex": 1830 + i * 60},
             })
         for i in range(30):
             self._call("tools/call", 1, {
                 "name": "kv_set",
                 "arguments": {"key": "soon:%03d" % i, "value": "v",
-                              "ex": 40000 + i * 1000},
+                              "ex": 39630 + i * 1020},
             })
         for i in range(30):
             self._call("tools/call", 1, {
                 "name": "kv_set",
                 "arguments": {"key": "keep:%03d" % i, "value": "v",
-                              "ex": 200000 + i * 1000},
+                              "ex": 199800 + i * 7200},
             })
         for i in range(30):
             self._call("tools/call", 1, {
@@ -35835,6 +36034,183 @@ class LiveCinderSunionTests(unittest.TestCase):
         )
         self.assertIn(
             "op 7: kv_sunion is a read, not a write",
+            text.split("Not audited (")[1].split("\n\n")[0],
+        )
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderSintercardTests(unittest.TestCase):
+    """kv_sintercard against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the command itself on cinder 0.107.0: SINTERCARD answers
+    the cardinality of the intersection without returning the
+    members, a missing key counts as an empty set so one
+    missing input makes the answer 0, WRONGTYPE on a non-set
+    input even after a missing key, and LIMIT stops counting
+    at the limit with 0 meaning no limit. Runs on scratch
+    port 7789 with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7789
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"), "cinder-mcp-live-sintercard-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_sintercard(self):
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sc:a",
+                                   "members": ["x", "y", "z", "w"]}),
+            4)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sc:b",
+                                   "members": ["y", "z", "w", "v"]}),
+            4)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "sc:c",
+                                   "members": ["z", "w", "u"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sintercard",
+                       {"keys": ["sc:a", "sc:b"]}), 3)
+        self.assertEqual(
+            self._tool("kv_sintercard",
+                       {"keys": ["sc:a", "sc:b", "sc:c"]}), 2)
+        self.assertEqual(
+            self._tool("kv_sintercard", {"keys": ["sc:a"]}), 4)
+        self.assertEqual(
+            self._tool("kv_sintercard",
+                       {"keys": ["sc:a", "sc:a"]}), 4)
+        # A missing key counts as an empty set on either side.
+        self.assertEqual(
+            self._tool("kv_sintercard",
+                       {"keys": ["sc:a", "sc:ghost"]}), 0)
+        self.assertEqual(
+            self._tool("kv_sintercard",
+                       {"keys": ["sc:ghost", "sc:a"]}), 0)
+        # LIMIT stops counting at the limit; 0 is no limit.
+        self.assertEqual(
+            self._tool("kv_sintercard",
+                       {"keys": ["sc:a", "sc:b"], "limit": 1}), 1)
+        self.assertEqual(
+            self._tool("kv_sintercard",
+                       {"keys": ["sc:a", "sc:b"], "limit": 0}), 3)
+        self.assertEqual(
+            self._tool("kv_sintercard",
+                       {"keys": ["sc:a", "sc:b"], "limit": 99}), 3)
+        # WRONGTYPE on a string key first, later, or after a
+        # missing key.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "sc:plain", "value": "v"}),
+            "OK")
+        for keys in (["sc:plain", "sc:a"], ["sc:a", "sc:plain"],
+                     ["sc:ghost", "sc:plain"]):
+            reply = self._call("tools/call", 9, {
+                "name": "kv_sintercard",
+                "arguments": {"keys": keys}})
+            self.assertIn("error", reply, keys)
+            self.assertEqual(reply["error"]["code"], -32000, keys)
+        # The sets are untouched by the read.
+        self.assertEqual(
+            self._tool("kv_scard", {"key": "sc:a"}), 4)
+
+    def test_live_sintercard_in_plain_and_atomic_batch(self):
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_sadd", "key": "sc:s",
+             "members": ["a", "b", "c"]},
+            {"op": "kv_sadd", "key": "sc:t",
+             "members": ["b", "c", "d"]},
+            {"op": "kv_sintercard", "keys": ["sc:s", "sc:t"]},
+            {"op": "kv_sintercard", "keys": ["sc:s", "sc:t"],
+             "limit": 1},
+        ]})
+        self.assertEqual(plain["ok"], 4)
+        self.assertEqual(plain["results"][2]["result"], 2)
+        self.assertEqual(plain["results"][3]["result"], 1)
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sadd", "key": "sc:s2",
+             "members": ["x", "y", "z"]},
+            {"op": "kv_sadd", "key": "sc:t2",
+             "members": ["y", "z", "w"]},
+            {"op": "kv_sintercard", "keys": ["sc:s2", "sc:t2"]},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(atomic["results"][2]["result"], 2)
+
+    def test_live_sintercard_write_safety_read_verdict(self):
+        """kv_sintercard is a read, so the write-safety audit
+        reports it as one instead of auditing it as a write."""
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "wc:a",
+                                   "members": ["a", "b"]}), 2)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "wc:b",
+                                   "members": ["b", "c"]}), 2)
+        plan = [{"op": "kv_sintercard",
+                 "keys": ["wc:a", "wc:b"], "limit": 1}]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 1 op(s), 0 audited, 1 not audited.",
+                      text)
+        self.assertIn(
+            "op 0: kv_sintercard is a read, not a write",
             text.split("Not audited (")[1].split("\n\n")[0],
         )
 

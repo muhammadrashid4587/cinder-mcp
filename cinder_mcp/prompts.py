@@ -190,7 +190,7 @@ WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
                          "kv_lindex", "kv_llen", "kv_lrange", "kv_sscan",
                          "kv_scard", "kv_sismember", "kv_smembers",
                          "kv_object", "kv_smismember", "kv_srandmember",
-                         "kv_sdiff", "kv_sinter", "kv_sunion",
+                         "kv_sdiff", "kv_sinter", "kv_sintercard", "kv_sunion",
                          "kv_xrange", "kv_xrevrange", "kv_xlen", "kv_xread",
                          "kv_xpending", "kv_xinfo_stream", "kv_xinfo_groups",
                          "kv_xinfo_consumers")
