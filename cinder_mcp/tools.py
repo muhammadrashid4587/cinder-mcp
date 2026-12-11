@@ -1794,6 +1794,34 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_lpos",
+        "description": "Indexes of the elements of a list equal to an element: LPOS key element [RANK rank] [COUNT count] [MAXLEN len]. Without count, returns the index of the rank-th match (rank defaults to 1 from the head; a negative rank counts from the tail, so -1 is the last match), or null when the key does not exist or nothing matches. With count (0 to 1000), returns up to that many indexes starting at the rank-th match, in search order (a negative rank descends); count 0 means every match from there on, at most 1000 indexes per call, and a missing key or no match answers an empty list. maxlen limits how many elements are examined from the search end (0, the default, examines the whole list). A rank of 0, a negative count, or a negative maxlen fails as invalid params, as cinder 0.116.0 answers. A read: the list is untouched.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "element": {"type": "string"},
+                "rank": {"type": "integer"},
+                "count": {"type": "integer"},
+                "maxlen": {"type": "integer"},
+            },
+            "required": ["key", "element"],
+        },
+    },
+    {
+        "name": "kv_lrem",
+        "description": "Remove elements of a list equal to an element: LREM key count element. A positive count removes up to that many matches from the head, a negative count up to that many from the tail, and a count of 0 removes every match. Returns how many were removed; 0 when the key does not exist or nothing matches. Removing the last element deletes the key, as in Redis; a partial removal keeps the TTL.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "count": {"type": "integer"},
+                "element": {"type": "string"},
+            },
+            "required": ["key", "count", "element"],
+        },
+    },
+    {
         "name": "kv_lmove",
         "description": "Move one element between lists: LMOVE source destination LEFT|RIGHT LEFT|RIGHT. Takes `source` and `destination` as key names and `from` / `to` as \"left\" or \"right\". Removes the element from one end of the source and puts it at one end of the destination, creating the destination when it does not exist, and returns the moved element. Returns null when the source does not exist or is empty; moving the last element out deletes the source key, as in Redis. When source and destination are the same key the element is rotated within the list.",
         "inputSchema": {
@@ -2084,7 +2112,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_blmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax or kv_blmove in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax or kv_blmove in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2246,7 +2274,8 @@ BATCHABLE_TOOLS = {
     "kv_lpush", "kv_rpush", "kv_lrange", "kv_llen", "kv_lpop", "kv_rpop",
     "kv_lmpop", "kv_blmpop", "kv_blpop", "kv_brpop",
     "kv_lindex", "kv_lset", "kv_linsert",
-    "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove", "kv_blmove",
+    "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lpos", "kv_lrem",
+    "kv_lmove", "kv_blmove",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard", "kv_srem", "kv_sismember",
     "kv_object", "kv_smismember", "kv_srandmember", "kv_spop",
@@ -2381,7 +2410,8 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_lpush", "kv_rpush", "kv_lrange", "kv_llen", "kv_lpop", "kv_rpop",
     "kv_lmpop", "kv_blmpop", "kv_blpop", "kv_brpop",
     "kv_lindex", "kv_lset", "kv_linsert",
-    "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove", "kv_blmove",
+    "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lpos", "kv_lrem",
+    "kv_lmove", "kv_blmove",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard", "kv_srem",
     "kv_sismember", "kv_object", "kv_smismember", "kv_srandmember",
@@ -2550,6 +2580,23 @@ def _call_batch_atomic(client, ops, watch=None):
                               "narrow the range" % MAX_LRANGE_ELEMENTS})
                 continue
             value = members
+        elif op_name == "kv_lpos":
+            # LPOS with COUNT came back as a raw index list inside
+            # the transaction; a wider answer than the cap is
+            # recorded as this op's error, in place, like an
+            # EXEC-time failure — the rest still run. Without
+            # COUNT the reply is one index or null.
+            if isinstance(reply, list):
+                if len(reply) > MAX_LPOS_INDEXES:
+                    results.append(
+                        {"op": op_name, "ok": False,
+                         "error": "kv_lpos returns at most %d "
+                                  "indexes; narrow the count or "
+                                  "maxlen" % MAX_LPOS_INDEXES})
+                    continue
+                value = list(reply)
+            else:
+                value = reply
         elif op_name == "kv_smembers":
             # SMEMBERS came back as a flat list inside the
             # transaction; a set wider than the cap is recorded as
@@ -3716,6 +3763,19 @@ def _op_argv(name, args):
     if name == "kv_ltrim":
         key, start, stop = _ltrim_args(args)
         return ["LTRIM", key, start, stop]
+    if name == "kv_lpos":
+        key, element, rank, count, maxlen = _lpos_args(args)
+        cmd = ["LPOS", key, element]
+        if rank is not None:
+            cmd += ["RANK", rank]
+        if count is not None:
+            cmd += ["COUNT", count]
+        if maxlen is not None:
+            cmd += ["MAXLEN", maxlen]
+        return cmd
+    if name == "kv_lrem":
+        key, count, element = _lrem_args(args)
+        return ["LREM", key, count, element]
     if name == "kv_lmove":
         source, destination, from_side, to_side = _lmove_args(args)
         return ["LMOVE", source, destination, from_side, to_side]
@@ -7944,6 +8004,90 @@ def _ltrim_args(args):
     return key, start, stop
 
 
+# The most indexes one kv_lpos count call returns: count is
+# capped, and a count of 0 (every match) fails instead of
+# dumping more than this many indexes into one tool result,
+# like kv_lrange's cap.
+MAX_LPOS_INDEXES = 1000
+
+
+def _lpos_args(args):
+    """Validate a kv_lpos call: (key, element, rank, count,
+    maxlen). element must be a string. rank, when given, is a
+    non-zero integer (negative counts matches from the tail);
+    count, when given, is an integer between 0 and
+    MAX_LPOS_INDEXES (0 means every match from the rank-th
+    one on); maxlen, when given, is a non-negative integer
+    (0 examines the whole list). Bad values fail here as
+    invalid params instead of as the server errors cinder
+    0.116.0 answers for them."""
+    key = _require(args, "key")
+    element = _require(args, "element")
+    if not isinstance(element, str):
+        raise ValueError("kv_lpos element must be a string")
+    rank = args.get("rank")
+    if rank is not None:
+        if isinstance(rank, bool) or not isinstance(rank, int):
+            raise ValueError("kv_lpos rank must be an integer")
+        if rank == 0:
+            raise ValueError("kv_lpos rank must not be 0")
+    count = args.get("count")
+    if count is not None:
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise ValueError("kv_lpos count must be an integer")
+        if count < 0 or count > MAX_LPOS_INDEXES:
+            raise ValueError(
+                "kv_lpos count must be between 0 and %d"
+                % MAX_LPOS_INDEXES
+            )
+    maxlen = args.get("maxlen")
+    if maxlen is not None:
+        if isinstance(maxlen, bool) or not isinstance(maxlen, int):
+            raise ValueError("kv_lpos maxlen must be an integer")
+        if maxlen < 0:
+            raise ValueError("kv_lpos maxlen must not be negative")
+    return key, element, rank, count, maxlen
+
+
+def _call_lpos(client, args):
+    """kv_lpos: the index of the rank-th match, or, with count,
+    the list of indexes from there on in search order. A bare
+    call returns one index, or null for a missing key or no
+    match; a count call returns a list, empty for a missing
+    key or no match, as cinder 0.116.0 answers. A count of 0
+    asks for every match, so an answer wider than
+    MAX_LPOS_INDEXES fails instead of dumping a huge list
+    into one tool result. A read: the list is untouched, so
+    the audit treats it as a read op."""
+    _key, _element, _rank, count, _maxlen = _lpos_args(args)
+    reply = client.command(*_op_argv("kv_lpos", args))
+    if count is None:
+        return reply
+    indexes = list(reply or [])
+    if len(indexes) > MAX_LPOS_INDEXES:
+        raise ValueError(
+            "kv_lpos returns at most %d indexes; narrow the "
+            "count or maxlen" % MAX_LPOS_INDEXES
+        )
+    return indexes
+
+
+def _lrem_args(args):
+    """Validate a kv_lrem call: (key, count, element). count is
+    a required integer — positive removes from the head,
+    negative from the tail, 0 removes every match — and
+    element must be a string. Bad types fail here as invalid
+    params instead of sending a half-formed LREM."""
+    key = _require(args, "key")
+    count = _require(args, "count")
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise ValueError("kv_lrem count must be an integer")
+    element = _require(args, "element")
+    if not isinstance(element, str):
+        raise ValueError("kv_lrem element must be a string")
+    return key, count, element
+
+
 def _lmove_args(args, name="kv_lmove"):
     """Validate a kv_lmove / kv_blmove call: (source,
     destination, from, to). `from` and `to` are "left" or
@@ -8241,6 +8385,8 @@ def _call_single(client, name, args):
         return _call_spop(client, args)
     if name in ("kv_lpop", "kv_rpop"):
         return _call_lpop(client, args, name)
+    if name == "kv_lpos":
+        return _call_lpos(client, args)
     if name == "kv_sdiff":
         return _call_sdiff(client, args)
     if name == "kv_sdiffstore":

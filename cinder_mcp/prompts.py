@@ -164,7 +164,8 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
-    "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove", "kv_blmove",
+    "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lrem", "kv_lmove",
+    "kv_blmove",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_xadd", "kv_xreadgroup", "kv_xgroup_create", "kv_xack",
     "kv_xclaim", "kv_xdel", "kv_xautoclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
@@ -189,7 +190,7 @@ WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
                          "kv_geodist", "kv_geopos", "kv_geohash",
                          "kv_geosearch", "kv_georadius_ro",
                          "kv_georadiusbymember_ro",
-                         "kv_lindex", "kv_llen", "kv_lrange", "kv_sscan",
+                         "kv_lindex", "kv_llen", "kv_lrange", "kv_lpos", "kv_sscan",
                          "kv_scard", "kv_sismember", "kv_smembers",
                          "kv_object", "kv_smismember", "kv_srandmember",
                          "kv_sdiff", "kv_sinter", "kv_sintercard", "kv_sunion",
@@ -1581,6 +1582,28 @@ def _ltrim_audit_args(op):
             "kv_ltrim stop is not an integer: %r" % (stop,)
         )
     return start, stop
+
+
+def _lrem_audit_args(op):
+    """The count and element for a kv_lrem op in a write plan,
+    validated like the tool's own arguments: count must be an
+    integer (positive from the head, negative from the tail,
+    0 every match) and element a string. Anything else raises
+    ValueError, so the caller reports the op as not audited
+    instead of guessing."""
+    count = op.get("count")
+    if count is None:
+        raise ValueError("kv_lrem is missing count: %r" % (op,))
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise ValueError(
+            "kv_lrem count is not an integer: %r" % (count,)
+        )
+    element = op.get("element")
+    if not isinstance(element, str):
+        raise ValueError(
+            "kv_lrem element must be a string: %r" % (element,)
+        )
+    return count, element
 
 
 def _lmove_audit_args(op, name="kv_lmove"):
@@ -5860,6 +5883,14 @@ def _audit_write_op(client, op):
             return "safe", (
                 "kv_ltrim %r — no-op, the key does not exist" % key
             )
+        if name == "kv_lrem":
+            # LREM on a missing key answers 0 and changes
+            # nothing, as in Redis — but the arguments still
+            # have to parse.
+            _lrem_audit_args(op)
+            return "safe", (
+                "kv_lrem %r — no-op, the key does not exist" % key
+            )
         if name == "kv_xtrim":
             # XTRIM on a missing key answers 0 and changes
             # nothing, as in Redis.
@@ -7019,6 +7050,52 @@ def _audit_write_op(client, op):
         return "safe", (
             "kv_ltrim %r — trims a list of %s that %s to %d elements"
             % (key, size, ttl_text, kept)
+        )
+    if name == "kv_lrem":
+        # LREM removes the matches it finds: how many go is
+        # bounded by the count's size (0 takes every match),
+        # and taking every element deletes the key outright.
+        # The match count comes from LPOS COUNT 0, so even a
+        # list wider than the audit's read bound is counted
+        # exactly without reading it.
+        count, element = _lrem_audit_args(op)
+        if kind != "list":
+            return "risky", (
+                "kv_lrem %r — would fail with WRONGTYPE: the key "
+                "is a %s of %s" % (key, kind, size)
+            )
+        matches = len(
+            client.command("LPOS", key, element, "COUNT", 0) or [])
+        if matches == 0:
+            return "safe", (
+                "kv_lrem %r — no-op, the element is not in the "
+                "list" % key
+            )
+        removed = matches if count == 0 else min(abs(count), matches)
+        if removed >= size_value:
+            # Removing every element deletes the key outright.
+            flags = []
+            if ttl == -1:
+                flags.append(
+                    "removes every element, deleting a list that "
+                    "never expires"
+                )
+            if large:
+                flags.append(
+                    "removes every element of a large list (%s)"
+                    % size
+                )
+            if flags:
+                return "risky", "kv_lrem %r — %s" % (
+                    key, "; ".join(flags))
+            return "caution", (
+                "kv_lrem %r — removes every element of a list "
+                "of %s that %s, deleting the key"
+                % (key, size, ttl_text)
+            )
+        return "caution", (
+            "kv_lrem %r — removes %d of %d elements"
+            % (key, removed, size_value)
         )
     if name == "kv_xtrim":
         _key, maxlen, minid, _approximate, ref = _xtrim_args(op)

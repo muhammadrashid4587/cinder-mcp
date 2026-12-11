@@ -1778,6 +1778,116 @@ class FakeCinder(threading.Thread):
                 self.store[args[0]] = (
                     value[start:stop + 1], self.store[args[0]][1])
             return "+OK\r\n"
+        elif name == "LPOS" and len(args) >= 2:
+            # LPOS key element [RANK rank] [COUNT count]
+            # [MAXLEN len]: the index of the rank-th match
+            # (rank 1 from the head, -1 from the tail), nil
+            # for a missing key or no match; with COUNT an
+            # array of up to count indexes from the rank-th
+            # match in search order (COUNT 0 = every match,
+            # a missing key or no match an empty array).
+            # MAXLEN examines only that many elements from
+            # the search end (0 = the whole list). Bad
+            # options error before the key is looked at, as
+            # in real cinder 0.116.0.
+            rank, count, maxlen = 1, None, 0
+            rest = args[2:]
+            if len(rest) % 2:
+                return "-ERR syntax error\r\n"
+            for i in range(0, len(rest), 2):
+                opt = rest[i].upper()
+                if opt not in ("RANK", "COUNT", "MAXLEN"):
+                    return "-ERR syntax error\r\n"
+                try:
+                    value = int(rest[i + 1])
+                except ValueError:
+                    return ("-ERR value is not an integer or out "
+                            "of range\r\n")
+                if opt == "RANK":
+                    rank = value
+                elif opt == "COUNT":
+                    count = value
+                else:
+                    maxlen = value
+            if rank == 0:
+                return ("-ERR RANK can't be zero: use 1 to start "
+                        "from the first match, 2 from the second "
+                        "..., or use negative ranks to start "
+                        "from the end of the list\r\n")
+            if count is not None and count < 0:
+                return "-ERR COUNT can't be negative\r\n"
+            if maxlen < 0:
+                return "-ERR MAXLEN can't be negative\r\n"
+            value = self._get(args[0])
+            if value is None:
+                if count is None:
+                    return self._bulk(None)
+                return "*0\r\n"
+            if not isinstance(value, list):
+                return ("-WRONGTYPE Operation against a key holding "
+                        "the wrong kind of value\r\n")
+            n = len(value)
+            examined = n if maxlen == 0 else min(maxlen, n)
+            if rank > 0:
+                window = range(examined)
+            else:
+                window = range(n - 1, n - 1 - examined, -1)
+            matches = [i for i in window if value[i] == args[1]]
+            start = rank - 1 if rank > 0 else -rank - 1
+            found = matches[start:]
+            if count is not None and count:
+                found = found[:count]
+            if count is None:
+                if not found:
+                    return self._bulk(None)
+                return ":%d\r\n" % found[0]
+            out = "*%d\r\n" % len(found)
+            for index in found:
+                out += ":%d\r\n" % index
+            return out
+        elif name == "LREM" and len(args) == 3:
+            # LREM key count element: remove up to count
+            # matches from the head, up to -count from the
+            # tail, every match for 0, answering how many
+            # were removed, as in real cinder 0.116.0. A
+            # non-integer count errors before the key is
+            # looked at; removing the last element deletes
+            # the key, a partial removal keeps the TTL.
+            try:
+                count = int(args[1])
+            except ValueError:
+                return ("-ERR value is not an integer or out "
+                        "of range\r\n")
+            value = self._get(args[0])
+            if value is None:
+                return ":0\r\n"
+            if not isinstance(value, list):
+                return ("-WRONGTYPE Operation against a key holding "
+                        "the wrong kind of value\r\n")
+            if count == 0:
+                kept = [e for e in value if e != args[2]]
+            elif count > 0:
+                kept, left = [], count
+                for element in value:
+                    if element == args[2] and left:
+                        left -= 1
+                    else:
+                        kept.append(element)
+            else:
+                kept, left = [], -count
+                for element in reversed(value):
+                    if element == args[2] and left:
+                        left -= 1
+                    else:
+                        kept.append(element)
+                kept.reverse()
+            removed = len(value) - len(kept)
+            if not kept:
+                if removed:
+                    del self.store[args[0]]
+            else:
+                self.store[args[0]] = (kept, self.store[args[0]][1])
+            return ":%d\r\n" % removed
         elif name == "LMOVE" and len(args) == 4:
             if args[2].upper() not in ("LEFT", "RIGHT") \
                     or args[3].upper() not in ("LEFT", "RIGHT"):
@@ -6128,7 +6238,8 @@ class McpTests(unittest.TestCase):
                     "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
                     "kv_blpop", "kv_brpop",
                     "kv_lindex", "kv_lset", "kv_linsert",
-                    "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
+                    "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lpos", "kv_lrem",
+                    "kv_lmove",
                     "kv_blmove",
                     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
                     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard",
@@ -19247,6 +19358,198 @@ class McpTests(unittest.TestCase):
         self.assertEqual(atomic["ok"], 3)
         self.assertEqual(atomic["results"][1]["result"], ["p", "q"])
         self.assertIsNone(atomic["results"][2]["result"])
+
+    def test_tools_call_lpos_lrem(self):
+        def tool(name, arguments):
+            reply = self._call("tools/call", 1, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        self.assertEqual(
+            tool("kv_rpush", {"key": "q",
+                              "elements": ["a", "b", "a", "c",
+                                           "a", "b"]}), 6)
+        # Bare LPOS answers one index; rank counts matches
+        # from the head, a negative rank from the tail.
+        self.assertEqual(tool("kv_lpos", {"key": "q",
+                                          "element": "a"}), 0)
+        self.assertEqual(tool("kv_lpos", {"key": "q",
+                                          "element": "a",
+                                          "rank": 2}), 2)
+        self.assertEqual(tool("kv_lpos", {"key": "q",
+                                          "element": "a",
+                                          "rank": -1}), 4)
+        self.assertIsNone(tool("kv_lpos", {"key": "q",
+                                           "element": "z"}))
+        self.assertIsNone(tool("kv_lpos", {"key": "ghost",
+                                           "element": "a"}))
+        # COUNT answers indexes in search order; a negative
+        # rank descends, count 0 is every match, and a
+        # missing key or no match is an empty list.
+        self.assertEqual(tool("kv_lpos", {"key": "q",
+                                          "element": "a",
+                                          "count": 2}), [0, 2])
+        self.assertEqual(tool("kv_lpos", {"key": "q",
+                                          "element": "a",
+                                          "rank": -2,
+                                          "count": 2}), [2, 0])
+        self.assertEqual(tool("kv_lpos", {"key": "q",
+                                          "element": "a",
+                                          "count": 0}), [0, 2, 4])
+        self.assertEqual(tool("kv_lpos", {"key": "q",
+                                          "element": "z",
+                                          "count": 0}), [])
+        self.assertEqual(tool("kv_lpos", {"key": "ghost",
+                                          "element": "a",
+                                          "count": 3}), [])
+        # MAXLEN examines only that many from the search end.
+        self.assertIsNone(tool("kv_lpos", {"key": "q",
+                                           "element": "c",
+                                           "maxlen": 2}))
+        self.assertEqual(tool("kv_lpos", {"key": "q",
+                                          "element": "b",
+                                          "rank": -1,
+                                          "maxlen": 1}), 5)
+        # Bad arguments fail as invalid params.
+        for bad in ({"rank": 0}, {"rank": "2"}, {"count": -1},
+                    {"count": 1001}, {"count": True},
+                    {"maxlen": -1}, {"element": 3}):
+            arguments = {"key": "q", "element": "a"}
+            arguments.update(bad)
+            reply = self._call("tools/call", 2, {
+                "name": "kv_lpos", "arguments": arguments})
+            self.assertIn("error", reply, bad)
+        # WRONGTYPE on a string.
+        tool("kv_set", {"key": "plain", "value": "v"})
+        reply = self._call("tools/call", 2, {
+            "name": "kv_lpos",
+            "arguments": {"key": "plain", "element": "a"}})
+        self.assertIn("error", reply)
+        # LREM: positive from the head, negative from the
+        # tail, 0 every match; the answer is how many went.
+        self.assertEqual(tool("kv_lrem", {"key": "q", "count": 1,
+                                          "element": "a"}), 1)
+        self.assertEqual(tool("kv_lrange", {"key": "q"}),
+                         ["b", "a", "c", "a", "b"])
+        self.assertEqual(tool("kv_lrem", {"key": "q", "count": -1,
+                                          "element": "a"}), 1)
+        self.assertEqual(tool("kv_lrange", {"key": "q"}),
+                         ["b", "a", "c", "b"])
+        self.assertEqual(tool("kv_lrem", {"key": "q", "count": 0,
+                                          "element": "z"}), 0)
+        self.assertEqual(tool("kv_lrem", {"key": "ghost",
+                                          "count": 0,
+                                          "element": "a"}), 0)
+        # A partial removal keeps the TTL; removing the last
+        # elements deletes the key.
+        self.assertEqual(
+            tool("kv_pexpire", {"key": "q",
+                                "milliseconds": 100000}), 1)
+        self.assertEqual(tool("kv_lrem", {"key": "q", "count": 0,
+                                          "element": "b"}), 2)
+        self.assertGreater(tool("kv_pttl", {"key": "q"}), 0)
+        self.assertEqual(tool("kv_lrem", {"key": "q", "count": 5,
+                                          "element": "a"}), 1)
+        self.assertEqual(tool("kv_lrem", {"key": "q", "count": 5,
+                                          "element": "c"}), 1)
+        self.assertEqual(tool("kv_exists", {"key": "q"}), 0)
+        # Bad LREM arguments and WRONGTYPE.
+        for bad in ({"count": "1", "element": "a"},
+                    {"count": True, "element": "a"},
+                    {"count": 1, "element": 3},
+                    {"element": "a"}):
+            arguments = {"key": "q"}
+            arguments.update(bad)
+            reply = self._call("tools/call", 2, {
+                "name": "kv_lrem", "arguments": arguments})
+            self.assertIn("error", reply, bad)
+        reply = self._call("tools/call", 2, {
+            "name": "kv_lrem",
+            "arguments": {"key": "plain", "count": 1,
+                          "element": "a"}})
+        self.assertIn("error", reply)
+        # Plain and atomic batches carry both tools.
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_rpush", "key": "q2",
+             "elements": ["x", "y", "x"]},
+            {"op": "kv_lpos", "key": "q2", "element": "x",
+             "count": 0},
+            {"op": "kv_lrem", "key": "q2", "count": -1,
+             "element": "x"},
+        ]})
+        self.assertEqual(plain["ok"], 3)
+        self.assertEqual(plain["results"][1]["result"], [0, 2])
+        self.assertEqual(plain["results"][2]["result"], 1)
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_lpos", "key": "q2", "element": "x"},
+            {"op": "kv_lrem", "key": "q2", "count": 0,
+             "element": "x"},
+            {"op": "kv_lpos", "key": "ghost", "element": "x",
+             "count": 0},
+        ]})
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(atomic["results"][0]["result"], 0)
+        self.assertEqual(atomic["results"][1]["result"], 1)
+        self.assertEqual(atomic["results"][2]["result"], [])
+
+    def test_write_safety_lpos_lrem_verdicts(self):
+        def tool(name, arguments):
+            reply = self._call("tools/call", 1, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        tool("kv_rpush", {"key": "ws:q",
+                          "elements": ["a", "b", "a"]})
+        tool("kv_rpush", {"key": "ws:all", "elements": ["x", "x"]})
+        tool("kv_set", {"key": "ws:plain", "value": "v"})
+        plan = [
+            {"op": "kv_lpos", "key": "ws:q", "element": "a"},
+            {"op": "kv_lrem", "key": "ws:q", "count": 1,
+             "element": "a"},
+            {"op": "kv_lrem", "key": "ws:all", "count": 0,
+             "element": "x"},
+            {"op": "kv_lrem", "key": "ws:q", "count": 0,
+             "element": "z"},
+            {"op": "kv_lrem", "key": "ws:ghost", "count": 1,
+             "element": "a"},
+            {"op": "kv_lrem", "key": "ws:plain", "count": 1,
+             "element": "a"},
+            {"op": "kv_lrem", "key": "ws:q", "count": "1",
+             "element": "a"},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 7 op(s), 5 audited, 2 not audited.",
+                      text)
+        self.assertIn("op 0: kv_lpos is a read, not a write",
+                      text)
+        self.assertIn(
+            "op 1: kv_lrem 'ws:q' — removes 1 of 3 elements",
+            text)
+        self.assertIn(
+            "op 2: kv_lrem 'ws:all' — removes every element, "
+            "deleting a list that never expires", text)
+        self.assertIn(
+            "op 3: kv_lrem 'ws:q' — no-op, the element is not "
+            "in the list", text)
+        self.assertIn(
+            "op 4: kv_lrem 'ws:ghost' — no-op, the key does "
+            "not exist", text)
+        self.assertIn(
+            "op 5: kv_lrem 'ws:plain' — would fail with "
+            "WRONGTYPE", text)
 
     def test_write_safety_lpop_rpop_count_verdicts(self):
         def tool(name, arguments):
@@ -40293,6 +40596,186 @@ class LiveCinderLpopRpopCountTests(unittest.TestCase):
             "op 2: kv_lpop 'lw:q' — no-op, a count of 0 pops "
             "nothing", text)
 
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderLposLremTests(unittest.TestCase):
+    """kv_lpos / kv_lrem against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the commands themselves on cinder 0.116.0: LPOS answers
+    the rank-th match (negative rank from the tail), COUNT
+    answers indexes in search order with an empty array for
+    a missing key, MAXLEN bounds the search, LREM removes
+    from the head, the tail, or everywhere, and removing
+    the last element deletes the key while a partial
+    removal keeps the TTL. Runs on scratch port 7797 with a
+    throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7797
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-lpos-lrem-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_lpos_lrem(self):
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "lp:q",
+                                    "elements": ["a", "b", "a",
+                                                 "c", "a",
+                                                 "b"]}), 6)
+        self.assertEqual(
+            self._tool("kv_lpos", {"key": "lp:q",
+                                   "element": "a"}), 0)
+        self.assertEqual(
+            self._tool("kv_lpos", {"key": "lp:q",
+                                   "element": "a",
+                                   "rank": -2, "count": 2}),
+            [2, 0])
+        self.assertEqual(
+            self._tool("kv_lpos", {"key": "lp:q",
+                                   "element": "a",
+                                   "count": 0}), [0, 2, 4])
+        self.assertIsNone(
+            self._tool("kv_lpos", {"key": "lp:ghost",
+                                   "element": "a"}))
+        self.assertEqual(
+            self._tool("kv_lpos", {"key": "lp:ghost",
+                                   "element": "a",
+                                   "count": 3}), [])
+        self.assertIsNone(
+            self._tool("kv_lpos", {"key": "lp:q",
+                                   "element": "c",
+                                   "maxlen": 2}))
+        # WRONGTYPE on a string, both tools.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "lp:plain",
+                                  "value": "v"}), "OK")
+        for name, arguments in (
+                ("kv_lpos", {"key": "lp:plain",
+                             "element": "a"}),
+                ("kv_lrem", {"key": "lp:plain", "count": 1,
+                             "element": "a"})):
+            reply = self._call("tools/call", 2, {
+                "name": name, "arguments": arguments})
+            self.assertIn("error", reply, name)
+        # LREM from the head, then the tail, keeping the TTL
+        # while elements remain.
+        self.assertEqual(
+            self._tool("kv_pexpire",
+                       {"key": "lp:q",
+                        "milliseconds": 100000}), 1)
+        self.assertEqual(
+            self._tool("kv_lrem", {"key": "lp:q", "count": 1,
+                                   "element": "a"}), 1)
+        self.assertEqual(
+            self._tool("kv_lrange", {"key": "lp:q"}),
+            ["b", "a", "c", "a", "b"])
+        self.assertGreater(
+            self._tool("kv_pttl", {"key": "lp:q"}), 0)
+        self.assertEqual(
+            self._tool("kv_lrem", {"key": "lp:q", "count": -1,
+                                   "element": "a"}), 1)
+        # Plain and atomic batches carry both tools; removing
+        # the last elements deletes the key.
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_lpos", "key": "lp:q", "element": "b",
+             "count": 0},
+        ]})
+        self.assertEqual(plain["results"][0]["result"], [0, 3])
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_lrem", "key": "lp:q", "count": 0,
+             "element": "b"},
+            {"op": "kv_lrem", "key": "lp:q", "count": 0,
+             "element": "a"},
+            {"op": "kv_lrem", "key": "lp:q", "count": 0,
+             "element": "c"},
+        ]})
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "lp:q"}), 0)
+
+    def test_live_lpos_lrem_write_safety_verdicts(self):
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "lw2:q",
+                                    "elements": ["a", "b",
+                                                 "a"]}), 3)
+        plan = [
+            {"op": "kv_lpos", "key": "lw2:q", "element": "a"},
+            {"op": "kv_lrem", "key": "lw2:q", "count": 1,
+             "element": "a"},
+            {"op": "kv_lrem", "key": "lw2:q", "count": 0,
+             "element": "z"},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 3 op(s), 2 audited, 1 not audited.",
+                      text)
+        self.assertIn("op 0: kv_lpos is a read, not a write",
+                      text)
+        self.assertIn(
+            "op 1: kv_lrem 'lw2:q' — removes 1 of 3 elements",
+            text)
+        self.assertIn(
+            "op 2: kv_lrem 'lw2:q' — no-op, the element is "
+            "not in the list", text)
 
 
 if __name__ == "__main__":
