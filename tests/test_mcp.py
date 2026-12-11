@@ -4,7 +4,7 @@ The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
-ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
+ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
 Keys in the fake store may also hold a list, set, dict, or sorted-set
@@ -4582,6 +4582,47 @@ class FakeCinder(threading.Thread):
                     matches = matches[:count]
             return "*%d\r\n" % len(matches) + "".join(
                 self._bulk(m) for m in matches)
+        elif name == "ZCOUNT" and len(args) == 3:
+            # ZCOUNT key min max (cinder 0.119.0): count members
+            # whose scores fall in the range, server-side, so no
+            # cap. Bounds parse before the key is looked up, as in
+            # real cinder: a bad bound is "value is not a valid
+            # float" even for a missing or wrong-type key. A
+            # missing key counts 0, as does an empty range
+            # (including min above max); a non-sorted-set key is
+            # WRONGTYPE.
+            def parse_bound(text):
+                excl = False
+                if text.startswith("("):
+                    excl = True
+                    text = text[1:]
+                if not text:
+                    return None
+                try:
+                    score = float(text)
+                except ValueError:
+                    return None
+                if score != score:
+                    return None
+                return score, excl
+
+            parsed_min = parse_bound(args[1])
+            parsed_max = parse_bound(args[2])
+            if parsed_min is None or parsed_max is None:
+                return "-ERR value is not a valid float\r\n"
+            value = self._get(args[0])
+            if value is None:
+                return ":0\r\n"
+            if not isinstance(value, ZSet):
+                return ("-WRONGTYPE Operation against a key holding the "
+                        "wrong kind of value\r\n")
+            lo, lo_excl = parsed_min
+            hi, hi_excl = parsed_max
+            count = sum(
+                1 for score in value.members.values()
+                if (score > lo if lo_excl else score >= lo)
+                and (score < hi if hi_excl else score <= hi))
+            return ":%d\r\n" % count
         elif name == "ZLEXCOUNT" and len(args) == 3:
             # Same bounds as ZRANGEBYLEX, but no REV and no LIMIT:
             # the count does not depend on order. A missing key
@@ -21882,8 +21923,8 @@ class McpTests(unittest.TestCase):
             "name": "kv_zlexcount", "arguments": {"key": "ghost"},
         })
         self.assertEqual(missing["result"]["content"][0]["text"], "0")
-        # Unlike kv_zcount, the count is server-side, so a range
-        # holding more than 1000 members still counts honestly.
+        # The count is server-side, so a range holding more than
+        # 1000 members still counts honestly.
         self._call("tools/call", 9, {
             "name": "kv_zadd",
             "arguments": {"key": "big",
@@ -21968,26 +22009,32 @@ class McpTests(unittest.TestCase):
         self.assertEqual(summary["results"][1]["result"], 2)
         self.assertEqual(summary["results"][2]["result"], 1)
 
-    def test_tools_call_zcount_rejects_too_wide_a_range(self):
+    def test_tools_call_zcount_counts_wide_range(self):
         self._call("tools/call", 1, {
             "name": "kv_zadd",
             "arguments": {"key": "big",
                           "members": {"m%04d" % i: i
                                       for i in range(1001)}},
         })
-        # No bounds over 1001 members fails instead of returning a
-        # truncated count.
+        # Native ZCOUNT counts server-side (cinder 0.119.0), so a
+        # range wider than the old 1000-member fetch-and-count cap
+        # counts honestly instead of failing.
         reply = self._call("tools/call", 2, {
             "name": "kv_zcount", "arguments": {"key": "big"},
         })
-        self.assertIn("error", reply)
-        self.assertEqual(reply["error"]["code"], -32602)
-        # A range holding exactly the cap counts fine.
+        self.assertEqual(reply["result"]["content"][0]["text"], "1001")
         capped = self._call("tools/call", 3, {
             "name": "kv_zcount",
             "arguments": {"key": "big", "min": 0, "max": 999},
         })
         self.assertEqual(capped["result"]["content"][0]["text"], "1000")
+        # A min above the max is an empty range, not an error.
+        reversed_bounds = self._call("tools/call", 4, {
+            "name": "kv_zcount",
+            "arguments": {"key": "big", "min": 10, "max": 0},
+        })
+        self.assertEqual(
+            reversed_bounds["result"]["content"][0]["text"], "0")
 
     def test_tools_call_zcount_zrevrank_wrong_type_errors(self):
         self._call("tools/call", 1, {
@@ -22040,8 +22087,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(summary["results"][1]["result"], 2)
         self.assertEqual(summary["results"][2]["result"], 1)
         self.assertIsNone(summary["results"][3]["result"])
-        # A too-wide count inside an atomic batch is recorded as
-        # that op's error in place, while the rest still run.
+        # A wide count inside an atomic batch counts honestly too:
+        # native ZCOUNT has no member cap.
         wide = self._call("tools/call", 3, {
             "name": "kv_batch",
             "arguments": {"atomic": True, "ops": [
@@ -22055,13 +22102,46 @@ class McpTests(unittest.TestCase):
         })
         summary = json.loads(wide["result"]["content"][0]["text"])
         self.assertTrue(summary["atomic"])
-        self.assertEqual(summary["ok"], 3)
-        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["failed"], 0)
         self.assertEqual(summary["results"][0]["result"], 1001)
-        self.assertFalse(summary["results"][1]["ok"])
-        self.assertIn("1000", summary["results"][1]["error"])
+        self.assertEqual(summary["results"][1]["result"], 1001)
         self.assertEqual(summary["results"][2]["result"], 1001)
         self.assertEqual(summary["results"][3]["result"], 0)
+
+    def test_tools_call_zcount_uses_native_zcount_command(self):
+        # kv_zcount used to fetch the range with ZRANGEBYSCORE and
+        # count it, capped at 1000 members; cinder 0.119.0 ships a
+        # native ZCOUNT, so the tool now sends one ZCOUNT —
+        # standalone and inside an atomic batch — and the fake's
+        # command log proves it.
+        self._call("tools/call", 1, {
+            "name": "kv_zadd",
+            "arguments": {"key": "z",
+                          "members": {"a": 1, "b": 2, "c": 3}},
+        })
+        self.fake.commands.clear()
+        counted = self._call("tools/call", 2, {
+            "name": "kv_zcount",
+            "arguments": {"key": "z", "min": "(1", "max": 3},
+        })
+        self.assertEqual(counted["result"]["content"][0]["text"], "2")
+        self.assertEqual(self.fake.commands, ["ZCOUNT"])
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_zcount", "key": "z"},
+                {"op": "kv_zcount", "key": "ghost"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][0]["result"], 3)
+        self.assertEqual(summary["results"][1]["result"], 0)
+        self.assertEqual(self.fake.commands,
+                         ["MULTI", "ZCOUNT", "ZCOUNT", "EXEC"])
 
     def test_tools_call_zrevrank_uses_native_zrevrank_command(self):
         # kv_zrevrank used to send ZRANK + ZCARD and combine them;
@@ -32916,7 +32996,7 @@ class LiveCinderMigrationTests(unittest.TestCase):
         exclusive bounds, open ends, a missing key and an empty
         range count 0, a finite min above the max counts 0, and a
         non-sorted-set key is WRONGTYPE. The count is honest past
-        1000 members, unlike kv_zcount's fetch-and-count."""
+        1000 members."""
         self.assertEqual(
             self._tool("kv_zadd", {"key": "lex:count",
                                    "members": {"banana": 99, "apple": 1,

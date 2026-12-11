@@ -1049,7 +1049,7 @@ TOOLS = [
     },
     {
         "name": "kv_zlexcount",
-        "description": "The number of members of a sorted set whose names fall in a lex range: ZLEXCOUNT key min max. `min` and `max` default to \"-\" and \"+\"; pass \"[a\" for an inclusive bound, \"(a\" for an exclusive one, \"-\" for no lower bound and \"+\" for no upper bound — a bare member name is a syntax error in cinder, as is the wrong infinity on a side. There is no REV and no LIMIT: the count does not depend on order, and cinder counts server-side, so unlike kv_zcount there is no 1000-member cap and a range holding any number of members counts honestly. Returns 0 when the key does not exist or the range is empty, including a finite min above the max.",
+        "description": "The number of members of a sorted set whose names fall in a lex range: ZLEXCOUNT key min max. `min` and `max` default to \"-\" and \"+\"; pass \"[a\" for an inclusive bound, \"(a\" for an exclusive one, \"-\" for no lower bound and \"+\" for no upper bound — a bare member name is a syntax error in cinder, as is the wrong infinity on a side. There is no REV and no LIMIT: the count does not depend on order, and cinder counts server-side, so there is no member cap and a range holding any number of members counts honestly. Returns 0 when the key does not exist or the range is empty, including a finite min above the max.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1062,7 +1062,7 @@ TOOLS = [
     },
     {
         "name": "kv_zcount",
-        "description": "The number of members of a sorted set whose scores fall in a range: cinder has no ZCOUNT, so this counts by fetching the range with ZRANGEBYSCORE key min max and counting the members it returns. `min` and `max` default to -inf and +inf; pass a number or a string like \"5\", \"(5\" for an exclusive bound, \"-inf\" or \"+inf\". At most 1000 members per call, so a range holding more than that fails instead of returning a silently truncated count — narrow the range for a larger set.",
+        "description": "The number of members of a sorted set whose scores fall in a range: ZCOUNT key min max (cinder 0.119.0). `min` and `max` default to -inf and +inf; pass a number or a string like \"5\", \"(5\" for an exclusive bound, \"-inf\" or \"+inf\". Cinder counts server-side, so there is no member cap and a range holding any number of members counts honestly. Returns 0 when the key does not exist or the range is empty, including a min above the max.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2681,19 +2681,6 @@ def _call_batch_atomic(client, ops, watch=None):
                               % MAX_ZRANGE_MEMBERS})
                 continue
             value = members
-        elif op_name == "kv_zcount":
-            # ZRANGEBYSCORE came back as a flat list inside the
-            # transaction; the count is its length. A range wider
-            # than the cap is recorded as this op's error, in place,
-            # like an EXEC-time failure — the rest still run.
-            count = len(reply or [])
-            if count > MAX_ZRANGE_MEMBERS:
-                results.append(
-                    {"op": op_name, "ok": False,
-                     "error": "kv_zcount counts at most %d members; "
-                              "narrow the range" % MAX_ZRANGE_MEMBERS})
-                continue
-            value = count
         elif op_name == "kv_xrange":
             # XRANGE came back as [[id, [field, value, ...]], ...]
             # inside the transaction; shape it like the standalone
@@ -3972,10 +3959,7 @@ def _op_argv(name, args):
         return ["ZLEXCOUNT", key, min_b, max_b]
     if name == "kv_zcount":
         key, min_b, max_b = _zcount_args(args)
-        # Ask for one extra member so the caller can tell the range
-        # was too wide instead of getting a silently truncated count.
-        return ["ZRANGEBYSCORE", key, min_b, max_b,
-                "LIMIT", 0, MAX_ZRANGE_MEMBERS + 1]
+        return ["ZCOUNT", key, min_b, max_b]
     raise ValueError("unknown or unbatchable op: %s" % name)
 
 
@@ -7185,18 +7169,10 @@ def _call_type(client, args):
 
 
 def _call_zcount(client, args):
-    """kv_zcount: count the members in a score range. Cinder has no
-    ZCOUNT, so this fetches the range with ZRANGEBYSCORE and counts
-    what comes back — the count is honest, not a server-side count.
-    The argv asks for one extra member (see _op_argv), so a range
-    wider than the cap fails instead of returning a truncated count."""
-    members = client.command(*_op_argv("kv_zcount", args)) or []
-    if len(members) > MAX_ZRANGE_MEMBERS:
-        raise ValueError(
-            "kv_zcount counts at most %d members; narrow the range"
-            % MAX_ZRANGE_MEMBERS
-        )
-    return len(members)
+    """kv_zcount: count the members in a score range with cinder
+    0.119.0's native ZCOUNT. The count is server-side, so no member
+    cap applies — a range of any width counts honestly."""
+    return client.command(*_op_argv("kv_zcount", args))
 
 
 def _zlexcount_args(args):
