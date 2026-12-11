@@ -164,7 +164,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
-    "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
+    "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove", "kv_blmove",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_xadd", "kv_xreadgroup", "kv_xgroup_create", "kv_xack",
     "kv_xclaim", "kv_xdel", "kv_xautoclaim", "kv_xgroup_setid", "kv_xgroup_destroy",
@@ -1583,36 +1583,52 @@ def _ltrim_audit_args(op):
     return start, stop
 
 
-def _lmove_audit_args(op):
-    """The source, destination, and sides for a kv_lmove op in a
-    write plan, validated like the tool's own arguments: `from`
-    and `to` are "left" or "right" in any case. Anything else
-    raises ValueError, so the caller reports the op as not audited
-    instead of guessing."""
+def _lmove_audit_args(op, name="kv_lmove"):
+    """The source, destination, sides, and timeout for a
+    kv_lmove / kv_blmove op in a write plan, validated like
+    the tool's own arguments: `from` and `to` are "left" or
+    "right" in any case, and a kv_blmove `timeout` is a
+    number more than 0 and at most 4 seconds (None for
+    kv_lmove). Anything else raises ValueError, so the
+    caller reports the op as not audited instead of
+    guessing."""
     source = op.get("source")
     if not isinstance(source, str):
         raise ValueError(
-            "kv_lmove source must be a string: %r" % (source,)
+            "%s source must be a string: %r" % (name, source)
         )
     destination = op.get("destination")
     if not isinstance(destination, str):
         raise ValueError(
-            "kv_lmove destination must be a string: %r" % (destination,)
+            "%s destination must be a string: %r"
+            % (name, destination)
         )
     from_side = op.get("from")
     if not isinstance(from_side, str) \
             or from_side.lower() not in ("left", "right"):
         raise ValueError(
-            "kv_lmove from must be \"left\" or \"right\": %r" % (from_side,)
+            "%s from must be \"left\" or \"right\": %r"
+            % (name, from_side)
         )
     to_side = op.get("to")
     if not isinstance(to_side, str) \
             or to_side.lower() not in ("left", "right"):
         raise ValueError(
-            "kv_lmove to must be \"left\" or \"right\": %r" % (to_side,)
+            "%s to must be \"left\" or \"right\": %r"
+            % (name, to_side)
         )
-    return source, destination, from_side.lower(), to_side.lower()
-
+    timeout = None
+    if name == "kv_blmove":
+        timeout = op.get("timeout")
+        if isinstance(timeout, bool) or \
+                not isinstance(timeout, (int, float)) or \
+                timeout != timeout or timeout <= 0 or timeout > 4:
+            raise ValueError(
+                "kv_blmove timeout must be a number more than "
+                "0 and at most 4 seconds: %r" % (timeout,)
+            )
+    return (source, destination, from_side.lower(),
+            to_side.lower(), timeout)
 
 def _smove_audit_args(op):
     """The source, destination, and member for a kv_smove op in
@@ -3070,21 +3086,41 @@ def _audit_xgroup_createconsumer(client, op):
     )
 
 
-def _audit_lmove(client, op):
-    """Audit one kv_lmove op: the source and the destination are
-    both probed live, because the move reads the source, writes the
-    destination, and deletes the source when its last element
-    leaves. Cinder errors on a wrong-type destination before
-    touching the source, and a missing source moves nothing, so
-    both are checked in that order. Returns (verdict, line)."""
-    source, destination, _from, _to = _lmove_audit_args(op)
+def _audit_lmove(client, op, name="kv_lmove"):
+    """Audit one kv_lmove / kv_blmove op: the source and the
+    destination are both probed live, because the move reads
+    the source, writes the destination, and deletes the
+    source when its last element leaves. Cinder errors on a
+    wrong-type destination before touching the source once
+    the source has an element, and a missing source moves
+    nothing — kv_blmove instead waits up to its timeout for
+    an element to appear (a wrong-type destination is not
+    even looked at until then, so it does not make a
+    missing-source plan risky) — so both are checked in
+    that order. Returns (verdict, line)."""
+    source, destination, _from, _to, timeout = \
+        _lmove_audit_args(op, name)
     if client.command("EXISTS", source) == 0:
+        if timeout is not None:
+            return "safe", (
+                "kv_blmove %r — the source key does not exist "
+                "now; waits up to %ss for an element to "
+                "appear, then no-op if none does"
+                % (source, timeout)
+            )
         return "safe", (
             "kv_lmove %r — no-op, the source key does not exist"
             % source
         )
     ttl = client.command("TTL", source)
     if ttl == -2:
+        if timeout is not None:
+            return "safe", (
+                "kv_blmove %r — the source expired while "
+                "auditing; waits up to %ss for an element to "
+                "appear, then no-op if none does"
+                % (source, timeout)
+            )
         return "safe", (
             "kv_lmove %r — no-op, the source expired while auditing"
             % source
@@ -3092,14 +3128,21 @@ def _audit_lmove(client, op):
     try:
         kind, size_value, size, _sample = _inspect_key(client, source)
     except ValueError:
+        if timeout is not None:
+            return "safe", (
+                "kv_blmove %r — the source expired while "
+                "auditing; waits up to %ss for an element to "
+                "appear, then no-op if none does"
+                % (source, timeout)
+            )
         return "safe", (
             "kv_lmove %r — no-op, the source expired while auditing"
             % source
         )
     if kind != "list":
         return "risky", (
-            "kv_lmove %r — would fail with WRONGTYPE: the source is "
-            "a %s of %s" % (source, kind, size)
+            "%s %r — would fail with WRONGTYPE: the source is "
+            "a %s of %s" % (name, source, kind, size)
         )
     dest_exists = client.command("EXISTS", destination) != 0
     dest_text = "into %r" % destination
@@ -3115,9 +3158,9 @@ def _audit_lmove(client, op):
         else:
             if dest_kind != "list":
                 return "risky", (
-                    "kv_lmove %r — would fail with WRONGTYPE: the "
+                    "%s %r — would fail with WRONGTYPE: the "
                     "destination %r is a %s of %s"
-                    % (source, destination, dest_kind, dest_size)
+                    % (name, source, destination, dest_kind, dest_size)
                 )
     else:
         dest_text = "creating %r" % destination
@@ -3125,28 +3168,29 @@ def _audit_lmove(client, op):
         # A move within one key is a rotation: the element stays
         # in the same list, so nothing is added or removed.
         return "safe", (
-            "kv_lmove %r — rotates one element within the list; "
-            "nothing is added or removed" % source
+            "%s %r — rotates one element within the list; "
+            "nothing is added or removed" % (name, source)
         )
     if size_value <= 1:
         # The only element leaves: the source key is deleted.
         if ttl == -1:
             return "risky", (
-                "kv_lmove %r — moves the only element out of a list "
-                "that never expires, deleting the key" % source
+                "%s %r — moves the only element out of a list "
+                "that never expires, deleting the key"
+                % (name, source)
             )
         return "caution", (
-            "kv_lmove %r — moves the only element out, deleting the "
-            "source key" % source
+            "%s %r — moves the only element out, deleting the "
+            "source key" % (name, source)
         )
     if ttl == -1:
         return "caution", (
-            "kv_lmove %r — moves one element from a list of %s that "
-            "never expires, %s" % (source, size, dest_text)
+            "%s %r — moves one element from a list of %s that "
+            "never expires, %s" % (name, source, size, dest_text)
         )
     return "safe", (
-        "kv_lmove %r — moves one element from a list of %s that %s, "
-        "%s" % (source, size,
+        "%s %r — moves one element from a list of %s that %s, "
+        "%s" % (name, source, size,
                 "expires in %s" % _format_ttl(ttl), dest_text)
     )
 
@@ -5271,8 +5315,9 @@ def _audit_write_op(client, op):
     destination to delete, or a no-op on a missing key.
     kv_mset has no single key — it writes several at once — so it
     is audited by _audit_mset instead of the single-key flow below.
-    kv_lmove and kv_smove have two keys — a source and a
-    destination — so they are audited by _audit_lmove and
+    kv_lmove, kv_blmove and kv_smove have two keys — a
+    source and a destination — so they are audited by
+    _audit_lmove and
     _audit_smove instead. kv_rename and kv_renamenx
     have two keys too — a source and a destination — so they are
     audited by _audit_rename instead. kv_copy has two keys too —
@@ -5301,10 +5346,10 @@ def _audit_write_op(client, op):
         # audited on its own; a single-key DEL falls through to
         # the single-key flow below.
         return _audit_del(client, op)
-    if name == "kv_lmove":
-        # LMOVE writes two keys at once — a source and a
-        # destination — so it is audited on its own.
-        return _audit_lmove(client, op)
+    if name in ("kv_lmove", "kv_blmove"):
+        # LMOVE/BLMOVE write two keys at once — a source and
+        # a destination — so they are audited on their own.
+        return _audit_lmove(client, op, name)
     if name == "kv_smove":
         # SMOVE writes two keys at once — a source and a
         # destination — so it is audited on its own.

@@ -3,7 +3,7 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
@@ -357,7 +357,7 @@ class FakeCinder(threading.Thread):
         # inheriting the old key's clock.
         self.last_access = {}
         # Set while EXEC dispatches queued commands, so a
-        # queued BLMPOP/BZMPOP tries once instead of parking,
+        # queued BLMPOP/BZMPOP/BLMOVE tries once instead of parking,
         # as in real cinder.
         self._local = threading.local()
         self.sock = socket.socket()
@@ -1791,6 +1791,80 @@ class FakeCinder(threading.Thread):
             else:
                 dest.append(element)
             return self._bulk(element)
+        elif name == "BLMOVE" and len(args) == 5:
+            # BLMOVE source dest LEFT|RIGHT LEFT|RIGHT timeout:
+            # blocking LMOVE, as in real cinder 0.114.0. Moves
+            # at once when the source has an element; otherwise
+            # parks (polling the store) until a push makes the
+            # source non-empty or the timeout passes, answering
+            # a nil bulk. A wrong-type source, or a wrong-type
+            # destination once the source has an element, errors
+            # at once; a missing source with a wrong-type
+            # destination parks, and a key that turns wrong-type
+            # while parked is skipped on re-check. Inside EXEC
+            # it tries once instead of parking.
+            if args[2].upper() not in ("LEFT", "RIGHT") \
+                    or args[3].upper() not in ("LEFT", "RIGHT"):
+                return "-ERR syntax error\r\n"
+            try:
+                timeout = float(args[4])
+            except ValueError:
+                return ("-ERR timeout is not a float or out of "
+                        "range\r\n")
+            if timeout != timeout or timeout in (
+                    float("inf"), float("-inf")):
+                return ("-ERR timeout is not a float or out of "
+                        "range\r\n")
+            if timeout < 0:
+                return "-ERR timeout is negative\r\n"
+            deadline = time.time() + timeout
+            parked = False
+            while True:
+                source = self._get(args[0])
+                if source is not None \
+                        and not isinstance(source, list):
+                    if not parked:
+                        return ("-WRONGTYPE Operation against a "
+                                "key holding the wrong kind of "
+                                "value\r\n")
+                elif source:
+                    if args[0] == args[1]:
+                        element = source.pop(0) \
+                            if args[2].upper() == "LEFT" \
+                            else source.pop()
+                        if args[3].upper() == "LEFT":
+                            source.insert(0, element)
+                        else:
+                            source.append(element)
+                        return self._bulk(element)
+                    dest = self._get(args[1])
+                    if dest is not None \
+                            and not isinstance(dest, list):
+                        if not parked:
+                            return ("-WRONGTYPE Operation "
+                                    "against a key holding the "
+                                    "wrong kind of value\r\n")
+                    else:
+                        element = source.pop(0) \
+                            if args[2].upper() == "LEFT" \
+                            else source.pop()
+                        if not source:
+                            del self.store[args[0]]
+                        if dest is None:
+                            dest = []
+                            self.store[args[1]] = (dest, None)
+                        if args[3].upper() == "LEFT":
+                            dest.insert(0, element)
+                        else:
+                            dest.append(element)
+                        return self._bulk(element)
+                if getattr(self._local, "in_exec", False):
+                    return self._bulk(None)
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return self._bulk(None)
+                parked = True
+                time.sleep(min(0.01, remaining))
         elif name in ("RENAME", "RENAMENX") and len(args) == 2:
             if args[0] == args[1]:
                 return ("-ERR source and destination objects are the "
@@ -6023,6 +6097,7 @@ class McpTests(unittest.TestCase):
                     "kv_blpop", "kv_brpop",
                     "kv_lindex", "kv_lset", "kv_linsert",
                     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
+                    "kv_blmove",
                     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
                     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard",
                     "kv_srem", "kv_sismember",
@@ -22685,6 +22760,228 @@ class McpTests(unittest.TestCase):
             {"key": "bbm4", "member": "m", "score": 7.0})
 
 
+    def test_tools_call_blmove(self):
+        self._call("tools/call", 1, {
+            "name": "kv_rpush",
+            "arguments": {"key": "bmv1",
+                          "elements": ["a", "b", "c"]},
+        })
+        # Immediate move, destination created.
+        moved = self._call("tools/call", 2, {
+            "name": "kv_blmove",
+            "arguments": {"source": "bmv1", "destination": "bmv2",
+                          "from": "left", "to": "right",
+                          "timeout": 0.5},
+        })
+        self.assertEqual(
+            moved["result"]["content"][0]["text"], "a")
+        self.assertEqual(
+            json.loads(self._call("tools/call", 3, {
+                "name": "kv_lrange",
+                "arguments": {"key": "bmv2"}})
+                ["result"]["content"][0]["text"]), ["a"])
+        # Tail to head, sides in any case.
+        moved = self._call("tools/call", 4, {
+            "name": "kv_blmove",
+            "arguments": {"source": "bmv1", "destination": "bmv2",
+                          "from": "RIGHT", "to": "Left",
+                          "timeout": 0.5},
+        })
+        self.assertEqual(
+            moved["result"]["content"][0]["text"], "c")
+        self.assertEqual(
+            json.loads(self._call("tools/call", 5, {
+                "name": "kv_lrange",
+                "arguments": {"key": "bmv2"}})
+                ["result"]["content"][0]["text"]), ["c", "a"])
+        # Same key rotates; last element out deletes the source.
+        moved = self._call("tools/call", 6, {
+            "name": "kv_blmove",
+            "arguments": {"source": "bmv2", "destination": "bmv2",
+                          "from": "left", "to": "right",
+                          "timeout": 0.5},
+        })
+        self.assertEqual(
+            moved["result"]["content"][0]["text"], "c")
+        moved = self._call("tools/call", 7, {
+            "name": "kv_blmove",
+            "arguments": {"source": "bmv1", "destination": "bmv2",
+                          "from": "left", "to": "right",
+                          "timeout": 0.5},
+        })
+        self.assertEqual(
+            moved["result"]["content"][0]["text"], "b")
+        self.assertEqual(
+            json.loads(self._call("tools/call", 8, {
+                "name": "kv_exists",
+                "arguments": {"key": "bmv1"}})
+                ["result"]["content"][0]["text"]), 0)
+        # Missing source waits out the timeout, then null.
+        started = time.time()
+        none = self._call("tools/call", 9, {
+            "name": "kv_blmove",
+            "arguments": {"source": "ghost",
+                          "destination": "bmv2",
+                          "from": "left", "to": "right",
+                          "timeout": 0.25},
+        })
+        self.assertGreaterEqual(time.time() - started, 0.2)
+        self.assertEqual(
+            json.loads(none["result"]["content"][0]["text"]), None)
+        # A push while parked wakes the wait and moves.
+        def push_later():
+            time.sleep(0.15)
+            RespClient("127.0.0.1", self.fake.port).command(
+                "RPUSH", "bmvq", "only")
+        threading.Thread(target=push_later, daemon=True).start()
+        started = time.time()
+        woke = self._call("tools/call", 10, {
+            "name": "kv_blmove",
+            "arguments": {"source": "bmvq",
+                          "destination": "bmv2",
+                          "from": "left", "to": "right",
+                          "timeout": 2},
+        })
+        self.assertLess(time.time() - started, 1.5)
+        self.assertEqual(
+            woke["result"]["content"][0]["text"],
+            "only")
+
+    def test_tools_call_blmove_rejects_bad_arguments(self):
+        base = {"source": "s", "destination": "d",
+                "from": "left", "to": "right", "timeout": 0.5}
+        cases = [{}, dict(base, timeout=0), dict(base, timeout=-1),
+                 dict(base, timeout=4.5),
+                 dict(base, timeout="0.5"),
+                 dict(base, timeout=True),
+                 dict(base, timeout=float("inf")),
+                 dict(base, timeout=float("nan")),
+                 dict(base, source=7), dict(base, destination=7),
+                 dict(base, **{"from": "middle"}),
+                 dict(base, to="middle")]
+        for key in base:
+            cases.append({k: v for k, v in base.items()
+                          if k != key})
+        for i, bad in enumerate(cases):
+            reply = self._call("tools/call", i + 1, {
+                "name": "kv_blmove", "arguments": bad})
+            self.assertIn("error", reply, bad)
+            self.assertEqual(reply["error"]["code"], -32602, bad)
+
+    def test_tools_call_blmove_wrong_type(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_rpush",
+            "arguments": {"key": "bmwc", "elements": ["p", "q"]},
+        })
+        # Wrong-type source errors at once.
+        started = time.time()
+        reply = self._call("tools/call", 3, {
+            "name": "kv_blmove",
+            "arguments": {"source": "plain",
+                          "destination": "bmwd",
+                          "from": "left", "to": "right",
+                          "timeout": 2},
+        })
+        self.assertLess(time.time() - started, 1.0)
+        self.assertEqual(reply["error"]["code"], -32000)
+        # Wrong-type destination with an element to move
+        # errors at once and leaves the source untouched.
+        started = time.time()
+        reply = self._call("tools/call", 4, {
+            "name": "kv_blmove",
+            "arguments": {"source": "bmwc",
+                          "destination": "plain",
+                          "from": "left", "to": "right",
+                          "timeout": 2},
+        })
+        self.assertLess(time.time() - started, 1.0)
+        self.assertEqual(reply["error"]["code"], -32000)
+        self.assertEqual(
+            json.loads(self._call("tools/call", 5, {
+                "name": "kv_lrange",
+                "arguments": {"key": "bmwc"}})
+                ["result"]["content"][0]["text"]), ["p", "q"])
+        # Missing source with a wrong-type destination parks
+        # and times out null: the destination is only checked
+        # once there is an element to move.
+        started = time.time()
+        none = self._call("tools/call", 6, {
+            "name": "kv_blmove",
+            "arguments": {"source": "ghost",
+                          "destination": "plain",
+                          "from": "left", "to": "right",
+                          "timeout": 0.25},
+        })
+        self.assertGreaterEqual(time.time() - started, 0.2)
+        self.assertEqual(
+            json.loads(none["result"]["content"][0]["text"]), None)
+        # A destination spoiled while parked is skipped;
+        # deleting it while the element is still there
+        # releases the waiter.
+        def spoil_then_fix():
+            client = RespClient("127.0.0.1", self.fake.port)
+            time.sleep(0.15)
+            client.command("SET", "bmwd2", "str")
+            client.command("RPUSH", "bmws2", "e1")
+            time.sleep(0.3)
+            client.command("DEL", "bmwd2")
+        threading.Thread(target=spoil_then_fix,
+                         daemon=True).start()
+        woke = self._call("tools/call", 7, {
+            "name": "kv_blmove",
+            "arguments": {"source": "bmws2",
+                          "destination": "bmwd2",
+                          "from": "left", "to": "right",
+                          "timeout": 2},
+        })
+        self.assertEqual(
+            woke["result"]["content"][0]["text"], "e1")
+
+    def test_tools_call_blmove_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_rpush", "key": "bbmv1",
+                 "elements": ["a", "b"]},
+                {"op": "kv_blmove", "source": "bbmv1",
+                 "destination": "bbmv2", "from": "left",
+                 "to": "right", "timeout": 0.5},
+                {"op": "kv_blmove", "source": "ghost",
+                 "destination": "bbmv2", "from": "left",
+                 "to": "right", "timeout": 0.2},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][1]["result"], "a")
+        self.assertEqual(summary["results"][2]["result"], None)
+        # Atomic: tries once at EXEC instead of blocking.
+        started = time.time()
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_blmove", "source": "ghost",
+                 "destination": "bbmv2", "from": "left",
+                 "to": "right", "timeout": 4},
+                {"op": "kv_rpush", "key": "bbmv3",
+                 "elements": ["x", "y"]},
+                {"op": "kv_blmove", "source": "bbmv3",
+                 "destination": "bbmv2", "from": "right",
+                 "to": "left", "timeout": 4},
+            ]},
+        })
+        self.assertLess(time.time() - started, 2.0)
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], None)
+        self.assertEqual(summary["results"][2]["result"], "y")
+
+
     def test_tools_call_zremrangebyscore_zremrangebyrank(self):
         self._call("tools/call", 1, {
             "name": "kv_zadd",
@@ -25435,6 +25732,69 @@ class McpTests(unittest.TestCase):
             "waits up to 1.5s for one to appear, then no-op "
             "if none does",
             safe,
+        )
+
+
+    def test_prompts_get_write_safety_covers_blmove_ops(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self.fake.store["queue"] = (["a", "b", "c"], None)
+        self.fake.store["solo"] = (["only"], None)
+        plan = [
+            {"op": "kv_blmove", "source": "queue",
+             "destination": "out", "from": "left", "to": "right",
+             "timeout": 0.5},
+            {"op": "kv_blmove", "source": "solo",
+             "destination": "out", "from": "left", "to": "right",
+             "timeout": 0.5},
+            {"op": "kv_blmove", "source": "plain",
+             "destination": "out", "from": "left", "to": "right",
+             "timeout": 0.5},
+            {"op": "kv_blmove", "source": "ghost",
+             "destination": "plain", "from": "left",
+             "to": "right", "timeout": 1.5},
+            {"op": "kv_blmove", "source": "queue",
+             "destination": "queue", "from": "left",
+             "to": "right", "timeout": 0.5},
+            {"op": "kv_blmove", "source": "queue",
+             "destination": "out", "from": "left", "to": "right",
+             "timeout": 0},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 6 op(s), 5 audited, 1 not audited.",
+                      text)
+        self.assertIn(
+            "op 5: kv_blmove timeout must be a number more "
+            "than 0 and at most 4 seconds: 0", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_blmove 'solo' — moves the only element "
+            "out of a list that never expires, deleting the key",
+            risky,
+        )
+        self.assertIn(
+            "op 2: kv_blmove 'plain' — would fail with "
+            "WRONGTYPE", risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_blmove 'queue' — moves one element from "
+            "a list of 3 elements that never expires, "
+            "creating 'out'", caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        # A missing source waits; the wrong-type destination
+        # is not looked at until an element appears.
+        self.assertIn(
+            "op 3: kv_blmove 'ghost' — the source key does "
+            "not exist now; waits up to 1.5s for an element "
+            "to appear, then no-op if none does", safe,
+        )
+        self.assertIn(
+            "op 4: kv_blmove 'queue' — rotates one element "
+            "within the list", safe,
         )
 
 
