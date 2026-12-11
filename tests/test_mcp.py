@@ -3,7 +3,7 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, HSET, HGET, HGETALL, HDEL, HEXISTS, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
@@ -1831,6 +1831,64 @@ class FakeCinder(threading.Thread):
             for members in sets[1:]:
                 others |= members
             result = sets[0] - others
+            current = self._get(destination)
+            if isinstance(current, set) and current == result:
+                return ":%d\r\n" % len(result)
+            self.store.pop(destination, None)
+            if result:
+                self.store[destination] = (set(result), None)
+            return ":%d\r\n" % len(result)
+        elif name == "SINTER" and len(args) >= 1:
+            # SINTER key [key ...]: the members common to every
+            # set, once each, as in real cinder. A missing key
+            # counts as an empty set, so an intersection with
+            # any missing key is empty; the type of every input
+            # key is checked before any set is read, so a
+            # non-set key is WRONGTYPE even after a missing key.
+            # The fake stores sets as plain Python sets, so the
+            # members come back sorted rather than in the first
+            # set's insertion order; the tool only promises the
+            # set of members.
+            sets = []
+            for key in args:
+                value = self._get(key)
+                if value is None:
+                    sets.append(set())
+                elif not isinstance(value, set):
+                    return ("-WRONGTYPE Operation against a key holding the "
+                            "wrong kind of value\r\n")
+                else:
+                    sets.append(set(value))
+            kept = sorted(set.intersection(*sets))
+            return "*%d\r\n" % len(kept) + "".join(
+                self._bulk(m) for m in kept)
+        elif name == "SINTERSTORE" and len(args) >= 2:
+            # SINTERSTORE destination key [key ...]: store the
+            # intersection at the destination and answer the
+            # number of members stored, as in real cinder. A
+            # missing key counts as an empty set; the type of
+            # every input key is checked before any set is read,
+            # so a non-set key is WRONGTYPE and a failed store
+            # leaves the destination and its TTL untouched. The
+            # destination is overwritten whatever it held and
+            # its TTL is cleared; an empty result deletes it
+            # instead of leaving an empty set, and it may be one
+            # of the inputs, since the result is computed before
+            # it is touched. When the destination already holds
+            # exactly the result nothing is written, so its TTL
+            # is kept.
+            destination = args[0]
+            sets = []
+            for key in args[1:]:
+                value = self._get(key)
+                if value is None:
+                    sets.append(set())
+                elif not isinstance(value, set):
+                    return ("-WRONGTYPE Operation against a key holding the "
+                            "wrong kind of value\r\n")
+                else:
+                    sets.append(set(value))
+            result = set.intersection(*sets)
             current = self._get(destination)
             if isinstance(current, set) and current == result:
                 return ":%d\r\n" % len(result)
@@ -5387,6 +5445,7 @@ class McpTests(unittest.TestCase):
                     "kv_srem", "kv_sismember",
                     "kv_object", "kv_smismember", "kv_srandmember",
                     "kv_spop", "kv_sdiff", "kv_sdiffstore",
+                    "kv_sinter", "kv_sinterstore",
                     "kv_batch"]
         )
 
@@ -22565,6 +22624,311 @@ class McpTests(unittest.TestCase):
         })
         self.assertEqual(untouched["result"]["content"][0]["text"], "0")
 
+    def test_tools_call_sinter(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "a", "members": ["x", "y", "z"]},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "b", "members": ["y", "z", "w"]},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_sadd",
+            "arguments": {"key": "c", "members": ["z", "w"]},
+        })
+        inter = self._call("tools/call", 4, {
+            "name": "kv_sinter", "arguments": {"keys": ["a", "b"]},
+        })
+        self.assertEqual(
+            set(json.loads(inter["result"]["content"][0]["text"])),
+            {"y", "z"})
+        inter3 = self._call("tools/call", 5, {
+            "name": "kv_sinter",
+            "arguments": {"keys": ["a", "b", "c"]},
+        })
+        self.assertEqual(
+            json.loads(inter3["result"]["content"][0]["text"]), ["z"])
+        # A single key intersects to the whole set, and the same
+        # key twice does too.
+        whole = self._call("tools/call", 6, {
+            "name": "kv_sinter", "arguments": {"keys": ["a"]},
+        })
+        self.assertEqual(
+            set(json.loads(whole["result"]["content"][0]["text"])),
+            {"x", "y", "z"})
+        dup = self._call("tools/call", 7, {
+            "name": "kv_sinter", "arguments": {"keys": ["a", "a"]},
+        })
+        self.assertEqual(
+            set(json.loads(dup["result"]["content"][0]["text"])),
+            {"x", "y", "z"})
+        # A missing key counts as an empty set, so an
+        # intersection with any missing key is empty, on either
+        # side.
+        for i, keys in enumerate((["a", "ghost"], ["ghost", "a"],
+                                  ["ghost", "ghost2"])):
+            reply = self._call("tools/call", i + 8, {
+                "name": "kv_sinter", "arguments": {"keys": keys},
+            })
+            self.assertEqual(
+                json.loads(reply["result"]["content"][0]["text"]),
+                [], keys)
+        # The sets are untouched by the read.
+        still_there = self._call("tools/call", 11, {
+            "name": "kv_scard", "arguments": {"key": "a"},
+        })
+        self.assertEqual(still_there["result"]["content"][0]["text"], "3")
+
+    def test_tools_call_sinter_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_sinter", "arguments": {}},
+            {"name": "kv_sinter", "arguments": {"keys": []}},
+            {"name": "kv_sinter", "arguments": {"keys": "a"}},
+            {"name": "kv_sinter", "arguments": {"keys": ["a", 1]}},
+            {"name": "kv_sinter",
+             "arguments": {"keys": ["a"] * 1001}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_sinter_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "s", "members": ["a"]},
+        })
+        # WRONGTYPE on a string key first or later — and even
+        # after a missing key, which counts as empty but does
+        # not skip the type check of the rest.
+        for i, call in enumerate([
+            {"name": "kv_sinter",
+             "arguments": {"keys": ["plain", "s"]}},
+            {"name": "kv_sinter",
+             "arguments": {"keys": ["s", "plain"]}},
+            {"name": "kv_sinter",
+             "arguments": {"keys": ["ghost", "plain"]}},
+        ]):
+            reply = self._call("tools/call", i + 3, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32000, call)
+
+    def test_tools_call_sinterstore(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "a", "members": ["x", "y", "z"]},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "b", "members": ["y", "z", "w"]},
+        })
+        stored = self._call("tools/call", 3, {
+            "name": "kv_sinterstore",
+            "arguments": {"destination": "d", "keys": ["a", "b"]},
+        })
+        self.assertEqual(stored["result"]["content"][0]["text"], "2")
+        members = self._call("tools/call", 4, {
+            "name": "kv_smembers", "arguments": {"key": "d"},
+        })
+        self.assertEqual(
+            set(json.loads(members["result"]["content"][0]["text"])),
+            {"y", "z"})
+        # Storing the same intersection again is a no-op: the
+        # destination keeps its TTL.
+        self._call("tools/call", 5, {
+            "name": "kv_expire",
+            "arguments": {"key": "d", "seconds": 3600},
+        })
+        again = self._call("tools/call", 6, {
+            "name": "kv_sinterstore",
+            "arguments": {"destination": "d", "keys": ["a", "b"]},
+        })
+        self.assertEqual(again["result"]["content"][0]["text"], "2")
+        ttl = self._call("tools/call", 7, {
+            "name": "kv_ttl", "arguments": {"key": "d"},
+        })
+        self.assertGreater(int(ttl["result"]["content"][0]["text"]), 0)
+        # An empty result (here, a missing input key) deletes an
+        # existing destination, and leaves a missing one missing.
+        empty = self._call("tools/call", 8, {
+            "name": "kv_sinterstore",
+            "arguments": {"destination": "d",
+                          "keys": ["a", "ghost"]},
+        })
+        self.assertEqual(empty["result"]["content"][0]["text"], "0")
+        gone = self._call("tools/call", 9, {
+            "name": "kv_exists", "arguments": {"key": "d"},
+        })
+        self.assertEqual(gone["result"]["content"][0]["text"], "0")
+        missing = self._call("tools/call", 10, {
+            "name": "kv_sinterstore",
+            "arguments": {"destination": "never",
+                          "keys": ["ghost", "a"]},
+        })
+        self.assertEqual(missing["result"]["content"][0]["text"], "0")
+        never = self._call("tools/call", 11, {
+            "name": "kv_exists", "arguments": {"key": "never"},
+        })
+        self.assertEqual(never["result"]["content"][0]["text"], "0")
+        # The destination may hold any type: it is overwritten
+        # whatever it held, and a real write clears its TTL.
+        self._call("tools/call", 12, {
+            "name": "kv_set",
+            "arguments": {"key": "str", "value": "v", "ex": 3600},
+        })
+        overwrite = self._call("tools/call", 13, {
+            "name": "kv_sinterstore",
+            "arguments": {"destination": "str", "keys": ["a", "b"]},
+        })
+        self.assertEqual(overwrite["result"]["content"][0]["text"], "2")
+        kind = self._call("tools/call", 14, {
+            "name": "kv_type", "arguments": {"key": "str"},
+        })
+        self.assertEqual(kind["result"]["content"][0]["text"], "set")
+        ttl = self._call("tools/call", 15, {
+            "name": "kv_ttl", "arguments": {"key": "str"},
+        })
+        self.assertEqual(ttl["result"]["content"][0]["text"], "-1")
+        # The destination may be an input key.
+        self_store = self._call("tools/call", 16, {
+            "name": "kv_sinterstore",
+            "arguments": {"destination": "a", "keys": ["a", "b"]},
+        })
+        self.assertEqual(self_store["result"]["content"][0]["text"], "2")
+        members = self._call("tools/call", 17, {
+            "name": "kv_smembers", "arguments": {"key": "a"},
+        })
+        self.assertEqual(
+            set(json.loads(members["result"]["content"][0]["text"])),
+            {"y", "z"})
+
+    def test_tools_call_sinterstore_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_sinterstore", "arguments": {}},
+            {"name": "kv_sinterstore",
+             "arguments": {"keys": ["a", "b"]}},
+            {"name": "kv_sinterstore",
+             "arguments": {"destination": "d"}},
+            {"name": "kv_sinterstore",
+             "arguments": {"destination": "d", "keys": []}},
+            {"name": "kv_sinterstore",
+             "arguments": {"destination": "d", "keys": "a"}},
+            {"name": "kv_sinterstore",
+             "arguments": {"destination": 1, "keys": ["a"]}},
+            {"name": "kv_sinterstore",
+             "arguments": {"destination": "d", "keys": ["a", 1]}},
+            {"name": "kv_sinterstore",
+             "arguments": {"destination": "d",
+                           "keys": ["a"] * 1001}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_sinterstore_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "s", "members": ["a"]},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_set",
+            "arguments": {"key": "d", "value": "orig", "ex": 3600},
+        })
+        for i, call in enumerate([
+            {"name": "kv_sinterstore",
+             "arguments": {"destination": "d",
+                           "keys": ["plain", "s"]}},
+            {"name": "kv_sinterstore",
+             "arguments": {"destination": "d",
+                           "keys": ["s", "plain"]}},
+        ]):
+            reply = self._call("tools/call", i + 4, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32000, call)
+        # A failed store leaves the destination and its TTL
+        # untouched.
+        kept = self._call("tools/call", 6, {
+            "name": "kv_get", "arguments": {"key": "d"},
+        })
+        self.assertEqual(kept["result"]["content"][0]["text"], "orig")
+        ttl = self._call("tools/call", 7, {
+            "name": "kv_ttl", "arguments": {"key": "d"},
+        })
+        self.assertGreater(int(ttl["result"]["content"][0]["text"]), 0)
+
+    def test_tools_call_sinter_and_sinterstore_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_sadd", "key": "s",
+                 "members": ["a", "b", "c"]},
+                {"op": "kv_sadd", "key": "t",
+                 "members": ["b", "c", "d"]},
+                {"op": "kv_sinter", "keys": ["s", "t"]},
+                {"op": "kv_sinterstore", "destination": "d",
+                 "keys": ["s", "t"]},
+                {"op": "kv_smembers", "key": "d"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][0]["result"], 3)
+        self.assertEqual(summary["results"][1]["result"], 3)
+        self.assertEqual(set(summary["results"][2]["result"]),
+                         {"b", "c"})
+        self.assertEqual(summary["results"][3]["result"], 2)
+        self.assertEqual(set(summary["results"][4]["result"]),
+                         {"b", "c"})
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s2",
+                 "members": ["x", "y", "z"]},
+                {"op": "kv_sadd", "key": "t2",
+                 "members": ["y", "z", "w"]},
+                {"op": "kv_sinter", "keys": ["s2", "t2"]},
+                {"op": "kv_sinterstore", "destination": "d2",
+                 "keys": ["s2", "t2"]},
+                {"op": "kv_smembers", "key": "d2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 5)
+        self.assertEqual(summary["results"][0]["result"], 3)
+        self.assertEqual(summary["results"][1]["result"], 3)
+        self.assertEqual(set(summary["results"][2]["result"]),
+                         {"y", "z"})
+        self.assertEqual(summary["results"][3]["result"], 2)
+        self.assertEqual(set(summary["results"][4]["result"]),
+                         {"y", "z"})
+        # A bad SINTERSTORE fails an atomic batch up front,
+        # before anything runs.
+        bad = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s3", "members": ["a"]},
+                {"op": "kv_sinterstore", "destination": "d3",
+                 "keys": []},
+            ]},
+        })
+        self.assertIn("error", bad)
+        self.assertEqual(bad["error"]["code"], -32602)
+        untouched = self._call("tools/call", 4, {
+            "name": "kv_exists", "arguments": {"key": "s3"},
+        })
+        self.assertEqual(untouched["result"]["content"][0]["text"], "0")
+
     def test_resources_read_key_string_returns_value_and_type(self):
         self._call("tools/call", 1, {
             "name": "kv_set", "arguments": {"key": "hello", "value": "world"},
@@ -27309,6 +27673,212 @@ class McpTests(unittest.TestCase):
             "is empty and the destination is missing too",
             safe,
         )
+
+    def test_prompts_get_write_safety_covers_sinterstore(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "sa",
+                          "members": ["a", "b", "c"]},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_sadd",
+            "arguments": {"key": "sb", "members": ["b", "c", "d"]},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_sadd",
+            "arguments": {"key": "dest", "members": ["x"]},
+        })
+        self._call("tools/call", 4, {
+            "name": "kv_sadd",
+            "arguments": {"key": "soon-dest", "members": ["x"]},
+        })
+        self._call("tools/call", 5, {
+            "name": "kv_expire",
+            "arguments": {"key": "soon-dest", "seconds": 3600},
+        })
+        self._call("tools/call", 6, {
+            "name": "kv_set", "arguments": {"key": "name", "value": "alice"},
+        })
+        self.fake.store["todo"] = (["buy milk", "ship it"], None)
+        self.fake.store["empty-dest"] = (set(), None)
+        self._call("tools/call", 7, {
+            "name": "kv_sadd",
+            "arguments": {"key": "same", "members": ["b", "c"]},
+        })
+        self._call("tools/call", 8, {
+            "name": "kv_sadd",
+            "arguments": {"key": "soon-same", "members": ["b", "c"]},
+        })
+        self._call("tools/call", 9, {
+            "name": "kv_expire",
+            "arguments": {"key": "soon-same", "seconds": 3600},
+        })
+        self._call("tools/call", 10, {
+            "name": "kv_sadd",
+            "arguments": {"key": "sub", "members": ["b"]},
+        })
+        self._call("tools/call", 11, {
+            "name": "kv_sadd",
+            "arguments": {"key": "soon-sub", "members": ["b"]},
+        })
+        self._call("tools/call", 12, {
+            "name": "kv_expire",
+            "arguments": {"key": "soon-sub", "seconds": 3600},
+        })
+        plan = [
+            # A new destination: caution, no expiry.
+            {"op": "kv_sinterstore", "destination": "brand-new",
+             "keys": ["sa", "sb"]},
+            # Overwriting a destination that never expires and
+            # dropping a member: risky.
+            {"op": "kv_sinterstore", "destination": "dest",
+             "keys": ["sa", "sb"]},
+            # Overwriting one that expires: caution, TTL cleared.
+            {"op": "kv_sinterstore", "destination": "soon-dest",
+             "keys": ["sa", "sb"]},
+            # A string / list destination is overwritten whatever
+            # it held, not a WRONGTYPE.
+            {"op": "kv_sinterstore", "destination": "name",
+             "keys": ["sa", "sb"]},
+            {"op": "kv_sinterstore", "destination": "todo",
+             "keys": ["sa", "sb"]},
+            # An empty destination: safe, only additions.
+            {"op": "kv_sinterstore", "destination": "empty-dest",
+             "keys": ["sa", "sb"]},
+            # Storing exactly what the destination already holds
+            # is a no-op, with or without an expiry.
+            {"op": "kv_sinterstore", "destination": "same",
+             "keys": ["sa", "sb"]},
+            {"op": "kv_sinterstore", "destination": "soon-same",
+             "keys": ["sa", "sb"]},
+            # A destination holding a subset of the result only
+            # gains members.
+            {"op": "kv_sinterstore", "destination": "sub",
+             "keys": ["sa", "sb"]},
+            {"op": "kv_sinterstore", "destination": "soon-sub",
+             "keys": ["sa", "sb"]},
+            # The destination may be an input key: storing the
+            # intersection back into sa drops a.
+            {"op": "kv_sinterstore", "destination": "sa",
+             "keys": ["sa", "sb"]},
+            # An empty result stores nothing: an existing
+            # destination is deleted, a missing one stays missing.
+            {"op": "kv_sinterstore", "destination": "dest",
+             "keys": ["sa", "ghost"]},
+            {"op": "kv_sinterstore", "destination": "brand-new",
+             "keys": ["sa", "ghost"]},
+            # A non-set input fails the whole store.
+            {"op": "kv_sinterstore", "destination": "brand-new",
+             "keys": ["sa", "name"]},
+            # kv_sinter is a read, not a write.
+            {"op": "kv_sinter", "keys": ["sa", "sb"]},
+            # Bad arguments are skipped, not audited.
+            {"op": "kv_sinterstore", "keys": ["sa", "sb"]},
+            {"op": "kv_sinterstore", "destination": "a", "keys": []},
+            {"op": "kv_sinterstore", "destination": 1,
+             "keys": ["sa", "sb"]},
+        ]
+        text = self._write_safety_text(plan)
+        self.assertIn("Plan: 18 op(s), 14 audited, 4 not audited.", text)
+        self.assertIn(
+            "op 15: kv_sinterstore destination must be a string: None",
+            text)
+        self.assertIn(
+            "op 16: kv_sinterstore keys must be a non-empty list: []",
+            text)
+        self.assertIn(
+            "op 17: kv_sinterstore destination must be a string: 1",
+            text)
+        self.assertIn(
+            "op 14: kv_sinter is a read, not a write",
+            text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_sinterstore 'dest' — would discard 1 member(s) "
+            "from the destination, a set of 1 elements that never "
+            "expires, replacing it with 2 member(s)",
+            risky,
+        )
+        self.assertIn(
+            "op 3: kv_sinterstore 'name' — would discard the "
+            "destination, a string of 5 bytes that never expires, "
+            "replacing it with a set of 2 member(s)",
+            risky,
+        )
+        self.assertIn(
+            "op 4: kv_sinterstore 'todo' — would discard the "
+            "destination, a list of 2 elements that never expires, "
+            "replacing it with a set of 2 member(s)",
+            risky,
+        )
+        self.assertIn(
+            "op 10: kv_sinterstore 'sa' — would discard 1 member(s) "
+            "from the destination, a set of 3 elements that never "
+            "expires, replacing it with 2 member(s) (the "
+            "destination is also an input key, so the result was "
+            "computed from the pre-store sets)",
+            risky,
+        )
+        self.assertIn(
+            "op 11: kv_sinterstore 'dest' — stores nothing and "
+            "deletes the destination, a set of 1 elements that "
+            "never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 13: kv_sinterstore 'brand-new' — would fail with "
+            "WRONGTYPE: input 'name' is a string of 5 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_sinterstore 'brand-new' — creates a new set "
+            "with no expiry holding 2 member(s)",
+            caution,
+        )
+        self.assertIn(
+            "op 2: kv_sinterstore 'soon-dest' — replaces the "
+            "destination, a set of 1 elements that expires in ",
+            caution,
+        )
+        self.assertIn(
+            "with 2 member(s), dropping 1 member(s); its expiry is "
+            "cleared too",
+            caution,
+        )
+        self.assertIn(
+            "op 9: kv_sinterstore 'soon-sub' — only adds 1 "
+            "member(s) to the destination, but its expiry "
+            "(currently ",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 5: kv_sinterstore 'empty-dest' — only adds 2 "
+            "member(s) to the destination",
+            safe,
+        )
+        self.assertIn(
+            "op 6: kv_sinterstore 'same' — no-op: the destination "
+            "already holds the same 2 member(s)",
+            safe,
+        )
+        self.assertIn(
+            "op 7: kv_sinterstore 'soon-same' — no-op: the "
+            "destination already holds the same 2 member(s)",
+            safe,
+        )
+        self.assertIn(
+            "op 8: kv_sinterstore 'sub' — only adds 1 member(s) "
+            "to the destination",
+            safe,
+        )
+        self.assertIn(
+            "op 12: kv_sinterstore 'brand-new' — no-op: the result "
+            "is empty and the destination is missing too",
+            safe,
+        )
+
 
     def _renewal_text(self, arguments=None, batch_size=None):
         return self._prompt_text("ttl-renewal", arguments, batch_size)
@@ -33914,6 +34484,380 @@ class LiveCinderSdiffTests(unittest.TestCase):
         )
         self.assertIn(
             "op 7: kv_sdiff is a read, not a write",
+            text.split("Not audited (")[1].split("\n\n")[0],
+        )
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderSinterTests(unittest.TestCase):
+    """kv_sinter / kv_sinterstore against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves the
+    commands themselves on cinder 0.105.0: SINTER answers the
+    members common to every set, in the first set's insertion
+    order, with a missing key counting as an empty set (so any
+    missing key empties the intersection) and WRONGTYPE on a
+    non-set input, even after a missing key; SINTERSTORE stores
+    that intersection, overwriting the destination whatever it
+    held and clearing its TTL, deleting it on an empty result,
+    and writing nothing — keeping the TTL — when the destination
+    already holds exactly the intersection. Runs on scratch port
+    7787 with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7787
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"), "cinder-mcp-live-sinter-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            # Scalar results (a stored count, "OK") are raw text.
+            return text
+
+    def test_live_sinter(self):
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "si:a",
+                                   "members": ["x", "y", "z"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "si:b",
+                                   "members": ["z", "y", "w"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "si:c",
+                                   "members": ["z", "w"]}),
+            2)
+        # The intersection keeps the first set's insertion
+        # order, whichever set is first.
+        self.assertEqual(
+            self._tool("kv_sinter", {"keys": ["si:a", "si:b"]}),
+            ["y", "z"])
+        self.assertEqual(
+            self._tool("kv_sinter", {"keys": ["si:b", "si:a"]}),
+            ["z", "y"])
+        self.assertEqual(
+            self._tool("kv_sinter",
+                       {"keys": ["si:a", "si:b", "si:c"]}),
+            ["z"])
+        # A single key intersects to the whole set, and the same
+        # key twice does too.
+        self.assertEqual(
+            self._tool("kv_sinter", {"keys": ["si:a"]}),
+            ["x", "y", "z"])
+        self.assertEqual(
+            self._tool("kv_sinter", {"keys": ["si:a", "si:a"]}),
+            ["x", "y", "z"])
+        # A missing key counts as an empty set, so any missing
+        # key empties the intersection, on either side.
+        self.assertEqual(
+            self._tool("kv_sinter",
+                       {"keys": ["si:a", "si:ghost"]}),
+            [])
+        self.assertEqual(
+            self._tool("kv_sinter",
+                       {"keys": ["si:ghost", "si:a"]}),
+            [])
+        self.assertEqual(
+            self._tool("kv_sinter",
+                       {"keys": ["si:ghost", "si:ghost2"]}),
+            [])
+        # The sets are untouched by the read.
+        self.assertEqual(self._tool("kv_scard", {"key": "si:a"}), 3)
+        # WRONGTYPE on a string key, first or later — and even
+        # after a missing key.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "si:plain", "value": "v"}),
+            "OK")
+        for arguments in ({"keys": ["si:plain", "si:a"]},
+                          {"keys": ["si:a", "si:plain"]},
+                          {"keys": ["si:ghost", "si:plain"]}):
+            reply = self._call("tools/call", 1, {
+                "name": "kv_sinter", "arguments": arguments,
+            })
+            self.assertIn("error", reply, arguments)
+            self.assertEqual(reply["error"]["code"], -32000, arguments)
+
+    def test_live_sinterstore(self):
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "st:a",
+                                   "members": ["x", "y", "z"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "st:b",
+                                   "members": ["z", "y", "w"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sinterstore",
+                       {"destination": "st:d",
+                        "keys": ["st:a", "st:b"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_smembers", {"key": "st:d"}),
+            ["y", "z"])
+        # Storing the same intersection again writes nothing:
+        # the destination keeps its TTL.
+        self.assertEqual(
+            self._tool("kv_expire",
+                       {"key": "st:d", "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_sinterstore",
+                       {"destination": "st:d",
+                        "keys": ["st:a", "st:b"]}),
+            2)
+        ttl = self._tool("kv_ttl", {"key": "st:d"})
+        self.assertGreater(ttl, 0)
+        self.assertLessEqual(ttl, 3600)
+        # An empty result (a missing input key) deletes an
+        # existing destination, and leaves a missing one missing.
+        self.assertEqual(
+            self._tool("kv_sinterstore",
+                       {"destination": "st:d",
+                        "keys": ["st:a", "st:ghost"]}),
+            0)
+        self.assertEqual(self._tool("kv_exists", {"key": "st:d"}), 0)
+        self.assertEqual(
+            self._tool("kv_sinterstore",
+                       {"destination": "st:never",
+                        "keys": ["st:ghost", "st:a"]}),
+            0)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "st:never"}), 0)
+        # The destination may hold any type: it is overwritten
+        # whatever it held, and a real write clears its TTL.
+        self.assertEqual(
+            self._tool("kv_set",
+                       {"key": "st:str", "value": "v", "ex": 3600}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_sinterstore",
+                       {"destination": "st:str",
+                        "keys": ["st:a", "st:b"]}),
+            2)
+        self.assertEqual(self._tool("kv_type", {"key": "st:str"}),
+                         "set")
+        self.assertEqual(self._tool("kv_ttl", {"key": "st:str"}), -1)
+        # The destination may be an input key.
+        self.assertEqual(
+            self._tool("kv_sinterstore",
+                       {"destination": "st:a",
+                        "keys": ["st:a", "st:b"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_smembers", {"key": "st:a"}),
+            ["y", "z"])
+        # WRONGTYPE on a non-set input leaves the destination
+        # and its TTL untouched.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "st:plain", "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_set",
+                       {"key": "st:kept", "value": "orig",
+                        "ex": 3600}),
+            "OK")
+        reply = self._call("tools/call", 1, {
+            "name": "kv_sinterstore",
+            "arguments": {"destination": "st:kept",
+                          "keys": ["st:plain", "st:b"]},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+        self.assertEqual(self._tool("kv_get", {"key": "st:kept"}),
+                         "orig")
+        self.assertGreater(self._tool("kv_ttl", {"key": "st:kept"}),
+                           0)
+
+    def test_live_sinter_in_plain_and_atomic_batch(self):
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_sadd", "key": "ib",
+             "members": ["a", "b", "c"]},
+            {"op": "kv_sadd", "key": "it",
+             "members": ["b", "c", "d"]},
+            {"op": "kv_sinter", "keys": ["ib", "it"]},
+            {"op": "kv_sinterstore", "destination": "id",
+             "keys": ["ib", "it"]},
+            {"op": "kv_smembers", "key": "id"},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        self.assertEqual(plain["results"][0]["result"], 3)
+        self.assertEqual(plain["results"][1]["result"], 3)
+        self.assertEqual(set(plain["results"][2]["result"]),
+                         {"b", "c"})
+        self.assertEqual(plain["results"][3]["result"], 2)
+        self.assertEqual(set(plain["results"][4]["result"]),
+                         {"b", "c"})
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sadd", "key": "ib2",
+             "members": ["x", "y", "z"]},
+            {"op": "kv_sadd", "key": "it2",
+             "members": ["y", "z", "w"]},
+            {"op": "kv_sinter", "keys": ["ib2", "it2"]},
+            {"op": "kv_sinterstore", "destination": "id2",
+             "keys": ["ib2", "it2"]},
+            {"op": "kv_smembers", "key": "id2"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 5)
+        self.assertEqual(atomic["results"][0]["result"], 3)
+        self.assertEqual(atomic["results"][1]["result"], 3)
+        self.assertEqual(set(atomic["results"][2]["result"]),
+                         {"y", "z"})
+        self.assertEqual(atomic["results"][3]["result"], 2)
+        self.assertEqual(set(atomic["results"][4]["result"]),
+                         {"y", "z"})
+
+    def test_live_sinterstore_write_safety_verdicts(self):
+        """The write-safety audit for kv_sinterstore against a
+        real cinder: a new destination, an overwrite of a
+        never-expiring set, an overwrite of an expiring one, a
+        no-op on a destination that already holds the
+        intersection, an empty result deleting a destination,
+        WRONGTYPE on a non-set input, and kv_sinter reporting as
+        a read."""
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:a",
+                                   "members": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:b",
+                                   "members": ["b", "c", "d"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:dest",
+                                   "members": ["x"]}),
+            1)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:soon",
+                                   "members": ["x"]}),
+            1)
+        self.assertEqual(
+            self._tool("kv_expire",
+                       {"key": "ws:soon", "seconds": 3600}),
+            1)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "ws:name", "value": "alice"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "ws:same",
+                                   "members": ["b", "c"]}),
+            2)
+        plan = [
+            {"op": "kv_sinterstore", "destination": "ws:new",
+             "keys": ["ws:a", "ws:b"]},
+            {"op": "kv_sinterstore", "destination": "ws:dest",
+             "keys": ["ws:a", "ws:b"]},
+            {"op": "kv_sinterstore", "destination": "ws:soon",
+             "keys": ["ws:a", "ws:b"]},
+            {"op": "kv_sinterstore", "destination": "ws:name",
+             "keys": ["ws:a", "ws:b"]},
+            {"op": "kv_sinterstore", "destination": "ws:same",
+             "keys": ["ws:a", "ws:b"]},
+            {"op": "kv_sinterstore", "destination": "ws:dest",
+             "keys": ["ws:a", "ws:ghost"]},
+            {"op": "kv_sinterstore", "destination": "ws:new",
+             "keys": ["ws:a", "ws:name"]},
+            {"op": "kv_sinter", "keys": ["ws:a", "ws:b"]},
+        ]
+        text = self._call("prompts/get", 10, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 8 op(s), 7 audited, 1 not audited.", text)
+        risky = text.split("Risky (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 1: kv_sinterstore 'ws:dest' — would discard 1 "
+            "member(s) from the destination, a set of 1 elements "
+            "that never expires, replacing it with 2 member(s)",
+            risky,
+        )
+        self.assertIn(
+            "op 3: kv_sinterstore 'ws:name' — would discard the "
+            "destination, a string of 5 bytes that never expires, "
+            "replacing it with a set of 2 member(s)",
+            risky,
+        )
+        self.assertIn(
+            "op 5: kv_sinterstore 'ws:dest' — stores nothing and "
+            "deletes the destination, a set of 1 elements that "
+            "never expires",
+            risky,
+        )
+        self.assertIn(
+            "op 6: kv_sinterstore 'ws:new' — would fail with "
+            "WRONGTYPE: input 'ws:name' is a string of 5 bytes",
+            risky,
+        )
+        caution = text.split("Caution (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 0: kv_sinterstore 'ws:new' — creates a new set "
+            "with no expiry holding 2 member(s)",
+            caution,
+        )
+        self.assertIn(
+            "op 2: kv_sinterstore 'ws:soon' — replaces the "
+            "destination, a set of 1 elements that expires in ",
+            caution,
+        )
+        safe = text.split("Safe (")[1].split("\n\n")[0]
+        self.assertIn(
+            "op 4: kv_sinterstore 'ws:same' — no-op: the "
+            "destination already holds the same 2 member(s)",
+            safe,
+        )
+        self.assertIn(
+            "op 7: kv_sinter is a read, not a write",
             text.split("Not audited (")[1].split("\n\n")[0],
         )
 

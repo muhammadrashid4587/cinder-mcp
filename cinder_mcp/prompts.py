@@ -158,6 +158,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_pfadd", "kv_pfmerge",
     "kv_geoadd",
     "kv_sadd", "kv_srem", "kv_spop", "kv_sdiffstore",
+    "kv_sinterstore",
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop",
@@ -189,7 +190,7 @@ WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
                          "kv_lindex", "kv_llen", "kv_lrange", "kv_sscan",
                          "kv_scard", "kv_sismember", "kv_smembers",
                          "kv_object", "kv_smismember", "kv_srandmember",
-                         "kv_sdiff",
+                         "kv_sdiff", "kv_sinter",
                          "kv_xrange", "kv_xrevrange", "kv_xlen", "kv_xread",
                          "kv_xpending", "kv_xinfo_stream", "kv_xinfo_groups",
                          "kv_xinfo_consumers")
@@ -3975,53 +3976,56 @@ def _audit_zstore(client, op):
     )
 
 
-def _sdiffstore_audit_args(op):
-    """The (destination, keys) for a kv_sdiffstore op in a write
-    plan, validated like the tool's own arguments: the
-    destination a string and the keys a non-empty list of
-    strings, at most 1000. Anything else raises ValueError, so
-    the caller reports the op as not audited instead of guessing."""
+def _setstore_audit_args(op):
+    """The (destination, keys) for a kv_sdiffstore /
+    kv_sinterstore op in a write plan, validated like the tool's
+    own arguments: the destination a string and the keys a
+    non-empty list of strings, at most 1000. Anything else
+    raises ValueError, so the caller reports the op as not
+    audited instead of guessing."""
+    name = op.get("op")
     destination = op.get("destination")
     if not isinstance(destination, str):
         raise ValueError(
-            "kv_sdiffstore destination must be a string: %r"
-            % (destination,)
+            "%s destination must be a string: %r"
+            % (name, destination,)
         )
     keys = op.get("keys")
     if not isinstance(keys, list) or not keys:
         raise ValueError(
-            "kv_sdiffstore keys must be a non-empty list: %r" % (keys,)
+            "%s keys must be a non-empty list: %r" % (name, keys,)
         )
     if len(keys) > 1000:
         raise ValueError(
-            "kv_sdiffstore reads at most 1000 keys; narrow the list"
+            "%s reads at most 1000 keys; narrow the list" % name
         )
     for key in keys:
         if not isinstance(key, str):
             raise ValueError(
-                "kv_sdiffstore keys must be strings: %r" % (keys,)
+                "%s keys must be strings: %r" % (name, keys,)
             )
     return destination, list(keys)
 
 
-def _audit_sdiffstore(client, op):
-    """Audit one kv_sdiffstore op: the inputs and the destination
-    are probed live, because the store reads the inputs,
-    overwrites the destination wholesale and clears its TTL — or
-    creates it when it does not exist, or deletes it when the
-    result is empty. Cinder checks every input key's type before
-    any set is read, and a failed store leaves the destination
-    and its TTL untouched, so the audit follows that order; a
-    missing input counts as an empty set. The expected result is
-    probed with SDIFF, so a store that would write exactly what
-    the destination already holds is a safe no-op — cinder writes
-    nothing then and keeps the TTL — and a store that only adds
-    members to it loses nothing but the TTL. The destination may
-    itself be an input key, in which case the result was computed
-    from the pre-store sets and the members it leaves out are
-    dropped. Returns (verdict, line)."""
+def _audit_setstore(client, op):
+    """Audit one kv_sdiffstore / kv_sinterstore op: the inputs
+    and the destination are probed live, because the store reads
+    the inputs, overwrites the destination wholesale and clears
+    its TTL — or creates it when it does not exist, or deletes
+    it when the result is empty. Cinder checks every input key's
+    type before any set is read, and a failed store leaves the
+    destination and its TTL untouched, so the audit follows that
+    order; a missing input counts as an empty set. The expected
+    result is probed with the matching read (SDIFF / SINTER), so
+    a store that would write exactly what the destination
+    already holds is a safe no-op — cinder writes nothing then
+    and keeps the TTL — and a store that only adds members to it
+    loses nothing but the TTL. The destination may itself be an
+    input key, in which case the result was computed from the
+    pre-store sets and the members it leaves out are dropped.
+    Returns (verdict, line)."""
     name = op.get("op")
-    destination, keys = _sdiffstore_audit_args(op)
+    destination, keys = _setstore_audit_args(op)
     for key in keys:
         if client.command("EXISTS", key) == 0:
             continue
@@ -4038,7 +4042,9 @@ def _audit_sdiffstore(client, op):
                 % (name, destination, key, kind, size)
             )
     try:
-        expected = set(client.command("SDIFF", *keys) or [])
+        read_command = {"kv_sdiffstore": "SDIFF",
+                        "kv_sinterstore": "SINTER"}[name]
+        expected = set(client.command(read_command, *keys) or [])
     except RespError as exc:
         return "risky", (
             "%s %r — would fail: %s" % (name, destination, exc))
@@ -4920,8 +4926,8 @@ def _audit_write_op(client, op):
     so it is audited by _audit_pfmerge instead. kv_zunionstore,
     kv_zinterstore and kv_zdiffstore write a destination from
     several sources, so they are audited by _audit_zstore instead.
-    kv_sdiffstore writes a destination from several sets, so it is
-    audited by _audit_sdiffstore instead.
+    kv_sdiffstore and kv_sinterstore write a destination from
+    several sets, so they are audited by _audit_setstore instead.
     """
     name = op.get("op")
     if name not in WRITE_SAFETY_WRITE_OPS:
@@ -4973,10 +4979,10 @@ def _audit_write_op(client, op):
         # A sorted-set store writes a destination from several
         # sources, so it is audited on its own.
         return _audit_zstore(client, op)
-    if name == "kv_sdiffstore":
-        # An SDIFFSTORE writes a destination from several sets,
-        # so it is audited on its own.
-        return _audit_sdiffstore(client, op)
+    if name in ("kv_sdiffstore", "kv_sinterstore"):
+        # An SDIFFSTORE / SINTERSTORE writes a destination from
+        # several sets, so it is audited on its own.
+        return _audit_setstore(client, op)
     if name == "kv_xreadgroup":
         # XREADGROUP reads several streams at once — a group and a
         # consumer per call, not one key — so it is audited on its
