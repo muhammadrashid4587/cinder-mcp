@@ -1805,8 +1805,44 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_object",
+        "description": "Inspect a key's internals: OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ key. Pass `subcommand` as \"encoding\", \"idletime\", \"refcount\" or \"freq\". ENCODING answers the value's real internal representation — \"raw\" for a string, \"quicklist\" for a list, \"hashtable\" for a set or hash, \"skiplist\" for a sorted set, \"stream\" for a stream — or null when the key does not exist. IDLETIME answers whole seconds since the key was last read or written, or null when the key does not exist; calling it does not reset the clock. REFCOUNT and FREQ are honest errors on an existing key — cinder tracks no reference counts and evicts by LRU, not LFU, so there is nothing to report — and null on a missing key, as in Redis.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "subcommand": {"type": "string"},
+            },
+            "required": ["key", "subcommand"],
+        },
+    },
+    {
+        "name": "kv_smismember",
+        "description": "Test several values for membership in a set at once: SMISMEMBER key member [member ...]. Takes `members` as a list of member names. Returns one 0 or 1 per member, in order — 1 if the member is present, 0 if it is not or the key does not exist. At most 1000 members per call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "members": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["key", "members"],
+        },
+    },
+    {
+        "name": "kv_srandmember",
+        "description": "A random member (or members) of a set: SRANDMEMBER key [count]. Without a count returns one member as a string, or null when the key does not exist. With a count returns a list of member names: a positive count returns distinct members (at most the whole set), a negative count samples with replacement so members may repeat, and 0 returns an empty list. The set is not changed. At most 1000 members per call. Cinder has no WITHSCORES form for sets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "count": {"type": "integer"},
+            },
+            "required": ["key"],
+        },
+    },
+    {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem or kv_sismember plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lmove, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember or kv_srandmember plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1967,6 +2003,7 @@ BATCHABLE_TOOLS = {
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard", "kv_srem", "kv_sismember",
+    "kv_object", "kv_smismember", "kv_srandmember",
 }
 
 MAX_BATCH_OPS = 100
@@ -2096,7 +2133,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_lpushx", "kv_rpushx", "kv_ltrim", "kv_lmove",
     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard", "kv_srem",
-    "kv_sismember",
+    "kv_sismember", "kv_object", "kv_smismember", "kv_srandmember",
 }
 
 
@@ -3371,6 +3408,18 @@ def _op_argv(name, args):
         return ["SREM", _require(args, "key")] + _set_members_args(args, name)
     if name == "kv_sismember":
         return ["SISMEMBER", _require(args, "key"), _require(args, "member")]
+    if name == "kv_object":
+        subcommand, key = _object_args(args)
+        return ["OBJECT", subcommand.upper(), key]
+    if name == "kv_smismember":
+        return ["SMISMEMBER", _require(args, "key")] + \
+            _smismember_args(args)
+    if name == "kv_srandmember":
+        key, count = _srandmember_args(args)
+        cmd = ["SRANDMEMBER", key]
+        if count is not None:
+            cmd.append(count)
+        return cmd
     if name == "kv_zrange":
         key, start, stop, withscores, rev = _zrange_args(args)
         # A range both ends of which are non-negative has a known
@@ -6740,6 +6789,113 @@ def _call_zrandmember(client, args):
     )
 
 
+# The OBJECT subcommands cinder answers, and the ones it honestly
+# refuses: ENCODING and IDLETIME answer from the stored entry;
+# REFCOUNT and FREQ error on an existing key because cinder tracks
+# neither reference counts nor access frequencies, and answer null
+# on a missing key, as in Redis.
+OBJECT_SUBCOMMANDS = ("encoding", "idletime", "refcount", "freq")
+
+
+def _object_args(args):
+    """Validate a kv_object call: (subcommand, key). The subcommand
+    is one of encoding, idletime, refcount or freq, any case;
+    anything else fails as invalid params instead of sending a
+    command cinder would reject with an unknown-subcommand error."""
+    key = _require(args, "key")
+    subcommand = args.get("subcommand")
+    if not isinstance(subcommand, str) or \
+            subcommand.lower() not in OBJECT_SUBCOMMANDS:
+        raise ValueError(
+            "kv_object subcommand must be encoding, idletime, "
+            "refcount or freq"
+        )
+    return subcommand.lower(), key
+
+
+def _call_object(client, args):
+    """kv_object: OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ key. A
+    read: it answers from the stored entry and touches neither the
+    key's version nor its last-access stamp, so the audit treats it
+    as a read op. REFCOUNT and FREQ come back from cinder as errors
+    on an existing key — an honest refusal, not an invented number
+    — and the client surfaces them as server errors, as with
+    WRONGTYPE."""
+    return client.command(*_op_argv("kv_object", args))
+
+
+# The most members one kv_smismember call checks; a wider call fails
+# instead of sending a huge command to cinder.
+MAX_SMISMEMBER_MEMBERS = 1000
+
+
+def _smismember_args(args, name="kv_smismember"):
+    """The member names for an SMISMEMBER, as an argv list.
+    `members` must be a non-empty list of strings, at most
+    MAX_SMISMEMBER_MEMBERS; anything else fails the call instead
+    of sending a half-formed command."""
+    members = args.get("members")
+    if not isinstance(members, list) or not members:
+        raise ValueError("%s members must be a non-empty list" % name)
+    if len(members) > MAX_SMISMEMBER_MEMBERS:
+        raise ValueError(
+            "%s takes at most %d members, got %d"
+            % (name, MAX_SMISMEMBER_MEMBERS, len(members))
+        )
+    for member in members:
+        if not isinstance(member, str):
+            raise ValueError("%s members must be strings" % name)
+    return list(members)
+
+
+def _call_smismember(client, args):
+    """kv_smismember: one 0/1 per member, in order. A missing key
+    answers all 0s, as in Redis; a key holding a non-set errors
+    with WRONGTYPE. A read, so the audit treats it as a read op."""
+    return list(client.command(*_op_argv("kv_smismember", args)) or [])
+
+
+# The most members one kv_srandmember count call returns, in either
+# direction: a positive count is naturally capped by the set's size,
+# but a negative count samples with replacement and is unbounded in
+# cinder, so a huge one would ask it to build a huge reply.
+MAX_SRANDMEMBER_COUNT = 1000
+
+
+def _srandmember_args(args):
+    """Validate a kv_srandmember call: (key, count). count is
+    optional: without it the call returns one member (or null for a
+    missing key); with it, that many members. A positive count
+    returns distinct members, a negative count samples with
+    replacement, 0 returns an empty list. count is at most
+    MAX_SRANDMEMBER_COUNT in either direction."""
+    key = _require(args, "key")
+    count = args.get("count")
+    if count is not None:
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise ValueError("kv_srandmember count must be an integer")
+        if abs(count) > MAX_SRANDMEMBER_COUNT:
+            raise ValueError(
+                "kv_srandmember count must be between -%d and %d"
+                % (MAX_SRANDMEMBER_COUNT, MAX_SRANDMEMBER_COUNT)
+            )
+    return key, count
+
+
+def _call_srandmember(client, args):
+    """kv_srandmember: one random member, or `count` of them. A
+    positive count returns distinct members (at most the whole
+    set), a negative count samples with replacement, 0 returns an
+    empty list; a bare call returns one member string, or null for
+    a missing key. The call is read-only: the set is untouched, so
+    the audit treats it as a read op."""
+    key, count = _srandmember_args(args)
+    reply = client.command(*_op_argv("kv_srandmember", args))
+    if count is None:
+        return reply
+    return list(reply or [])
+
+
 def _call_zrevrank(client, args):
     """kv_zrevrank: the member's rank, highest score first, from
     cinder's native ZREVRANK (shipped in cinder 0.42.0) — one
@@ -7081,6 +7237,12 @@ def _call_single(client, name, args):
         return _call_zpop(client, args, name)
     if name == "kv_zrandmember":
         return _call_zrandmember(client, args)
+    if name == "kv_object":
+        return _call_object(client, args)
+    if name == "kv_smismember":
+        return _call_smismember(client, args)
+    if name == "kv_srandmember":
+        return _call_srandmember(client, args)
     if name == "kv_geodist":
         return _call_geodist(client, args)
     if name == "kv_geopos":

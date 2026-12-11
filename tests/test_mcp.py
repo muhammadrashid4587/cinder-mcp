@@ -348,6 +348,14 @@ class FakeCinder(threading.Thread):
         # Unix time of the last SAVE/BGSAVE, 0 when no save has
         # happened yet, as cinder's LASTSAVE reports it.
         self.last_save = 0
+        # Wall-clock time of each key's last read or write, for
+        # OBJECT IDLETIME: stamped by _get on a successful lookup
+        # and by the string-write branches that create a key
+        # without one, never by OBJECT itself, as in real cinder.
+        # A lookup of a missing key clears a stale stamp, so a
+        # key recreated later starts idle at 0 instead of
+        # inheriting the old key's clock.
+        self.last_access = {}
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -487,18 +495,22 @@ class FakeCinder(threading.Thread):
         self._note_changes(before, self._fingerprint())
         return reply
 
-    def _get(self, key):
+    def _get(self, key, touch=True):
         entry = self.store.get(key)
         if entry is None:
             # The key is gone, so any field TTLs recorded for it
             # are stale: a hash recreated under the same name
-            # starts with no expiries, as in real cinder.
+            # starts with no expiries, as in real cinder. Its
+            # last-access stamp goes too, so a recreation starts
+            # idle at 0.
             self.hexpires.pop(key, None)
+            self.last_access.pop(key, None)
             return None
         value, expires = entry
         if expires is not None and expires <= time.time():
             del self.store[key]
             self.hexpires.pop(key, None)
+            self.last_access.pop(key, None)
             return None
         if isinstance(value, dict):
             # A hash read reaps its expired fields first, as real
@@ -511,6 +523,11 @@ class FakeCinder(threading.Thread):
         else:
             # A key holding another type has no field TTLs.
             self.hexpires.pop(key, None)
+        if touch:
+            # A successful lookup is an access, so OBJECT
+            # IDLETIME restarts from here — except when the
+            # lookup is OBJECT itself, which passes touch=False.
+            self.last_access[key] = time.time()
         return value
 
     def _apply_expire(self, key, new_deadline, condition):
@@ -1009,12 +1026,14 @@ class FakeCinder(threading.Thread):
             if xx and not exists:
                 return self._bulk(None)
             self.store[key] = (value, expires)
+            self.last_access[key] = time.time()
             return "+OK\r\n"
         elif name == "MSET" and len(args) >= 2 and len(args) % 2 == 0:
             # Overwrites any type, as in real cinder; a duplicate key
             # in one call takes the last value.
             for i in range(0, len(args), 2):
                 self.store[args[i]] = (args[i + 1], None)
+                self.last_access[args[i]] = time.time()
             return "+OK\r\n"
         elif name == "MGET" and len(args) >= 1:
             # Unlike GET, a key holding a non-string is nil here, not
@@ -1050,6 +1069,7 @@ class FakeCinder(threading.Thread):
                 return "-ERR invalid expire time in 'setex' command\r\n"
             # Overwrites any type, like SET.
             self.store[args[0]] = (args[2], time.time() + seconds)
+            self.last_access[args[0]] = time.time()
             return "+OK\r\n"
         elif name == "GETSET" and len(args) == 2:
             value = self._get(args[0])
@@ -1659,6 +1679,126 @@ class FakeCinder(threading.Thread):
                 return ("-WRONGTYPE Operation against a key holding the "
                         "wrong kind of value\r\n")
             return ":1\r\n" if args[1] in value else ":0\r\n"
+        elif name == "SMISMEMBER" and len(args) >= 2:
+            # One 0/1 per member, in order; a missing key answers
+            # all 0s. The type check depends only on the key, so
+            # one probe up front proves the whole call, as in real
+            # cinder.
+            value = self._get(args[0])
+            if value is None:
+                return "*%d\r\n" % (len(args) - 1) + "".join(
+                    ":0\r\n" for _ in args[1:])
+            if not isinstance(value, set):
+                return ("-WRONGTYPE Operation against a key holding the "
+                        "wrong kind of value\r\n")
+            return "*%d\r\n" % (len(args) - 1) + "".join(
+                ":1\r\n" if member in value else ":0\r\n"
+                for member in args[1:])
+        elif name == "SRANDMEMBER" and len(args) in (1, 2):
+            # One random member, or `count` of them — a positive
+            # count returns distinct members (at most the whole
+            # set), a negative count samples with replacement, 0
+            # returns an empty array. A missing key is nil for the
+            # bare form and an empty array for the count form, as
+            # in real cinder.
+            count = None
+            if len(args) == 2:
+                try:
+                    count = int(args[1])
+                except ValueError:
+                    return ("-ERR value is not an integer or out of "
+                            "range\r\n")
+            value = self._get(args[0])
+            if value is None:
+                if count is None:
+                    return self._bulk(None)
+                return "*0\r\n"
+            if not isinstance(value, set):
+                return ("-WRONGTYPE Operation against a key holding the "
+                        "wrong kind of value\r\n")
+            members = sorted(value)
+            if not members:
+                if count is None:
+                    return self._bulk(None)
+                return "*0\r\n"
+            if count is None:
+                return self._bulk(random.choice(members))
+            if count == 0:
+                return "*0\r\n"
+            if count > 0:
+                picked = random.sample(members, min(count, len(members)))
+            else:
+                picked = [random.choice(members) for _ in range(-count)]
+            return "*%d\r\n" % len(picked) + "".join(
+                self._bulk(m) for m in picked)
+        elif name == "OBJECT":
+            # OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ key, or OBJECT
+            # HELP: introspection on a key, as in Redis. ENCODING
+            # answers the value's real internal representation —
+            # a string is a separately allocated buffer ("raw"), a
+            # list a single circular buffer ("quicklist"), a set or
+            # hash an array plus a dict ("hashtable"), a sorted set
+            # a skip list plus a dict ("skiplist"), a stream a
+            # stream; a HyperLogLog is a string value, so "raw".
+            # IDLETIME answers whole seconds since the key was
+            # last read or written, from last_access. REFCOUNT and
+            # FREQ are honest errors, not invented numbers. A
+            # missing key answers nil for every subcommand. OBJECT
+            # is a read: the lookup passes touch=False, so it
+            # never resets the clock it reports.
+            if len(args) == 1 and args[0].upper() == "HELP":
+                help_lines = [
+                    "OBJECT <subcommand> [<arg> [value] [opt] ...]. "
+                    "Subcommands are:",
+                    "ENCODING <key>",
+                    "    Return the encoding of the object stored at "
+                    "<key>.",
+                    "IDLETIME <key>",
+                    "    Return the idle time of the object stored at "
+                    "<key>, in seconds.",
+                    "REFCOUNT <key>",
+                    "    Not supported: cinder does not track "
+                    "reference counts.",
+                    "FREQ <key>",
+                    "    Not supported: cinder evicts by LRU, not LFU.",
+                    "HELP",
+                    "    Return this help.",
+                ]
+                return "*%d\r\n" % len(help_lines) + "".join(
+                    self._bulk(line) for line in help_lines)
+            if len(args) != 2:
+                return ("-ERR wrong number of arguments for 'object' "
+                        "command\r\n")
+            subcommand = args[0].upper()
+            if subcommand not in ("ENCODING", "IDLETIME", "REFCOUNT",
+                                  "FREQ"):
+                return ("-ERR Unknown subcommand or wrong number of "
+                        "arguments for 'object'. Try OBJECT HELP.\r\n")
+            value = self._get(args[1], touch=False)
+            if value is None:
+                return self._bulk(None)
+            if subcommand == "ENCODING":
+                if isinstance(value, str) or isinstance(value, HLL):
+                    encoding = "raw"
+                elif isinstance(value, list):
+                    encoding = "quicklist"
+                elif isinstance(value, (set, dict)):
+                    encoding = "hashtable"
+                elif isinstance(value, ZSet):
+                    encoding = "skiplist"
+                else:
+                    encoding = "stream"
+                return self._bulk(encoding)
+            if subcommand == "IDLETIME":
+                idle = int(time.time()
+                           - self.last_access.get(args[1], time.time()))
+                return ":%d\r\n" % max(idle, 0)
+            if subcommand == "REFCOUNT":
+                return ("-ERR OBJECT REFCOUNT is not supported: cinder "
+                        "does not track reference counts\r\n")
+            return ("-ERR OBJECT FREQ is not supported: cinder evicts "
+                    "by LRU, not LFU, so it tracks no access "
+                    "frequency\r\n")
         elif name == "HSET" and len(args) >= 3 and len(args) % 2 == 1:
             value = self._get(args[0])
             if value is not None and not isinstance(value, dict):
@@ -5138,6 +5278,7 @@ class McpTests(unittest.TestCase):
                     "kv_rename", "kv_renamenx", "kv_copy", "kv_unlink",
                     "kv_sadd", "kv_smembers", "kv_sscan", "kv_scard",
                     "kv_srem", "kv_sismember",
+                    "kv_object", "kv_smismember", "kv_srandmember",
                     "kv_batch"]
         )
 
@@ -21468,7 +21609,379 @@ class McpTests(unittest.TestCase):
             {"a": 1.0, "b": 2.0},
         )
 
-    def test_resources_list_returns_info_metrics_changes_and_key_template(self):
+    def test_tools_call_object_encoding(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "str", "value": "hello"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_lpush",
+            "arguments": {"key": "lst", "elements": ["a"]},
+        })
+        self._call("tools/call", 3, {
+            "name": "kv_sadd",
+            "arguments": {"key": "myset", "members": ["a", "b"]},
+        })
+        self._call("tools/call", 4, {
+            "name": "kv_hset",
+            "arguments": {"key": "h", "fields": {"f": "v"}},
+        })
+        self._call("tools/call", 5, {
+            "name": "kv_zadd",
+            "arguments": {"key": "z", "members": {"m": 1}},
+        })
+        self._call("tools/call", 6, {
+            "name": "kv_xadd",
+            "arguments": {"key": "s", "fields": {"f": "v"}},
+        })
+        self._call("tools/call", 7, {
+            "name": "kv_pfadd",
+            "arguments": {"key": "hll", "elements": ["x"]},
+        })
+        expected = {
+            "str": "raw", "lst": "quicklist", "myset": "hashtable",
+            "h": "hashtable", "z": "skiplist", "s": "stream",
+            "hll": "raw",
+        }
+        for i, (key, encoding) in enumerate(expected.items()):
+            reply = self._call("tools/call", i + 8, {
+                "name": "kv_object",
+                "arguments": {"key": key, "subcommand": "encoding"},
+            })
+            self.assertEqual(
+                reply["result"]["content"][0]["text"], encoding, key)
+        # The subcommand is case-insensitive, and a missing key is
+        # null, not an error.
+        upper = self._call("tools/call", 20, {
+            "name": "kv_object",
+            "arguments": {"key": "str", "subcommand": "ENCODING"},
+        })
+        self.assertEqual(upper["result"]["content"][0]["text"], "raw")
+        ghost = self._call("tools/call", 21, {
+            "name": "kv_object",
+            "arguments": {"key": "ghost", "subcommand": "encoding"},
+        })
+        self.assertEqual(ghost["result"]["content"][0]["text"], "null")
+
+    def test_tools_call_object_idletime(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "idle", "value": "v"},
+        })
+        fresh = self._call("tools/call", 2, {
+            "name": "kv_object",
+            "arguments": {"key": "idle", "subcommand": "idletime"},
+        })
+        self.assertEqual(int(fresh["result"]["content"][0]["text"]), 0)
+        # A missing key is null.
+        ghost = self._call("tools/call", 3, {
+            "name": "kv_object",
+            "arguments": {"key": "ghost", "subcommand": "idletime"},
+        })
+        self.assertEqual(ghost["result"]["content"][0]["text"], "null")
+        # The clock runs: after a sleep the key has been idle a
+        # whole second, and asking twice does not reset it —
+        # OBJECT never stamps the access clock.
+        time.sleep(1.2)
+        idle = self._call("tools/call", 4, {
+            "name": "kv_object",
+            "arguments": {"key": "idle", "subcommand": "idletime"},
+        })
+        self.assertGreaterEqual(
+            int(idle["result"]["content"][0]["text"]), 1)
+        again = self._call("tools/call", 5, {
+            "name": "kv_object",
+            "arguments": {"key": "idle", "subcommand": "idletime"},
+        })
+        self.assertGreaterEqual(
+            int(again["result"]["content"][0]["text"]), 1)
+        # A real read resets the clock to zero.
+        self._call("tools/call", 6, {
+            "name": "kv_get", "arguments": {"key": "idle"},
+        })
+        reset = self._call("tools/call", 7, {
+            "name": "kv_object",
+            "arguments": {"key": "idle", "subcommand": "idletime"},
+        })
+        self.assertEqual(int(reset["result"]["content"][0]["text"]), 0)
+
+    def test_tools_call_object_refcount_freq_and_bad_arguments(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        # REFCOUNT and FREQ are honest errors on an existing key —
+        # cinder tracks neither — and null on a missing key.
+        for i, subcommand in enumerate(["refcount", "freq"]):
+            reply = self._call("tools/call", i + 2, {
+                "name": "kv_object",
+                "arguments": {"key": "plain",
+                              "subcommand": subcommand},
+            })
+            self.assertIn("error", reply, subcommand)
+            self.assertEqual(reply["error"]["code"], -32000, subcommand)
+            self.assertIn(subcommand, reply["error"]["message"].lower())
+        for i, subcommand in enumerate(["refcount", "freq"]):
+            ghost = self._call("tools/call", i + 4, {
+                "name": "kv_object",
+                "arguments": {"key": "ghost",
+                              "subcommand": subcommand},
+            })
+            self.assertEqual(
+                ghost["result"]["content"][0]["text"], "null")
+        # A bad subcommand, a missing key or subcommand, or a
+        # non-string subcommand fails as invalid params instead of
+        # as a server error.
+        cases = [
+            {"name": "kv_object",
+             "arguments": {"key": "plain", "subcommand": "bogus"}},
+            {"name": "kv_object", "arguments": {"key": "plain"}},
+            {"name": "kv_object",
+             "arguments": {"subcommand": "encoding"}},
+            {"name": "kv_object",
+             "arguments": {"key": "plain", "subcommand": 3}},
+            {"name": "kv_object", "arguments": {}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 6, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_smismember(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "s", "members": ["a", "b", "c"]},
+        })
+        reply = self._call("tools/call", 2, {
+            "name": "kv_smismember",
+            "arguments": {"key": "s", "members": ["a", "ghost", "b"]},
+        })
+        self.assertEqual(
+            json.loads(reply["result"]["content"][0]["text"]), [1, 0, 1])
+        # A missing key answers all 0s, one per member asked.
+        ghost = self._call("tools/call", 3, {
+            "name": "kv_smismember",
+            "arguments": {"key": "ghost", "members": ["a", "b"]},
+        })
+        self.assertEqual(
+            json.loads(ghost["result"]["content"][0]["text"]), [0, 0])
+        # A repeated member is answered per position.
+        twice = self._call("tools/call", 4, {
+            "name": "kv_smismember",
+            "arguments": {"key": "s", "members": ["a", "a"]},
+        })
+        self.assertEqual(
+            json.loads(twice["result"]["content"][0]["text"]), [1, 1])
+
+    def test_tools_call_smismember_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_smismember", "arguments": {}},
+            {"name": "kv_smismember",
+             "arguments": {"key": "s"}},
+            {"name": "kv_smismember",
+             "arguments": {"key": "s", "members": []}},
+            {"name": "kv_smismember",
+             "arguments": {"key": "s", "members": "a"}},
+            {"name": "kv_smismember",
+             "arguments": {"key": "s", "members": ["a", 1]}},
+            {"name": "kv_smismember",
+             "arguments": {"key": "s",
+                           "members": ["m"] * 1001}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_smismember_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        reply = self._call("tools/call", 2, {
+            "name": "kv_smismember",
+            "arguments": {"key": "plain", "members": ["a"]},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+
+    def test_tools_call_srandmember(self):
+        self._call("tools/call", 1, {
+            "name": "kv_sadd",
+            "arguments": {"key": "tags", "members": ["a", "b", "c"]},
+        })
+        # The bare form returns one member of the set; the member
+        # is random, so the test checks membership, not identity.
+        one = self._call("tools/call", 2, {
+            "name": "kv_srandmember", "arguments": {"key": "tags"},
+        })
+        self.assertIn(
+            one["result"]["content"][0]["text"], ["a", "b", "c"])
+        # A positive count returns that many distinct members.
+        two = self._call("tools/call", 3, {
+            "name": "kv_srandmember",
+            "arguments": {"key": "tags", "count": 2},
+        })
+        members = json.loads(two["result"]["content"][0]["text"])
+        self.assertEqual(len(members), 2)
+        self.assertEqual(len(set(members)), 2)
+        self.assertTrue(set(members) <= {"a", "b", "c"})
+        # A count past the end returns the whole set, distinct.
+        everything = self._call("tools/call", 4, {
+            "name": "kv_srandmember",
+            "arguments": {"key": "tags", "count": 5},
+        })
+        self.assertEqual(
+            set(json.loads(everything["result"]["content"][0]["text"])),
+            {"a", "b", "c"},
+        )
+        # A negative count samples with replacement: five members,
+        # each in the set, and a repeat is allowed.
+        replaced = self._call("tools/call", 5, {
+            "name": "kv_srandmember",
+            "arguments": {"key": "tags", "count": -5},
+        })
+        members = json.loads(replaced["result"]["content"][0]["text"])
+        self.assertEqual(len(members), 5)
+        self.assertTrue(set(members) <= {"a", "b", "c"})
+        # A negative count on a one-member set answers that member
+        # every time — the with-replacement case, pinned down.
+        self._call("tools/call", 6, {
+            "name": "kv_sadd",
+            "arguments": {"key": "only", "members": ["solo"]},
+        })
+        solo = self._call("tools/call", 7, {
+            "name": "kv_srandmember",
+            "arguments": {"key": "only", "count": -3},
+        })
+        self.assertEqual(
+            json.loads(solo["result"]["content"][0]["text"]),
+            ["solo", "solo", "solo"])
+        # A count of 0 returns an empty list.
+        none = self._call("tools/call", 8, {
+            "name": "kv_srandmember",
+            "arguments": {"key": "tags", "count": 0},
+        })
+        self.assertEqual(
+            json.loads(none["result"]["content"][0]["text"]), [])
+        # A missing key is null for the bare form and an empty list
+        # for the count form; the set is untouched by sampling.
+        ghost = self._call("tools/call", 9, {
+            "name": "kv_srandmember", "arguments": {"key": "ghost"},
+        })
+        self.assertEqual(ghost["result"]["content"][0]["text"], "null")
+        ghost_many = self._call("tools/call", 10, {
+            "name": "kv_srandmember",
+            "arguments": {"key": "ghost", "count": 2},
+        })
+        self.assertEqual(
+            json.loads(ghost_many["result"]["content"][0]["text"]), [])
+        still_there = self._call("tools/call", 11, {
+            "name": "kv_scard", "arguments": {"key": "tags"},
+        })
+        self.assertEqual(still_there["result"]["content"][0]["text"], "3")
+
+    def test_tools_call_srandmember_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_srandmember", "arguments": {}},
+            {"name": "kv_srandmember",
+             "arguments": {"key": "s", "count": "2"}},
+            {"name": "kv_srandmember",
+             "arguments": {"key": "s", "count": True}},
+            {"name": "kv_srandmember",
+             "arguments": {"key": "s", "count": 1001}},
+            {"name": "kv_srandmember",
+             "arguments": {"key": "s", "count": -1001}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_srandmember_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        for i, call in enumerate([
+            {"name": "kv_srandmember", "arguments": {"key": "plain"}},
+            {"name": "kv_srandmember",
+             "arguments": {"key": "plain", "count": 2}},
+        ]):
+            reply = self._call("tools/call", i + 2, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32000, call)
+
+    def test_tools_call_object_smismember_srandmember_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_sadd", "key": "s",
+                 "members": ["a", "b", "c"]},
+                {"op": "kv_object", "key": "s",
+                 "subcommand": "encoding"},
+                {"op": "kv_smismember", "key": "s",
+                 "members": ["a", "ghost", "c"]},
+                {"op": "kv_srandmember", "key": "s", "count": 2},
+                {"op": "kv_srandmember", "key": "s"},
+                {"op": "kv_object", "key": "ghost",
+                 "subcommand": "encoding"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 6)
+        self.assertEqual(summary["results"][0]["result"], 3)
+        self.assertEqual(summary["results"][1]["result"], "hashtable")
+        self.assertEqual(summary["results"][2]["result"], [1, 0, 1])
+        members = summary["results"][3]["result"]
+        self.assertEqual(len(members), 2)
+        self.assertEqual(len(set(members)), 2)
+        self.assertTrue(set(members) <= {"a", "b", "c"})
+        self.assertIn(summary["results"][4]["result"], ["a", "b", "c"])
+        self.assertIsNone(summary["results"][5]["result"])
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s2",
+                 "members": ["x", "y"]},
+                {"op": "kv_object", "key": "s2",
+                 "subcommand": "encoding"},
+                {"op": "kv_smismember", "key": "s2",
+                 "members": ["x", "ghost"]},
+                {"op": "kv_srandmember", "key": "s2", "count": -3},
+                {"op": "kv_object", "key": "s2",
+                 "subcommand": "refcount"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["results"][0]["result"], 2)
+        self.assertEqual(summary["results"][1]["result"], "hashtable")
+        self.assertEqual(summary["results"][2]["result"], [1, 0])
+        members = summary["results"][3]["result"]
+        self.assertEqual(len(members), 3)
+        self.assertTrue(set(members) <= {"x", "y"})
+        # An EXEC-time REFCOUNT error is recorded in place, like
+        # any other EXEC-time failure — the rest still run.
+        self.assertFalse(summary["results"][4]["ok"])
+        self.assertIn("REFCOUNT", summary["results"][4]["error"])
+        # Bad arguments fail an atomic batch up front, before
+        # anything runs.
+        bad = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_sadd", "key": "s3", "members": ["a"]},
+                {"op": "kv_smismember", "key": "s3", "members": []},
+            ]},
+        })
+        self.assertIn("error", bad)
+        self.assertEqual(bad["error"]["code"], -32602)
+        untouched = self._call("tools/call", 4, {
+            "name": "kv_exists", "arguments": {"key": "s3"},
+        })
+        self.assertEqual(untouched["result"]["content"][0]["text"], "0")
         listed = self._call("resources/list", 1)
         resources = listed["result"]["resources"]
         self.assertEqual(len(resources), 7)
@@ -22898,7 +23411,9 @@ class McpTests(unittest.TestCase):
         # reported "not a write op" instead of "is a read, not a
         # write" — the wrong message for a read. All nineteen are
         # pure reads: they change no key, so the audit skips them
-        # the same way it skips kv_get.
+        # the same way it skips kv_get. The three read tools added
+        # since — kv_object, kv_smismember and kv_srandmember —
+        # are reads too, and report the same way.
         plan = [
             {"op": "kv_hget", "key": "a", "field": "f"},
             {"op": "kv_hgetall", "key": "a"},
@@ -22919,9 +23434,12 @@ class McpTests(unittest.TestCase):
             {"op": "kv_zrank", "key": "a", "member": "m"},
             {"op": "kv_zrevrank", "key": "a", "member": "m"},
             {"op": "kv_zscore", "key": "a", "member": "m"},
+            {"op": "kv_object", "key": "a", "subcommand": "encoding"},
+            {"op": "kv_smismember", "key": "a", "members": ["m"]},
+            {"op": "kv_srandmember", "key": "a"},
         ]
         text = self._write_safety_text(plan)
-        self.assertIn("Plan: 19 op(s), 0 audited, 19 not audited.", text)
+        self.assertIn("Plan: 22 op(s), 0 audited, 22 not audited.", text)
         for index, op in enumerate(plan):
             self.assertIn(
                 "op %d: %s is a read, not a write" % (index, op["op"]),
@@ -31743,6 +32261,273 @@ class LiveCinderCopyUnlinkTests(unittest.TestCase):
             "'cpa:todo' already exists and replace was not given",
             safe,
         )
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderObjectSmismemberSrandmemberTests(unittest.TestCase):
+    """kv_object / kv_smismember / kv_srandmember against a real
+    cinder instance.
+
+    The fake server above proves the tool wiring; this proves the
+    commands themselves on cinder 0.102.0: OBJECT ENCODING answers
+    the real internal representation for every type, IDLETIME
+    counts whole seconds since the last read or write and is not
+    reset by asking, REFCOUNT and FREQ are honest errors on an
+    existing key and null on a missing one; SMISMEMBER answers
+    one 0/1 per member; SRANDMEMBER samples bare, counted, and
+    with replacement. Runs on scratch port 7784 with a throwaway
+    data dir under ~/tmp.
+    """
+
+    PORT = 7784
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"), "cinder-mcp-live-object-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            # Scalar results (an encoding, "OK") are raw text.
+            return text
+
+    def test_live_object_encoding(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "str", "value": "hello"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_rpush", {"key": "lst",
+                                    "elements": ["a", "b"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "myset",
+                                   "members": ["a", "b"]}),
+            2)
+        self.assertEqual(
+            self._tool("kv_hset", {"key": "h",
+                                   "fields": {"f": "v"}}),
+            1)
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "z",
+                                   "members": {"m": 1}}),
+            1)
+        self.assertEqual(
+            self._tool("kv_xadd", {"key": "s", "id": "1000-0",
+                                   "fields": {"f": "v"}}),
+            "1000-0")
+        self.assertEqual(
+            self._tool("kv_pfadd", {"key": "hll",
+                                    "elements": ["x"]}),
+            1)
+        expected = {
+            "str": "raw", "lst": "quicklist", "myset": "hashtable",
+            "h": "hashtable", "z": "skiplist", "s": "stream",
+            "hll": "raw",
+        }
+        for key, encoding in expected.items():
+            self.assertEqual(
+                self._tool("kv_object",
+                           {"key": key, "subcommand": "encoding"}),
+                encoding, key)
+        self.assertIsNone(
+            self._tool("kv_object",
+                       {"key": "ghost", "subcommand": "encoding"}))
+
+    def test_live_object_idletime(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "idle", "value": "v"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_object",
+                       {"key": "idle", "subcommand": "idletime"}),
+            0)
+        self.assertIsNone(
+            self._tool("kv_object",
+                       {"key": "ghost", "subcommand": "idletime"}))
+        # The clock runs: after a sleep the key has been idle a
+        # whole second, and asking twice does not reset it.
+        time.sleep(1.2)
+        self.assertGreaterEqual(
+            self._tool("kv_object",
+                       {"key": "idle", "subcommand": "idletime"}),
+            1)
+        self.assertGreaterEqual(
+            self._tool("kv_object",
+                       {"key": "idle", "subcommand": "idletime"}),
+            1)
+        # A real read resets the clock to zero.
+        self.assertEqual(
+            self._tool("kv_get", {"key": "idle"}), "v")
+        self.assertEqual(
+            self._tool("kv_object",
+                       {"key": "idle", "subcommand": "idletime"}),
+            0)
+
+    def test_live_object_refcount_freq(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "plain", "value": "v"}),
+            "OK")
+        for subcommand in ("refcount", "freq"):
+            reply = self._call("tools/call", 1, {
+                "name": "kv_object",
+                "arguments": {"key": "plain",
+                              "subcommand": subcommand},
+            })
+            self.assertIn("error", reply, subcommand)
+            self.assertEqual(reply["error"]["code"], -32000,
+                             subcommand)
+            self.assertIn(subcommand,
+                          reply["error"]["message"].lower())
+        for subcommand in ("refcount", "freq"):
+            self.assertIsNone(
+                self._tool("kv_object",
+                           {"key": "ghost",
+                            "subcommand": subcommand}))
+
+    def test_live_smismember(self):
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "smem",
+                                   "members": ["a", "b", "c"]}),
+            3)
+        self.assertEqual(
+            self._tool("kv_smismember",
+                       {"key": "smem",
+                        "members": ["a", "ghost", "b"]}),
+            [1, 0, 1])
+        self.assertEqual(
+            self._tool("kv_smismember",
+                       {"key": "ghost", "members": ["a"]}),
+            [0])
+        self.assertEqual(
+            self._tool("kv_set", {"key": "plain", "value": "v"}),
+            "OK")
+        reply = self._call("tools/call", 1, {
+            "name": "kv_smismember",
+            "arguments": {"key": "plain", "members": ["a"]},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+
+    def test_live_srandmember(self):
+        self.assertEqual(
+            self._tool("kv_sadd", {"key": "srand",
+                                   "members": ["a", "b", "c"]}),
+            3)
+        self.assertIn(
+            self._tool("kv_srandmember", {"key": "srand"}),
+            ["a", "b", "c"])
+        two = self._tool("kv_srandmember",
+                         {"key": "srand", "count": 2})
+        self.assertEqual(len(two), 2)
+        self.assertEqual(len(set(two)), 2)
+        self.assertTrue(set(two) <= {"a", "b", "c"})
+        replaced = self._tool("kv_srandmember",
+                              {"key": "srand", "count": -5})
+        self.assertEqual(len(replaced), 5)
+        self.assertTrue(set(replaced) <= {"a", "b", "c"})
+        self.assertEqual(
+            self._tool("kv_srandmember",
+                       {"key": "srand", "count": 0}),
+            [])
+        self.assertEqual(
+            set(self._tool("kv_srandmember",
+                           {"key": "srand", "count": 99})),
+            {"a", "b", "c"})
+        self.assertIsNone(
+            self._tool("kv_srandmember", {"key": "ghost"}))
+        self.assertEqual(
+            self._tool("kv_srandmember",
+                       {"key": "ghost", "count": 3}),
+            [])
+        self.assertEqual(
+            self._tool("kv_scard", {"key": "srand"}), 3)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "plain2", "value": "v"}),
+            "OK")
+        reply = self._call("tools/call", 1, {
+            "name": "kv_srandmember",
+            "arguments": {"key": "plain2"},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+
+    def test_live_object_smismember_srandmember_in_batch(self):
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_sadd", "key": "bs",
+             "members": ["a", "b", "c"]},
+            {"op": "kv_object", "key": "bs",
+             "subcommand": "encoding"},
+            {"op": "kv_smismember", "key": "bs",
+             "members": ["a", "ghost"]},
+            {"op": "kv_srandmember", "key": "bs", "count": 2},
+        ]})
+        self.assertEqual(plain["ok"], 4)
+        self.assertEqual(plain["results"][0]["result"], 3)
+        self.assertEqual(plain["results"][1]["result"], "hashtable")
+        self.assertEqual(plain["results"][2]["result"], [1, 0])
+        members = plain["results"][3]["result"]
+        self.assertEqual(len(members), 2)
+        self.assertTrue(set(members) <= {"a", "b", "c"})
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sadd", "key": "bs2",
+             "members": ["x", "y"]},
+            {"op": "kv_object", "key": "bs2",
+             "subcommand": "idletime"},
+            {"op": "kv_srandmember", "key": "bs2"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(atomic["results"][0]["result"], 2)
+        self.assertEqual(atomic["results"][1]["result"], 0)
+        self.assertIn(atomic["results"][2]["result"], ["x", "y"])
 
 
 if __name__ == "__main__":
