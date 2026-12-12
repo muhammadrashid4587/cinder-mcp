@@ -554,10 +554,14 @@ class FakeCinder(threading.Thread):
         else:
             # A key holding another type has no field TTLs.
             self.hexpires.pop(key, None)
-        if touch:
+        client = getattr(self._local, "client", None) or {}
+        if touch and not client.get("no_touch"):
             # A successful lookup is an access, so OBJECT
             # IDLETIME restarts from here — except when the
-            # lookup is OBJECT itself, which passes touch=False.
+            # lookup is OBJECT itself, which passes
+            # touch=False, and except under CLIENT NO-TOUCH
+            # (cinder 0.136.0), which keeps this connection's
+            # accesses from moving the stamp.
             self.last_access[key] = time.time()
         return value
 
@@ -775,6 +779,12 @@ class FakeCinder(threading.Thread):
             "connected": time.time(), "last": time.time(),
             "cmd": "NULL", "in_multi": False, "queue_len": 0,
             "sock": conn, "dead": False,
+            # CLIENT TRACKING / NO-EVICT / NO-TOUCH state
+            # (cinder 0.136.0), dropped on RESET/disconnect.
+            "tracking": False, "bcast": False, "prefixes": [],
+            "optin": False, "optout": False, "noloop": False,
+            "redirect": -1, "caching": None,
+            "no_evict": False, "no_touch": False,
         }
         self._local.client = state
         self._clients[state["id"]] = state
@@ -881,6 +891,18 @@ class FakeCinder(threading.Thread):
                         state["name"] = ""
                         state["lib-name"] = ""
                         state["lib-ver"] = ""
+                        # Tracking and the NO-EVICT/NO-TOUCH
+                        # flags drop with it too (0.136.0).
+                        state["tracking"] = False
+                        state["bcast"] = False
+                        state["prefixes"] = []
+                        state["optin"] = False
+                        state["optout"] = False
+                        state["noloop"] = False
+                        state["redirect"] = -1
+                        state["caching"] = None
+                        state["no_evict"] = False
+                        state["no_touch"] = False
                         self._reply(conn, "+RESET\r\n")
                 elif name == "DISCARD":
                     if not in_multi:
@@ -991,19 +1013,31 @@ class FakeCinder(threading.Thread):
         cinder 0.133.0's field order. qbuf/obl are 0 and events
         r: the fake does not buffer like the epoll loop does."""
         now = time.time()
+        flags = ""
+        if state["in_multi"]:
+            flags += "x"
+        if state.get("no_evict"):
+            flags += "e"
+        if state.get("tracking"):
+            flags += "t"
+        if state.get("no_touch"):
+            flags += "T"
+        if state.get("redirect", -1) != -1 and \
+                state["redirect"] not in self._clients:
+            flags += "R"
         return (
             "id=%d addr=%s laddr=%s fd=%d name=%s age=%d "
             "idle=%d flags=%s db=0 multi=%d qbuf=0 obl=0 "
             "events=r cmd=%s user=default resp=2 lib-name=%s "
-            "lib-ver=%s" % (
+            "lib-ver=%s redir=%d" % (
                 state["id"], state["addr"], state["laddr"],
                 state["fd"], state["name"],
                 max(0, int(now - state["connected"])),
                 max(0, int(now - state["last"])),
-                "x" if state["in_multi"] else "N",
+                flags or "N",
                 state["queue_len"] if state["in_multi"] else -1,
                 state["cmd"], state["lib-name"],
-                state["lib-ver"]))
+                state["lib-ver"], state.get("redirect", -1)))
 
     @staticmethod
     def _label_valid(value):
@@ -1279,7 +1313,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.135.0")),
+                     ("version", self._bulk("0.136.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -1290,12 +1324,17 @@ class FakeCinder(threading.Thread):
                 self._bulk(k) + v for k, v in pairs)
         elif name == "CLIENT":
             # CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|KILL|
-            # PAUSE|UNPAUSE|HELP (cinder 0.133.0, KILL
-            # 0.134.0, PAUSE/UNPAUSE 0.135.0):
-            # per-connection state, NOAUTH-gated by _handle
-            # like everything but AUTH / HELLO / QUIT / RESET,
-            # queued inside MULTI by _handle and run here at
-            # EXEC. TRACKING and friends are the
+            # PAUSE|UNPAUSE|TRACKING|TRACKINGINFO|GETREDIR|
+            # CACHING|NO-EVICT|NO-TOUCH|HELP (cinder 0.133.0,
+            # KILL 0.134.0, PAUSE/UNPAUSE 0.135.0, TRACKING
+            # family 0.136.0): per-connection state,
+            # NOAUTH-gated by _handle like everything but
+            # AUTH / HELLO / QUIT / RESET, queued inside
+            # MULTI by _handle and run here at EXEC. The
+            # tracking state, flags, and errors are modeled;
+            # invalidate-array delivery is not — this bridge
+            # never reads them, and the live test proves the
+            # real delivery. REPLY / UNBLOCK are the
             # unknown-subcommand error.
             state = self._local.client
             state["cmd"] = "client"
@@ -1349,11 +1388,30 @@ class FakeCinder(threading.Thread):
                     "UNPAUSE",
                     "    Resume commands suspended by "
                     "CLIENT PAUSE.",
+                    "TRACKING <ON|OFF> [REDIRECT <id>] [BCAST]",
+                    "         [PREFIX <prefix> [...]] [OPTIN] "
+                    "[OPTOUT] [NOLOOP]",
+                    "    Control server-assisted client-side "
+                    "caching.",
+                    "TRACKINGINFO",
+                    "    Report tracking status for the "
+                    "current connection.",
+                    "GETREDIR",
+                    "    Return the client ID tracking is "
+                    "redirected to, or -1.",
+                    "CACHING <YES|NO>",
+                    "    Track (or not) the keys in the next "
+                    "read command.",
+                    "NO-EVICT <ON|OFF>",
+                    "    Protect the current connection from "
+                    "client eviction.",
+                    "NO-TOUCH <ON|OFF>",
+                    "    Do not touch LRU/idle stamps of "
+                    "accessed keys.",
                     "HELP",
                     "    Return this help.",
-                    "TRACKING and the other Redis CLIENT "
-                    "subcommands are",
-                    "    not implemented yet.",
+                    "REPLY and UNBLOCK are not implemented "
+                    "yet.",
                 ]
                 return "*%d\r\n" % len(help_lines) + "".join(
                     self._bulk(line) for line in help_lines)
@@ -1535,6 +1593,133 @@ class FakeCinder(threading.Thread):
                 # Still OK when nothing is paused.
                 self._pause_until = 0
                 self._pause_write_only = False
+                return "+OK\r\n"
+            if sub == "TRACKING" and len(args) >= 2:
+                # CLIENT TRACKING ON|OFF [REDIRECT id]
+                # [BCAST] [PREFIX prefix ...] [OPTIN]
+                # [OPTOUT] [NOLOOP] (cinder 0.136.0), with
+                # cinder's errors: options with OFF, a bad
+                # redirect id, PREFIX without BCAST, and
+                # OPTIN with OPTOUT are refused and change
+                # nothing; a redirect to this connection
+                # itself reads back as -1.
+                mode = args[1].upper()
+                if mode not in ("ON", "OFF"):
+                    return "-ERR syntax error\r\n"
+                if mode == "OFF":
+                    if len(args) > 2:
+                        return "-ERR syntax error\r\n"
+                    state["tracking"] = False
+                    state["bcast"] = False
+                    state["prefixes"] = []
+                    state["optin"] = False
+                    state["optout"] = False
+                    state["noloop"] = False
+                    state["redirect"] = -1
+                    state["caching"] = None
+                    return "+OK\r\n"
+                redirect = -1
+                bcast = optin = optout = noloop = False
+                prefixes = []
+                i = 2
+                while i < len(args):
+                    opt = args[i].upper()
+                    if opt == "REDIRECT" and i + 1 < len(args):
+                        try:
+                            redirect = int(args[i + 1])
+                        except ValueError:
+                            return "-ERR syntax error\r\n"
+                        if redirect < 1:
+                            return "-ERR syntax error\r\n"
+                        i += 2
+                    elif opt == "BCAST":
+                        bcast = True
+                        i += 1
+                    elif opt == "PREFIX" and i + 1 < len(args):
+                        if not bcast:
+                            return ("-ERR PREFIX option "
+                                    "requires BCAST mode to "
+                                    "be enabled\r\n")
+                        prefixes.append(args[i + 1])
+                        i += 2
+                    elif opt == "OPTIN":
+                        optin = True
+                        i += 1
+                    elif opt == "OPTOUT":
+                        optout = True
+                        i += 1
+                    elif opt == "NOLOOP":
+                        noloop = True
+                        i += 1
+                    else:
+                        return "-ERR syntax error\r\n"
+                if optin and optout:
+                    return ("-ERR You can't specify both "
+                            "OPTIN and OPTOUT\r\n")
+                if redirect != -1 and \
+                        redirect not in self._clients:
+                    return ("-ERR The client ID you want "
+                            "redirect to does not exist\r\n")
+                if redirect == state["id"]:
+                    redirect = -1
+                state["tracking"] = True
+                state["bcast"] = bcast
+                state["prefixes"] = \
+                    prefixes if prefixes else \
+                    ([""] if bcast else [])
+                state["optin"] = optin
+                state["optout"] = optout
+                state["noloop"] = noloop
+                state["redirect"] = redirect
+                state["caching"] = None
+                return "+OK\r\n"
+            if sub == "TRACKINGINFO" and len(args) == 1:
+                if not state["tracking"]:
+                    flags = ["off"]
+                else:
+                    flags = ["on"]
+                    if state["bcast"]:
+                        flags.append("bcast")
+                    if state["optin"]:
+                        flags.append("optin")
+                    if state["optout"]:
+                        flags.append("optout")
+                    if state["noloop"]:
+                        flags.append("noloop")
+                return (
+                    "*6\r\n" + self._bulk("flags")
+                    + "*%d\r\n" % len(flags)
+                    + "".join(self._bulk(flag)
+                              for flag in flags)
+                    + self._bulk("redirect")
+                    + ":%d\r\n" % state["redirect"]
+                    + self._bulk("prefixes")
+                    + "*%d\r\n" % len(state["prefixes"])
+                    + "".join(self._bulk(prefix)
+                              for prefix
+                              in state["prefixes"]))
+            if sub == "GETREDIR" and len(args) == 1:
+                return ":%d\r\n" % state["redirect"]
+            if sub == "CACHING" and len(args) == 2:
+                # The mode check comes first, as in cinder:
+                # even a bad argument answers the mode error
+                # outside OPTIN/OPTOUT tracking.
+                if not state["tracking"] or not (
+                        state["optin"] or state["optout"]):
+                    return ("-ERR CLIENT CACHING can be "
+                            "called only when the client is "
+                            "in OPTIN or OPTOUT mode\r\n")
+                if args[1].upper() not in ("YES", "NO"):
+                    return "-ERR syntax error\r\n"
+                state["caching"] = args[1].upper() == "YES"
+                return "+OK\r\n"
+            if sub in ("NO-EVICT", "NO-TOUCH") \
+                    and len(args) == 2:
+                if args[1].upper() not in ("ON", "OFF"):
+                    return "-ERR syntax error\r\n"
+                state["no_evict" if sub == "NO-EVICT"
+                      else "no_touch"] = \
+                    args[1].upper() == "ON"
                 return "+OK\r\n"
             if sub == "LIST":
                 client_type = None
@@ -7491,7 +7676,11 @@ class McpTests(unittest.TestCase):
                     "kv_client_list", "kv_client_setname",
                     "kv_client_getname", "kv_client_setinfo",
                     "kv_client_kill", "kv_client_pause",
-                    "kv_client_unpause", "kv_client_help",
+                    "kv_client_unpause", "kv_client_tracking",
+                    "kv_client_trackinginfo",
+                    "kv_client_getredir", "kv_client_caching",
+                    "kv_client_no_evict", "kv_client_no_touch",
+                    "kv_client_help",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
@@ -26667,7 +26856,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.135.0")
+        self.assertEqual(hello["version"], "0.136.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -27359,14 +27548,17 @@ class McpTests(unittest.TestCase):
                              "v2")
             self.assertGreaterEqual(time.time() - started, 0.3)
             # HELP lists PAUSE/UNPAUSE now; the honest tail
-            # is TRACKING and friends.
+            # is REPLY/UNBLOCK (TRACKING landed in 0.136.0).
             help_lines = tool("kv_client_help", {}, 17)
             self.assertIn("PAUSE <timeout> [WRITE|ALL]",
                           help_lines)
             self.assertIn("UNPAUSE", help_lines)
             self.assertTrue(any(
-                line.startswith("TRACKING")
+                line.startswith("TRACKING <ON|OFF>")
                 for line in help_lines))
+            self.assertIn(
+                "REPLY and UNBLOCK are not implemented yet.",
+                help_lines)
             # Bad arguments fail as invalid params, send
             # nothing, and pause nothing.
             self.fake.commands.clear()
@@ -27471,6 +27663,248 @@ class McpTests(unittest.TestCase):
             self.assertEqual(raw.cmd("PING"), "PONG")
         finally:
             raw.close()
+
+    def test_tools_call_client_tracking(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Standalone: tracking state dies with the short-lived
+        # connection, so TRACKINGINFO always answers off and
+        # GETREDIR -1, and CACHING is refused outside
+        # OPTIN/OPTOUT tracking.
+        self.assertEqual(tool("kv_client_trackinginfo", {}),
+                         {"flags": ["off"], "redirect": -1,
+                          "prefixes": []})
+        self.assertEqual(tool("kv_client_getredir", {}, 2), -1)
+        self.assertEqual(tool("kv_client_tracking",
+                              {"enabled": True}, 3), "OK")
+        self.assertEqual(tool("kv_client_trackinginfo", {}, 4),
+                         {"flags": ["off"], "redirect": -1,
+                          "prefixes": []})
+        reply = self._call("tools/call", 5, {
+            "name": "kv_client_caching",
+            "arguments": {"enabled": True}})
+        self.assertIn("OPTIN or OPTOUT",
+                      reply["error"]["message"])
+        self.assertEqual(tool("kv_client_no_evict",
+                              {"enabled": True}, 6), "OK")
+        self.assertEqual(tool("kv_client_no_touch",
+                              {"enabled": True}, 7), "OK")
+        info = tool("kv_client_info", {}, 8)
+        self.assertEqual(info["flags"], "N")
+        self.assertEqual(info["redir"], -1)
+        # HELP lists the family; the tail is REPLY/UNBLOCK.
+        help_lines = tool("kv_client_help", {}, 9)
+        for line in ("TRACKINGINFO", "GETREDIR",
+                     "CACHING <YES|NO>", "NO-EVICT <ON|OFF>",
+                     "NO-TOUCH <ON|OFF>",
+                     "REPLY and UNBLOCK are not implemented "
+                     "yet."):
+            self.assertIn(line, help_lines)
+        # A redirect target that does not exist is cinder's
+        # error, sent as given.
+        reply = self._call("tools/call", 10, {
+            "name": "kv_client_tracking",
+            "arguments": {"enabled": True,
+                          "redirect_id": 999999}})
+        self.assertIn("does not exist",
+                      reply["error"]["message"])
+        # Bad arguments fail as invalid params, send nothing.
+        self.fake.commands.clear()
+        for msg_id, (name, arguments) in enumerate((
+                ("kv_client_tracking", {}),
+                ("kv_client_tracking", {"enabled": "yes"}),
+                ("kv_client_tracking",
+                 {"enabled": False, "bcast": True}),
+                ("kv_client_tracking",
+                 {"enabled": True, "redirect_id": 0}),
+                ("kv_client_tracking",
+                 {"enabled": True, "redirect_id": True}),
+                ("kv_client_tracking",
+                 {"enabled": True, "prefixes": ["x:"]}),
+                ("kv_client_tracking",
+                 {"enabled": True, "bcast": True,
+                  "prefixes": []}),
+                ("kv_client_tracking",
+                 {"enabled": True, "bcast": True,
+                  "prefixes": [1]}),
+                ("kv_client_tracking",
+                 {"enabled": True, "optin": True,
+                  "optout": True}),
+                ("kv_client_tracking",
+                 {"enabled": True, "noloop": 1}),
+                ("kv_client_caching", {}),
+                ("kv_client_caching", {"enabled": "yes"}),
+                ("kv_client_no_evict", {"enabled": 1}),
+                ("kv_client_no_touch", {}),
+        ), start=11):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             (name, arguments))
+        self.assertEqual(self.fake.commands, [])
+
+    def test_tools_call_client_tracking_in_batches(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        tool("kv_set", {"key": "track-k", "value": "v1"})
+        # Plain batch: each op is its own connection, so the
+        # tracking set by one op is gone for the next.
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_client_tracking", "enabled": True},
+            {"op": "kv_client_trackinginfo"},
+            {"op": "kv_client_getredir"},
+        ]}, 2)
+        self.assertEqual(
+            [r["result"] for r in plain["results"]],
+            ["OK", {"flags": ["off"], "redirect": -1,
+                    "prefixes": []}, -1])
+        # Atomic batch: one connection, so tracking, CACHING,
+        # the read, and the flags compose; INFO shows e/t/T
+        # and redir -1.
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_client_tracking", "enabled": True,
+             "optin": True, "noloop": True},
+            {"op": "kv_client_caching", "enabled": True},
+            {"op": "kv_get", "key": "track-k"},
+            {"op": "kv_client_trackinginfo"},
+            {"op": "kv_client_getredir"},
+            {"op": "kv_client_no_evict", "enabled": True},
+            {"op": "kv_client_no_touch", "enabled": True},
+            {"op": "kv_client_info"},
+            {"op": "kv_client_tracking", "enabled": False},
+            {"op": "kv_client_trackinginfo"},
+        ]}, 3)
+        self.assertEqual(atomic["ok"], 10)
+        results = [r["result"] for r in atomic["results"]]
+        self.assertEqual(results[2], "v1")
+        self.assertEqual(results[3],
+                         {"flags": ["on", "optin", "noloop"],
+                          "redirect": -1, "prefixes": []})
+        self.assertEqual(results[4], -1)
+        self.assertTrue(set("etT") <= set(results[7]["flags"]))
+        self.assertEqual(results[7]["redir"], -1)
+        self.assertEqual(results[9],
+                         {"flags": ["off"], "redirect": -1,
+                          "prefixes": []})
+        # BCAST prefixes read back; no prefixes means [""].
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_client_tracking", "enabled": True,
+             "bcast": True, "prefixes": ["x:", "y:"]},
+            {"op": "kv_client_trackinginfo"},
+            {"op": "kv_client_tracking", "enabled": True,
+             "bcast": True},
+            {"op": "kv_client_trackinginfo"},
+        ]}, 4)
+        results = [r["result"] for r in atomic["results"]]
+        self.assertEqual(results[1],
+                         {"flags": ["on", "bcast"],
+                          "redirect": -1,
+                          "prefixes": ["x:", "y:"]})
+        self.assertEqual(results[3]["prefixes"], [""])
+        # A redirect to a held-open connection reads back in
+        # the same transaction.
+        raw = _RawResp(self.fake.port)
+        try:
+            raw_id = raw.cmd("CLIENT", "ID")
+            atomic = tool("kv_batch", {"atomic": True, "ops": [
+                {"op": "kv_client_tracking", "enabled": True,
+                 "redirect_id": raw_id},
+                {"op": "kv_client_getredir"},
+                {"op": "kv_client_trackinginfo"},
+                {"op": "kv_client_info"},
+            ]}, 5)
+            results = [r["result"] for r in atomic["results"]]
+            self.assertEqual(results[1], raw_id)
+            self.assertEqual(results[2]["redirect"], raw_id)
+            self.assertEqual(results[3]["redir"], raw_id)
+            self.assertIn("t", results[3]["flags"])
+        finally:
+            raw.close()
+        # NO-TOUCH in an atomic batch covers the reads queued
+        # after it: the key's idle time does not restart,
+        # while an ordinary read restarts it.
+        self.fake.last_access["track-k"] = time.time() - 100
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_client_no_touch", "enabled": True},
+            {"op": "kv_get", "key": "track-k"},
+        ]}, 6)
+        self.assertEqual(atomic["ok"], 2)
+        idle = tool("kv_object", {"key": "track-k",
+                                  "subcommand": "idletime"}, 7)
+        self.assertGreaterEqual(idle, 100)
+        self.assertEqual(tool("kv_get", {"key": "track-k"}, 8),
+                         "v1")
+        idle = tool("kv_object", {"key": "track-k",
+                                  "subcommand": "idletime"}, 9)
+        self.assertLess(idle, 100)
+
+    def test_prompts_get_write_safety_client_tracking(self):
+        raw = _RawResp(self.fake.port)
+        try:
+            raw_id = raw.cmd("CLIENT", "ID")
+            plan = [
+                {"op": "kv_client_tracking", "enabled": True},
+                {"op": "kv_client_tracking", "enabled": False},
+                {"op": "kv_client_tracking", "enabled": True,
+                 "redirect_id": raw_id},
+                {"op": "kv_client_tracking", "enabled": True,
+                 "redirect_id": 999999},
+                {"op": "kv_client_tracking", "enabled": True,
+                 "optin": True, "optout": True},
+                {"op": "kv_client_caching", "enabled": True},
+                {"op": "kv_client_no_evict", "enabled": True},
+                {"op": "kv_client_no_touch", "enabled": True},
+                {"op": "kv_client_trackinginfo"},
+                {"op": "kv_client_getredir"},
+            ]
+            text = self._call("prompts/get", 1, {
+                "name": "write-safety",
+                "arguments": {"plan": json.dumps(plan)},
+            })["result"]["messages"][0]["content"]["text"]
+        finally:
+            raw.close()
+        self.assertIn("Plan: 10 op(s), 8 audited, "
+                      "2 not audited.", text)
+        self.assertIn("op 0: kv_client_tracking default "
+                      "mode — records", text)
+        self.assertIn("op 1: kv_client_tracking enabled "
+                      "false — turns tracking off", text)
+        self.assertIn("op 2: kv_client_tracking default "
+                      "mode, redirect_id %d — while" % raw_id,
+                      text)
+        self.assertIn("op 3: kv_client_tracking default "
+                      "mode, redirect_id 999999 — would fail",
+                      text)
+        self.assertIn("op 4: kv_client_tracking — would "
+                      "fail", text)
+        self.assertIn("op 5: kv_client_caching enabled "
+                      "true — gates", text)
+        self.assertIn("op 6: kv_client_no_evict enabled "
+                      "true — records", text)
+        self.assertIn("op 7: kv_client_no_touch enabled "
+                      "true — the caller's own accesses stop "
+                      "moving", text)
+        self.assertIn("op 8: kv_client_trackinginfo is a "
+                      "read, not a write", text)
+        self.assertIn("op 9: kv_client_getredir is a read, "
+                      "not a write", text)
+
 
     def test_tools_call_sort(self):
         def tool(name, arguments, msg_id=1):
@@ -46882,12 +47316,13 @@ class LiveCinderAuthHelloTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderClientTests(unittest.TestCase):
-    """The kv_client_* family against real cinder 0.135.0
+    """The kv_client_* family against real cinder 0.136.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
     the commands themselves: CLIENT ID/INFO/LIST/SETNAME/
-    GETNAME/SETINFO/KILL/PAUSE/UNPAUSE/HELP, HELLO SETNAME
+    GETNAME/SETINFO/KILL/PAUSE/UNPAUSE/TRACKING/TRACKINGINFO/
+    GETREDIR/CACHING/NO-EVICT/NO-TOUCH/HELP, HELLO SETNAME
     landing where
     GETNAME reads it, the TYPE/ID filters, label validation,
     labels living only as long as their connection (so they
@@ -47230,6 +47665,114 @@ class LiveCinderClientTests(unittest.TestCase):
                 pass
             raw.close()
 
+    def test_client_tracking(self):
+        # Standalone state dies with the short-lived
+        # connection; CACHING is refused outside OPTIN/OPTOUT.
+        self.assertEqual(
+            self._tool(self.server, "kv_client_trackinginfo",
+                       {}),
+            {"flags": ["off"], "redirect": -1,
+             "prefixes": []})
+        self.assertEqual(
+            self._tool(self.server, "kv_client_getredir", {},
+                       2), -1)
+        reply = self._call(self.server, "kv_client_caching",
+                           {"enabled": True}, 3)
+        self.assertIn("OPTIN or OPTOUT",
+                      reply["error"]["message"])
+        self.assertEqual(
+            self._tool(self.server, "kv_set",
+                       {"key": "live-track", "value": "v1"}, 4),
+            "OK")
+        # Atomic: tracking, CACHING, the read, and the flags
+        # compose on one connection.
+        atomic = self._tool(self.server, "kv_batch", {
+            "atomic": True, "ops": [
+                {"op": "kv_client_tracking", "enabled": True,
+                 "optin": True, "noloop": True},
+                {"op": "kv_client_caching", "enabled": True},
+                {"op": "kv_get", "key": "live-track"},
+                {"op": "kv_client_trackinginfo"},
+                {"op": "kv_client_getredir"},
+                {"op": "kv_client_no_evict", "enabled": True},
+                {"op": "kv_client_no_touch", "enabled": True},
+                {"op": "kv_client_info"},
+            ]}, 5)
+        self.assertEqual(atomic["ok"], 8)
+        results = [r["result"] for r in atomic["results"]]
+        self.assertEqual(results[2], "v1")
+        self.assertEqual(results[3],
+                         {"flags": ["on", "optin", "noloop"],
+                          "redirect": -1, "prefixes": []})
+        self.assertEqual(results[4], -1)
+        self.assertTrue(set("etT") <= set(results[7]["flags"]))
+        self.assertEqual(results[7]["redir"], -1)
+        # BCAST prefixes, and a redirect to a held-open
+        # connection, read back in the transaction.
+        raw = _RawResp(self.PORT)
+        other = _RawResp(self.PORT)
+        try:
+            raw_id = raw.cmd("CLIENT", "ID")
+            atomic = self._tool(self.server, "kv_batch", {
+                "atomic": True, "ops": [
+                    {"op": "kv_client_tracking",
+                     "enabled": True, "bcast": True,
+                     "prefixes": ["live:"]},
+                    {"op": "kv_client_trackinginfo"},
+                    {"op": "kv_client_tracking",
+                     "enabled": True, "redirect_id": raw_id},
+                    {"op": "kv_client_getredir"},
+                ]}, 6)
+            results = [r["result"] for r in atomic["results"]]
+            self.assertEqual(results[1],
+                             {"flags": ["on", "bcast"],
+                              "redirect": -1,
+                              "prefixes": ["live:"]})
+            self.assertEqual(results[3], raw_id)
+            # Real invalidation delivery on a held-open
+            # connection: a tracked read, then another
+            # client's write sends the plain invalidate
+            # array between replies (RESP2, no pub/sub).
+            self.assertEqual(
+                raw.cmd("CLIENT", "TRACKING", "ON"), "OK")
+            self.assertEqual(raw.cmd("GET", "live-track"),
+                             "v1")
+            self.assertEqual(
+                other.cmd("SET", "live-track", "v2"), "OK")
+            self.assertEqual(raw._parse(),
+                             ["invalidate", ["live-track"]])
+            self.assertEqual(
+                raw.cmd("CLIENT", "TRACKING", "OFF"), "OK")
+            help_lines = self._tool(
+                self.server, "kv_client_help", {}, 7)
+            self.assertIn("TRACKINGINFO", help_lines)
+            self.assertIn("NO-TOUCH <ON|OFF>", help_lines)
+            self.assertIn(
+                "REPLY and UNBLOCK are not implemented yet.",
+                help_lines)
+        finally:
+            raw.close()
+            other.close()
+        # NO-TOUCH in an atomic batch keeps the idle stamp;
+        # an ordinary read restarts it.
+        time.sleep(1.1)
+        atomic = self._tool(self.server, "kv_batch", {
+            "atomic": True, "ops": [
+                {"op": "kv_client_no_touch", "enabled": True},
+                {"op": "kv_get", "key": "live-track"},
+            ]}, 8)
+        self.assertEqual(atomic["ok"], 2)
+        idle = self._tool(self.server, "kv_object", {
+            "key": "live-track", "subcommand": "idletime"}, 9)
+        self.assertGreaterEqual(idle, 1)
+        self.assertEqual(
+            self._tool(self.server, "kv_get",
+                       {"key": "live-track"}, 10), "v2")
+        idle = self._tool(self.server, "kv_object", {
+            "key": "live-track", "subcommand": "idletime"}, 11)
+        self.assertEqual(idle, 0)
+
+
     def test_protected_server(self):
         reply = self._call(
             self.protected_server, "kv_client_id", {})
@@ -47245,7 +47788,13 @@ class LiveCinderClientTests(unittest.TestCase):
             {"id": 999999}, 4), 0)
         for msg_id, name, arguments in (
                 (5, "kv_client_pause", {"timeout_ms": 100}),
-                (6, "kv_client_unpause", {})):
+                (6, "kv_client_unpause", {}),
+                (9, "kv_client_tracking", {"enabled": True}),
+                (10, "kv_client_trackinginfo", {}),
+                (11, "kv_client_getredir", {}),
+                (12, "kv_client_caching", {"enabled": True}),
+                (13, "kv_client_no_evict", {"enabled": True}),
+                (14, "kv_client_no_touch", {"enabled": True})):
             reply = self._call(
                 self.protected_server, name, arguments, msg_id)
             self.assertIn("NOAUTH", reply["error"]["message"])
@@ -47254,6 +47803,13 @@ class LiveCinderClientTests(unittest.TestCase):
             {"timeout_ms": 0}, 7), "OK")
         self.assertEqual(self._tool(
             self.authed, "kv_client_unpause", {}, 8), "OK")
+        self.assertEqual(self._tool(
+            self.authed, "kv_client_tracking",
+            {"enabled": True}, 15), "OK")
+        self.assertEqual(self._tool(
+            self.authed, "kv_client_trackinginfo", {}, 16),
+            {"flags": ["off"], "redirect": -1,
+             "prefixes": []})
 
 
 

@@ -66,8 +66,9 @@ from .resp import RespError
 from .scan import DEFAULT_SCAN_BATCH_SIZE, iter_keys
 from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_SORT_ELEMENTS,
                     MAX_XPENDING_ENTRIES,
-                    _client_kill_args, _client_list_result,
-                    _client_pause_args,
+                    _client_enabled_args, _client_kill_args,
+                    _client_list_result, _client_pause_args,
+                    _client_tracking_args,
                     _del_exists_keys_args, _flush_mode, _xack_args,
                     _xadd_args,
                     _xautoclaim_args, _xclaim_args, _xdel_args,
@@ -171,6 +172,8 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
     "kv_sort", "kv_restore", "kv_migrate", "kv_client_kill",
     "kv_client_pause", "kv_client_unpause",
+    "kv_client_tracking", "kv_client_caching",
+    "kv_client_no_evict", "kv_client_no_touch",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
@@ -188,7 +191,8 @@ WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
                          "kv_client_id", "kv_client_info",
                          "kv_client_list", "kv_client_setname",
                          "kv_client_getname", "kv_client_setinfo",
-                         "kv_client_help",
+                         "kv_client_trackinginfo",
+                         "kv_client_getredir", "kv_client_help",
                          "kv_sort_ro", "kv_dump",
                          "kv_ttl", "kv_pttl",
                          "kv_exists", "kv_type",
@@ -5783,6 +5787,136 @@ def _audit_client_unpause(client, op):
         "sent them; a no-op when nothing is paused")
 
 
+def _audit_client_tracking(client, op):
+    """Audit one kv_client_tracking op: tracking itself is
+    per-connection state that dies with the caller's
+    connection, so turning it off, or on with invalidations
+    delivered to the caller itself, is safe — this bridge
+    never reads the invalidate arrays, and they stop when
+    the connection closes. A redirect_id is the outside
+    effect: while the caller's connection lives, every
+    invalidation is injected as a plain array into that
+    other connection's reply stream, which desyncs a client
+    not expecting it, so the live connection list is probed
+    (the audit never sends the TRACKING it judges): a
+    target that exists right now is caution, one that does
+    not would fail with cinder's does-not-exist error and
+    change nothing, reported risky would-fail like other
+    bad arguments. Bad arguments likewise."""
+    try:
+        (enabled, redirect_id, bcast, prefixes, optin,
+         optout, noloop) = _client_tracking_args(op)
+    except ValueError as exc:
+        return "risky", (
+            "kv_client_tracking — would fail: %s (changes "
+            "nothing)" % exc)
+    if not enabled:
+        return "safe", (
+            "kv_client_tracking enabled false — turns "
+            "tracking off on the caller's own connection; "
+            "nothing else changes")
+    parts = []
+    if bcast:
+        parts.append(
+            "bcast prefixes %s" % (", ".join(prefixes)
+                                   if prefixes else "(all)"))
+    if optin:
+        parts.append("optin")
+    if optout:
+        parts.append("optout")
+    if noloop:
+        parts.append("noloop")
+    label = ", ".join(parts) if parts else "default mode"
+    if redirect_id is None:
+        return "safe", (
+            "kv_client_tracking %s — records the caller's "
+            "own reads and delivers invalidate arrays to "
+            "the caller itself; the state dies with its "
+            "connection and no key changes" % label)
+    try:
+        connections = _client_list_result(
+            client.command("CLIENT", "LIST"))
+    except ValueError:
+        connections = None
+    if connections is not None and not any(
+            conn.get("id") == redirect_id
+            for conn in connections):
+        return "risky", (
+            "kv_client_tracking %s, redirect_id %d — would "
+            "fail: no connection with that id exists right "
+            "now, so cinder refuses it and changes nothing"
+            % (label, redirect_id))
+    return "caution", (
+        "kv_client_tracking %s, redirect_id %d — while the "
+        "caller's connection lives, invalidate arrays are "
+        "injected into connection %d's reply stream; a "
+        "client not expecting them desyncs"
+        % (label, redirect_id, redirect_id))
+
+
+def _audit_client_caching(client, op):
+    """Audit one kv_client_caching op: it only gates whether
+    the next read command on the caller's own connection is
+    recorded for tracking, so a well-formed one is safe; it
+    still fails at run time unless that connection is in
+    OPTIN or OPTOUT tracking, which no probe can see (the
+    audit's own connection is not the caller's), so the
+    line says so. Bad arguments would fail and change
+    nothing, reported risky would-fail."""
+    try:
+        enabled = _client_enabled_args(op, "kv_client_caching")
+    except ValueError as exc:
+        return "risky", (
+            "kv_client_caching — would fail: %s (changes "
+            "nothing)" % exc)
+    return "safe", (
+        "kv_client_caching enabled %s — gates recording of "
+        "the next read on the caller's own connection; "
+        "cinder refuses it unless that connection is in "
+        "OPTIN or OPTOUT tracking"
+        % ("true" if enabled else "false"))
+
+
+def _audit_client_no_evict(client, op):
+    """Audit one kv_client_no_evict op: cinder evicts no
+    clients, so the flag exempts the caller's connection
+    from nothing; it records the `e` flag and dies with the
+    connection. Safe; bad arguments risky would-fail."""
+    try:
+        enabled = _client_enabled_args(
+            op, "kv_client_no_evict")
+    except ValueError as exc:
+        return "risky", (
+            "kv_client_no_evict — would fail: %s (changes "
+            "nothing)" % exc)
+    return "safe", (
+        "kv_client_no_evict enabled %s — records the "
+        "exemption flag on the caller's own connection; "
+        "cinder evicts no clients, so nothing is exempted "
+        "from anything" % ("true" if enabled else "false"))
+
+
+def _audit_client_no_touch(client, op):
+    """Audit one kv_client_no_touch op: it only keeps the
+    caller's own accesses from moving keys' LRU/idle
+    stamps, which protects cold keys from looking hot; no
+    key or value changes. Safe; bad arguments risky
+    would-fail."""
+    try:
+        enabled = _client_enabled_args(
+            op, "kv_client_no_touch")
+    except ValueError as exc:
+        return "risky", (
+            "kv_client_no_touch — would fail: %s (changes "
+            "nothing)" % exc)
+    return "safe", (
+        "kv_client_no_touch enabled %s — the caller's own "
+        "accesses %s keys' LRU/idle stamps; no key or "
+        "value changes"
+        % ("true" if enabled else "false",
+           "stop moving" if enabled else "move again"))
+
+
 def _audit_write_op(client, op):
     """Audit one write op from a write plan against the live
     keyspace. Returns (verdict, line) where verdict is "safe",
@@ -5943,6 +6077,18 @@ def _audit_write_op(client, op):
         # CLIENT UNPAUSE likewise: it only resumes held
         # commands, audited on its own.
         return _audit_client_unpause(client, op)
+    if name == "kv_client_tracking":
+        # CLIENT TRACKING has no key either — per-connection
+        # caching state, with a redirect as its one outside
+        # effect — so it is audited on its own, against the
+        # live connection list.
+        return _audit_client_tracking(client, op)
+    if name == "kv_client_caching":
+        return _audit_client_caching(client, op)
+    if name == "kv_client_no_evict":
+        return _audit_client_no_evict(client, op)
+    if name == "kv_client_no_touch":
+        return _audit_client_no_touch(client, op)
     if name == "kv_mset":
         # MSET writes several keys at once and has no single key.
         return _audit_mset(client, op)
