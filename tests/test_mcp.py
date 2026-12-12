@@ -1036,7 +1036,7 @@ class FakeCinder(threading.Thread):
     _WRITE_PAUSE_READONLY = frozenset((
         "PING", "ECHO", "QUIT", "SHUTDOWN", "GET", "MGET",
         "STRLEN", "GETRANGE", "GETBIT", "BITCOUNT", "EXISTS",
-        "TYPE", "DUMP", "OBJECT", "TTL", "PTTL", "LLEN",
+        "TYPE", "DUMP", "OBJECT", "MEMORY", "TTL", "PTTL", "LLEN",
         "LRANGE", "LINDEX", "LPOS", "SMEMBERS", "SSCAN",
         "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SCARD",
         "SDIFF", "SINTER", "SINTERCARD", "SUNION", "PFCOUNT",
@@ -1393,7 +1393,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.137.0")),
+                     ("version", self._bulk("0.138.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -3353,6 +3353,104 @@ class FakeCinder(threading.Thread):
                 self.store[args[1]] = (dest, None)
             dest.add(args[2])
             return ":1\r\n"
+        elif name == "MEMORY":
+            # MEMORY USAGE key [SAMPLES count], or MEMORY HELP
+            # (cinder 0.138.0): the exact bytes a key's
+            # allocations own in real cinder; the fake models
+            # the shape — a per-key base plus the key and the
+            # value's contents, growing with the value — since
+            # it cannot reproduce C struct sizes. SAMPLES is
+            # accepted and validated, every count answering
+            # the same number; a missing key answers nil.
+            # STATS / DOCTOR / MALLOC-STATS / PURGE are the
+            # honest not-supported error. A read like OBJECT:
+            # the lookup passes touch=False, so asking never
+            # resets the idle clock.
+            if len(args) == 1 and args[0].upper() == "HELP":
+                help_lines = [
+                    "MEMORY <subcommand> [<arg> [value] [opt] "
+                    "...]. Subcommands are:",
+                    "USAGE <key> [SAMPLES <count>]",
+                    "    Return the number of bytes the key's "
+                    "allocations own.",
+                    "    SAMPLES is accepted for compatibility; "
+                    "the walk is exact,",
+                    "    so every count answers the same number.",
+                    "STATS",
+                    "    Not supported: cinder keeps no "
+                    "allocator statistics.",
+                    "DOCTOR",
+                    "    Not supported: cinder keeps no "
+                    "allocator statistics.",
+                    "MALLOC-STATS",
+                    "    Not supported: cinder keeps no "
+                    "allocator statistics.",
+                    "PURGE",
+                    "    Not supported: cinder has no allocator "
+                    "to purge.",
+                    "HELP",
+                    "    Return this help.",
+                ]
+                return "*%d\r\n" % len(help_lines) + "".join(
+                    self._bulk(line) for line in help_lines)
+            if args and args[0].upper() == "USAGE":
+                if len(args) not in (2, 4):
+                    return ("-ERR wrong number of arguments for "
+                            "'memory|usage' command\r\n")
+                if len(args) == 4:
+                    if args[2].upper() != "SAMPLES":
+                        return "-ERR syntax error\r\n"
+                    try:
+                        samples = int(args[3])
+                    except ValueError:
+                        return ("-ERR value is not an integer or "
+                                "out of range\r\n")
+                    if samples < 0:
+                        return "-ERR syntax error\r\n"
+                value = self._get(args[1], touch=False)
+                if value is None:
+                    return self._bulk(None)
+                def value_bytes(v):
+                    if isinstance(v, str):
+                        return len(v.encode()) + 1
+                    if isinstance(v, HLL):
+                        return sum(len(e.encode()) + 1
+                                   for e in v.elements)
+                    if isinstance(v, list):
+                        return sum(value_bytes(e) + 8 for e in v)
+                    if isinstance(v, dict):
+                        return sum(len(k.encode()) + 1
+                                   + value_bytes(val) + 8
+                                   for k, val in v.items())
+                    if isinstance(v, set):
+                        return sum(len(e.encode()) + 9
+                                   for e in v)
+                    if isinstance(v, ZSet):
+                        return sum(len(m.encode()) + 17
+                                   for m in v.members)
+                    if isinstance(v, Stream):
+                        total = 0
+                        for _ms, _seq, fields in v.entries:
+                            total += 16 + sum(
+                                len(f.encode()) + 1
+                                + len(val.encode()) + 1
+                                for f, val in fields)
+                        return total
+                    return 8
+                return ":%d\r\n" % (64 + len(args[1].encode())
+                                     + 1 + value_bytes(value))
+            if len(args) == 1 and args[0].upper() in (
+                    "STATS", "DOCTOR", "MALLOC-STATS", "PURGE"):
+                return ("-ERR MEMORY %s is not supported: "
+                        "cinder keeps no allocator statistics "
+                        "and has no allocator to purge\r\n"
+                        % args[0].upper())
+            if not args:
+                return ("-ERR wrong number of arguments for "
+                        "'memory' command\r\n")
+            return ("-ERR Unknown subcommand or wrong number "
+                    "of arguments for 'memory'. Try MEMORY "
+                    "HELP.\r\n")
         elif name == "OBJECT":
             # OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ key, or OBJECT
             # HELP: introspection on a key, as in Redis. ENCODING
@@ -7824,6 +7922,7 @@ class McpTests(unittest.TestCase):
                     "kv_client_no_evict", "kv_client_no_touch",
                     "kv_client_reply", "kv_client_unblock",
                     "kv_client_help",
+                    "kv_memory_usage", "kv_memory_help",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
@@ -26999,7 +27098,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.137.0")
+        self.assertEqual(hello["version"], "0.138.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -28403,6 +28502,168 @@ class McpTests(unittest.TestCase):
         self.assertIn("op 7: kv_client_unblock — would "
                       "fail", text)
 
+
+    def test_tools_call_memory_usage_help(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        tool("kv_set", {"key": "mem:small", "value": "hello"})
+        tool("kv_set", {"key": "mem:big",
+                        "value": "x" * 10000}, 2)
+        tool("kv_hset", {"key": "mem:hash",
+                         "fields": {"f1": "v1", "f2": "v2"}}, 3)
+        tool("kv_rpush", {"key": "mem:list",
+                          "elements": ["a", "bb", "ccc"]}, 4)
+        # One native MEMORY per call; a missing key is null,
+        # a present one a positive byte count that grows
+        # with the value, whatever type it holds.
+        self.fake.commands.clear()
+        small = tool("kv_memory_usage", {"key": "mem:small"}, 5)
+        self.assertEqual(self.fake.commands, ["MEMORY"])
+        self.assertIsInstance(small, int)
+        self.assertGreater(small, 0)
+        self.assertGreater(
+            tool("kv_memory_usage", {"key": "mem:big"}, 6),
+            small + 9000)
+        for msg_id, key in ((7, "mem:hash"), (8, "mem:list")):
+            self.assertGreater(
+                tool("kv_memory_usage", {"key": key}, msg_id), 0)
+        self.assertIsNone(
+            tool("kv_memory_usage", {"key": "mem:missing"}, 9))
+        # SAMPLES is accepted and changes nothing: the walk
+        # is exact, so 0 and 5 answer the same number.
+        self.assertEqual(
+            tool("kv_memory_usage",
+                 {"key": "mem:small", "samples": 0}, 10), small)
+        self.assertEqual(
+            tool("kv_memory_usage",
+                 {"key": "mem:small", "samples": 5}, 11), small)
+        # HELP lists USAGE and the not-supported tail.
+        help_lines = tool("kv_memory_help", {}, 12)
+        self.assertEqual(help_lines[1],
+                         "USAGE <key> [SAMPLES <count>]")
+        self.assertIn("STATS", help_lines)
+        self.assertIn("PURGE", help_lines)
+        self.assertEqual(help_lines[-1], "    Return this help.")
+        # Bad arguments fail as invalid params and send
+        # nothing — a negative samples included, which
+        # cinder would syntax-error.
+        self.fake.commands.clear()
+        for msg_id, arguments in (
+                (13, {}),
+                (14, {"key": 1}),
+                (15, {"key": "mem:small", "samples": -1}),
+                (16, {"key": "mem:small", "samples": 1.5}),
+                (17, {"key": "mem:small", "samples": "5"}),
+                (18, {"key": "mem:small", "samples": True})):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_memory_usage",
+                "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             arguments)
+        self.assertEqual(self.fake.commands, [])
+
+    def test_tools_call_memory_usage_help_protected(self):
+        # MEMORY is NOAUTH-gated like CLIENT; a credentialed
+        # client works.
+        self.fake.requirepass = "s3cret"
+        for msg_id, name, arguments in (
+                (1, "kv_memory_usage", {"key": "k"}),
+                (2, "kv_memory_help", {})):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertIn("NOAUTH", reply["error"]["message"],
+                          (name, arguments))
+        authed = MCPServer(RespClient(
+            "127.0.0.1", self.fake.port, password="s3cret"))
+        reply = authed.handle_message({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "kv_set", "arguments": {
+                "key": "k", "value": "v"}}})
+        self.assertNotIn("error", reply)
+        reply = authed.handle_message({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "kv_memory_usage",
+                       "arguments": {"key": "k"}}})
+        self.assertNotIn("error", reply)
+        self.assertGreater(json.loads(
+            reply["result"]["content"][0]["text"]), 0)
+
+    def test_tools_call_memory_usage_help_in_batches(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_set", "key": "mem:batch", "value": "v"},
+            {"op": "kv_memory_usage", "key": "mem:batch"},
+            {"op": "kv_memory_usage", "key": "mem:batch",
+             "samples": 3},
+            {"op": "kv_memory_usage", "key": "mem:gone"},
+            {"op": "kv_memory_help"},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        results = [r["result"] for r in plain["results"]]
+        self.assertGreater(results[1], 0)
+        self.assertEqual(results[2], results[1])
+        self.assertIsNone(results[3])
+        self.assertIn("USAGE <key> [SAMPLES <count>]",
+                      results[4])
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_set", "key": "mem:batch",
+             "value": "v" * 100},
+            {"op": "kv_memory_usage", "key": "mem:batch"},
+            {"op": "kv_memory_help"},
+        ]}, 2)
+        self.assertEqual(atomic["ok"], 3)
+        self.assertGreater(
+            atomic["results"][1]["result"], results[1])
+        self.assertIn("USAGE <key> [SAMPLES <count>]",
+                      atomic["results"][2]["result"])
+        # A bad samples in an atomic batch fails the whole
+        # call before anything runs.
+        reply = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "mem:batch",
+                 "value": "never"},
+                {"op": "kv_memory_usage", "key": "mem:batch",
+                 "samples": -1},
+            ]}})
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(
+            tool("kv_get", {"key": "mem:batch"}, 4), "v" * 100)
+
+    def test_prompts_get_write_safety_memory(self):
+        # Both MEMORY tools are reads: the audit skips them
+        # as not-a-write instead of probing or flagging.
+        plan = [
+            {"op": "kv_memory_usage", "key": "k"},
+            {"op": "kv_memory_help"},
+        ]
+        text = self._call("prompts/get", 1, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 2 op(s), 0 audited, "
+                      "2 not audited.", text)
+        self.assertIn("op 0: kv_memory_usage is a read, "
+                      "not a write", text)
+        self.assertIn("op 1: kv_memory_help is a read, "
+                      "not a write", text)
 
     def test_tools_call_sort(self):
         def tool(name, arguments, msg_id=1):
@@ -48470,6 +48731,200 @@ class LiveCinderClientTests(unittest.TestCase):
             {"id": 999999}, 22), 0)
 
 
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderMemoryTests(unittest.TestCase):
+    """The kv_memory_* tools against real cinder 0.138.0
+    instances, one --requirepass-protected and one not.
+
+    The fake server above proves the tool wiring; this proves
+    the commands themselves: MEMORY USAGE answering the exact
+    bytes a key owns across types (null when missing, SAMPLES
+    accepted and changing nothing), MEMORY HELP's lines, the
+    honest not-supported errors for STATS / DOCTOR /
+    MALLOC-STATS / PURGE, atomic composition, and the NOAUTH
+    gate. Runs on scratch ports 7812 (nopass) and 7813
+    (protected) with throwaway data dirs under ~/tmp.
+    """
+
+    PORT = 7812
+    PROTECTED_PORT = 7813
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-memory-data")
+    PROTECTED_DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-memory-protected-data")
+
+    @classmethod
+    def _start(cls, port, data_dir, extra):
+        shutil.rmtree(data_dir, ignore_errors=True)
+        proc = subprocess.Popen(
+            [CINDER_BIN, "--port", str(port),
+             "--data-dir", data_dir] + extra,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", port), timeout=0.5):
+                    return proc
+            except OSError:
+                time.sleep(0.1)
+        proc.terminate()
+        raise RuntimeError("cinder did not start on port %d"
+                           % port)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cinder = cls._start(cls.PORT, cls.DATA_DIR, [])
+        cls.protected = cls._start(
+            cls.PROTECTED_PORT, cls.PROTECTED_DATA_DIR,
+            ["--requirepass", "s3cret"])
+
+    @classmethod
+    def _stop(cls, proc, port, data_dir):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", port), timeout=2) as sock:
+                sock.sendall(
+                    b"*3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n"
+                    b"$6\r\ns3cret\r\n"
+                    b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._stop(cls.cinder, cls.PORT, cls.DATA_DIR)
+        cls._stop(cls.protected, cls.PROTECTED_PORT,
+                  cls.PROTECTED_DATA_DIR)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+        self.protected_server = MCPServer(
+            RespClient("127.0.0.1", self.PROTECTED_PORT))
+        self.authed = MCPServer(RespClient(
+            "127.0.0.1", self.PROTECTED_PORT, password="s3cret"))
+
+    def _call(self, server, name, arguments, msg_id=1):
+        return server.handle_message({
+            "jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+
+    def _tool(self, server, name, arguments, msg_id=1):
+        reply = self._call(server, name, arguments, msg_id)
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_memory_family(self):
+        self.assertEqual(self._tool(
+            self.server, "kv_set",
+            {"key": "live-mem", "value": "hello"}), "OK")
+        usage = self._tool(self.server, "kv_memory_usage",
+                           {"key": "live-mem"}, 2)
+        self.assertIsInstance(usage, int)
+        # Exact accounting: more than the value, far less
+        # than a page, and SAMPLES changes nothing.
+        self.assertGreater(usage, 5)
+        self.assertLess(usage, 4096)
+        for msg_id, samples in ((3, 0), (4, 5)):
+            self.assertEqual(self._tool(
+                self.server, "kv_memory_usage",
+                {"key": "live-mem", "samples": samples},
+                msg_id), usage)
+        self.assertIsNone(self._tool(
+            self.server, "kv_memory_usage",
+            {"key": "live-mem-missing"}, 5))
+        # A big value owns its bytes; every type answers.
+        self._tool(self.server, "kv_set",
+                   {"key": "live-mem-big",
+                    "value": "x" * 10000}, 6)
+        self.assertGreater(self._tool(
+            self.server, "kv_memory_usage",
+            {"key": "live-mem-big"}, 7), 10000)
+        self._tool(self.server, "kv_hset",
+                   {"key": "live-mem-hash",
+                    "fields": {"f1": "v1", "f2": "v2"}}, 8)
+        self._tool(self.server, "kv_rpush",
+                   {"key": "live-mem-list",
+                    "elements": ["a", "bb", "ccc"]}, 9)
+        self._tool(self.server, "kv_sadd",
+                   {"key": "live-mem-set",
+                    "members": ["a", "b"]}, 10)
+        self._tool(self.server, "kv_zadd",
+                   {"key": "live-mem-zset",
+                    "members": {"a": 1, "b": 2}}, 11)
+        for msg_id, key in ((12, "live-mem-hash"),
+                            (13, "live-mem-list"),
+                            (14, "live-mem-set"),
+                            (15, "live-mem-zset")):
+            self.assertGreater(self._tool(
+                self.server, "kv_memory_usage",
+                {"key": key}, msg_id), 0, key)
+        help_lines = self._tool(
+            self.server, "kv_memory_help", {}, 16)
+        self.assertEqual(
+            help_lines[0],
+            "MEMORY <subcommand> [<arg> [value] [opt] ...]. "
+            "Subcommands are:")
+        self.assertEqual(help_lines[1],
+                         "USAGE <key> [SAMPLES <count>]")
+        self.assertIn("STATS", help_lines)
+        self.assertIn("PURGE", help_lines)
+        # The unsupported subcommands are honest errors in
+        # cinder itself, not invented reports.
+        raw = _RawResp(self.PORT)
+        try:
+            for subcommand in ("STATS", "DOCTOR",
+                               "MALLOC-STATS", "PURGE"):
+                kind, message = raw.cmd("MEMORY", subcommand)
+                self.assertEqual(kind, "ERR")
+                self.assertIn("is not supported", message)
+            kind, message = raw.cmd("MEMORY", "USAGE",
+                                    "live-mem", "SAMPLES", "-1")
+            self.assertEqual((kind, message),
+                             ("ERR", "ERR syntax error"))
+        finally:
+            raw.close()
+        # Atomic composition: queued USAGE/HELP answer as
+        # EXEC elements.
+        atomic = self._tool(self.server, "kv_batch", {
+            "atomic": True, "ops": [
+                {"op": "kv_memory_usage", "key": "live-mem"},
+                {"op": "kv_memory_help"},
+            ]}, 17)
+        self.assertEqual(atomic["ok"], 2)
+        self.assertEqual(atomic["results"][0]["result"], usage)
+        self.assertEqual(atomic["results"][1]["result"],
+                         help_lines)
+
+    def test_protected_server(self):
+        for msg_id, name, arguments in (
+                (1, "kv_memory_usage", {"key": "k"}),
+                (2, "kv_memory_help", {})):
+            reply = self._call(
+                self.protected_server, name, arguments, msg_id)
+            self.assertIn("NOAUTH", reply["error"]["message"])
+        self.assertEqual(self._tool(
+            self.authed, "kv_set",
+            {"key": "k", "value": "v"}, 3), "OK")
+        self.assertGreater(self._tool(
+            self.authed, "kv_memory_usage", {"key": "k"}, 4), 0)
+        self.assertIn("USAGE <key> [SAMPLES <count>]", self._tool(
+            self.authed, "kv_memory_help", {}, 5))
 
 if __name__ == "__main__":
     unittest.main()
