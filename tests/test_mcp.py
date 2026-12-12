@@ -3,7 +3,7 @@
 The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
-LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
+LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HRANDFIELD, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
@@ -2600,6 +2600,59 @@ class FakeCinder(threading.Thread):
             # Byte length, as in real cinder: a multi-byte
             # character counts by its UTF-8 bytes.
             return ":%d\r\n" % len(field_value.encode("utf-8"))
+        elif name == "HRANDFIELD" and len(args) in (1, 2, 3):
+            # HRANDFIELD key [count [WITHVALUES]]: one random
+            # field, or `count` of them — a positive count returns
+            # distinct fields (at most the whole hash), a negative
+            # count samples with replacement, 0 returns an empty
+            # array; WITHVALUES interleaves each value after its
+            # field. A missing key is nil for the bare form and an
+            # empty array for the count form, as in real cinder
+            # 0.121.0 (probed live: WITHVALUES in the count slot
+            # is a not-an-integer error, WITHSCORES a syntax
+            # error, WRONGTYPE even for a count of 0).
+            withvalues = False
+            if len(args) == 3:
+                if args[2].upper() != "WITHVALUES":
+                    return "-ERR syntax error\r\n"
+                withvalues = True
+            count = None
+            if len(args) >= 2:
+                try:
+                    count = int(args[1])
+                except ValueError:
+                    return ("-ERR value is not an integer or out "
+                            "of range\r\n")
+            value = self._get(args[0])
+            if value is None:
+                if count is None:
+                    return self._bulk(None)
+                return "*0\r\n"
+            if not isinstance(value, dict):
+                return ("-WRONGTYPE Operation against a key holding the "
+                        "wrong kind of value\r\n")
+            fields = list(value)
+            if not fields:
+                if count is None:
+                    return self._bulk(None)
+                return "*0\r\n"
+            if count is None:
+                return self._bulk(random.choice(fields))
+            if count == 0:
+                return "*0\r\n"
+            if count > 0:
+                picked = random.sample(
+                    fields, min(count, len(fields)))
+            else:
+                picked = [random.choice(fields)
+                          for _ in range(-count)]
+            flat = []
+            for field in picked:
+                flat.append(field)
+                if withvalues:
+                    flat.append(value[field])
+            return "*%d\r\n" % len(flat) + "".join(
+                self._bulk(v) for v in flat)
         elif name == "HMGET" and len(args) >= 2:
             value = self._get(args[0])
             if value is None:
@@ -6275,7 +6328,7 @@ class McpTests(unittest.TestCase):
                     "kv_bitfield",
                     "kv_hset", "kv_hget", "kv_hgetall",
                     "kv_hdel", "kv_hexists", "kv_hlen",
-                    "kv_hstrlen",
+                    "kv_hstrlen", "kv_hrandfield",
                     "kv_hmget", "kv_hsetnx", "kv_hincrby",
                     "kv_hscan",
                     "kv_hkeys", "kv_hvals", "kv_hincrbyfloat",
@@ -24531,6 +24584,194 @@ class McpTests(unittest.TestCase):
             {"a": 1.0, "b": 2.0},
         )
 
+    def test_tools_call_hrandfield(self):
+        self._call("tools/call", 1, {
+            "name": "kv_hset",
+            "arguments": {"key": "h",
+                          "fields": {"a": "1", "b": "2", "c": "3"}},
+        })
+        # The bare form returns one field of the hash; the field
+        # is random, so the test checks membership, not identity.
+        # One native HRANDFIELD is sent, nothing else.
+        self.fake.commands.clear()
+        one = self._call("tools/call", 2, {
+            "name": "kv_hrandfield", "arguments": {"key": "h"},
+        })
+        self.assertIn(one["result"]["content"][0]["text"],
+                      ["a", "b", "c"])
+        self.assertEqual(self.fake.commands, ["HRANDFIELD"])
+        # A positive count returns that many distinct fields.
+        two = self._call("tools/call", 3, {
+            "name": "kv_hrandfield",
+            "arguments": {"key": "h", "count": 2},
+        })
+        fields = json.loads(two["result"]["content"][0]["text"])
+        self.assertEqual(len(fields), 2)
+        self.assertEqual(len(set(fields)), 2)
+        self.assertTrue(set(fields) <= {"a", "b", "c"})
+        # A count past the end returns the whole hash, distinct.
+        everything = self._call("tools/call", 4, {
+            "name": "kv_hrandfield",
+            "arguments": {"key": "h", "count": 99},
+        })
+        self.assertEqual(
+            set(json.loads(
+                everything["result"]["content"][0]["text"])),
+            {"a", "b", "c"})
+        # A negative count samples with replacement.
+        replaced = self._call("tools/call", 5, {
+            "name": "kv_hrandfield",
+            "arguments": {"key": "h", "count": -5},
+        })
+        fields = json.loads(replaced["result"]["content"][0]["text"])
+        self.assertEqual(len(fields), 5)
+        self.assertTrue(set(fields) <= {"a", "b", "c"})
+        # A count of 0 returns an empty list, with or without
+        # values.
+        for i, arguments in enumerate([
+                {"key": "h", "count": 0},
+                {"key": "h", "count": 0, "withvalues": True}]):
+            none = self._call("tools/call", 6 + i, {
+                "name": "kv_hrandfield", "arguments": arguments,
+            })
+            self.assertEqual(
+                json.loads(none["result"]["content"][0]["text"]),
+                [])
+        # WITHVALUES pairs each sampled field with its value.
+        valued = self._call("tools/call", 8, {
+            "name": "kv_hrandfield",
+            "arguments": {"key": "h", "count": 3,
+                          "withvalues": True},
+        })
+        picked = json.loads(valued["result"]["content"][0]["text"])
+        self.assertEqual(len(picked), 3)
+        self.assertEqual(
+            {item["field"]: item["value"] for item in picked},
+            {"a": "1", "b": "2", "c": "3"})
+        # A missing key is null bare and an empty list counted;
+        # the hash is untouched by sampling.
+        ghost = self._call("tools/call", 9, {
+            "name": "kv_hrandfield",
+            "arguments": {"key": "ghost"},
+        })
+        self.assertEqual(ghost["result"]["content"][0]["text"],
+                         "null")
+        ghost_many = self._call("tools/call", 10, {
+            "name": "kv_hrandfield",
+            "arguments": {"key": "ghost", "count": 2,
+                          "withvalues": True},
+        })
+        self.assertEqual(
+            json.loads(ghost_many["result"]["content"][0]["text"]),
+            [])
+        still_there = self._call("tools/call", 11, {
+            "name": "kv_hlen", "arguments": {"key": "h"},
+        })
+        self.assertEqual(still_there["result"]["content"][0]["text"],
+                         "3")
+
+    def test_tools_call_hrandfield_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_hrandfield", "arguments": {}},
+            {"name": "kv_hrandfield",
+             "arguments": {"key": "h", "count": "2"}},
+            {"name": "kv_hrandfield",
+             "arguments": {"key": "h", "count": True}},
+            {"name": "kv_hrandfield",
+             "arguments": {"key": "h", "count": 1001}},
+            {"name": "kv_hrandfield",
+             "arguments": {"key": "h", "count": -1001}},
+            {"name": "kv_hrandfield",
+             "arguments": {"key": "h", "withvalues": True}},
+            {"name": "kv_hrandfield",
+             "arguments": {"key": "h", "count": 2,
+                           "withvalues": "yes"}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+
+    def test_tools_call_hrandfield_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        for i, call in enumerate([
+            {"name": "kv_hrandfield",
+             "arguments": {"key": "plain"}},
+            {"name": "kv_hrandfield",
+             "arguments": {"key": "plain", "count": 0}},
+            {"name": "kv_hrandfield",
+             "arguments": {"key": "plain", "count": 2,
+                           "withvalues": True}},
+        ]):
+            reply = self._call("tools/call", i + 2, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32000, call)
+
+    def test_tools_call_hrandfield_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_hset", "key": "h",
+                 "fields": {"a": "1", "b": "2", "c": "3"}},
+                {"op": "kv_hrandfield", "key": "h", "count": 2},
+                {"op": "kv_hrandfield", "key": "h", "count": 3,
+                 "withvalues": True},
+                {"op": "kv_hlen", "key": "h"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["results"][0]["result"], 3)
+        fields = summary["results"][1]["result"]
+        self.assertEqual(len(fields), 2)
+        self.assertEqual(len(set(fields)), 2)
+        self.assertTrue(set(fields) <= {"a", "b", "c"})
+        valued = summary["results"][2]["result"]
+        self.assertEqual(len(valued), 3)
+        self.assertEqual(
+            {item["field"]: item["value"] for item in valued},
+            {"a": "1", "b": "2", "c": "3"})
+        self.assertEqual(summary["results"][3]["result"], 3)
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_hset", "key": "h2",
+                 "fields": {"a": "1", "b": "2"}},
+                {"op": "kv_hrandfield", "key": "h2"},
+                {"op": "kv_hrandfield", "key": "h2", "count": 2,
+                 "withvalues": True},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], 2)
+        self.assertIn(summary["results"][1]["result"], ["a", "b"])
+        valued = summary["results"][2]["result"]
+        self.assertEqual(len(valued), 2)
+        self.assertEqual(
+            {item["field"]: item["value"] for item in valued},
+            {"a": "1", "b": "2"})
+        # Both HRANDFIELDs queued inside the one transaction.
+        self.assertEqual(
+            self.fake.commands,
+            ["MULTI", "HSET", "HRANDFIELD", "HRANDFIELD", "EXEC"])
+
+    def test_prompts_get_write_safety_hrandfield_is_a_read(self):
+        plan = [{"op": "kv_hrandfield", "key": "h", "count": 2,
+                 "withvalues": True}]
+        text = self._call("prompts/get", 1, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn(
+            "op 0: kv_hrandfield is a read, not a write", text)
+
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -41517,6 +41758,158 @@ class LiveCinderLposLremTests(unittest.TestCase):
         self.assertIn(
             "op 2: kv_lrem 'lw2:q' — no-op, the element is "
             "not in the list", text)
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderHrandfieldTests(unittest.TestCase):
+    """kv_hrandfield against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the command itself on cinder 0.121.0: HRANDFIELD answers
+    one field bare, distinct fields for a positive count (the
+    whole hash past the end), sampling with replacement for a
+    negative count, WITHVALUES field/value pairs, an empty
+    array for a count of 0, nil/empty for a missing key, and
+    WRONGTYPE on a string key even for a count of 0, leaving
+    the hash untouched. Runs on scratch port 7798 with a
+    throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7798
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-hrandfield-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_hrandfield(self):
+        self.assertEqual(
+            self._tool("kv_hset", {"key": "hr:h",
+                                   "fields": {"a": "1", "b": "2",
+                                              "c": "3"}}), 3)
+        self.assertIn(self._tool("kv_hrandfield",
+                                 {"key": "hr:h"}),
+                      ["a", "b", "c"])
+        two = self._tool("kv_hrandfield",
+                         {"key": "hr:h", "count": 2})
+        self.assertEqual(len(two), 2)
+        self.assertEqual(len(set(two)), 2)
+        self.assertTrue(set(two) <= {"a", "b", "c"})
+        self.assertEqual(
+            set(self._tool("kv_hrandfield",
+                           {"key": "hr:h", "count": 99})),
+            {"a", "b", "c"})
+        replaced = self._tool("kv_hrandfield",
+                              {"key": "hr:h", "count": -5})
+        self.assertEqual(len(replaced), 5)
+        self.assertTrue(set(replaced) <= {"a", "b", "c"})
+        self.assertEqual(
+            self._tool("kv_hrandfield",
+                       {"key": "hr:h", "count": 0}), [])
+        valued = self._tool("kv_hrandfield",
+                            {"key": "hr:h", "count": 3,
+                             "withvalues": True})
+        self.assertEqual(
+            {item["field"]: item["value"] for item in valued},
+            {"a": "1", "b": "2", "c": "3"})
+        # One field sampled with replacement pairs every time.
+        self.assertEqual(
+            self._tool("kv_hset", {"key": "hr:one",
+                                   "fields": {"only": "v"}}), 1)
+        self.assertEqual(
+            self._tool("kv_hrandfield",
+                       {"key": "hr:one", "count": -3,
+                        "withvalues": True}),
+            [{"field": "only", "value": "v"}] * 3)
+        self.assertIsNone(
+            self._tool("kv_hrandfield", {"key": "hr:ghost"}))
+        self.assertEqual(
+            self._tool("kv_hrandfield",
+                       {"key": "hr:ghost", "count": 2,
+                        "withvalues": True}), [])
+        # WRONGTYPE on a string, even for a count of 0.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "hr:plain",
+                                  "value": "v"}), "OK")
+        for arguments in ({"key": "hr:plain"},
+                          {"key": "hr:plain", "count": 0}):
+            reply = self._call("tools/call", 2, {
+                "name": "kv_hrandfield", "arguments": arguments})
+            self.assertIn("error", reply, arguments)
+        # Sampling never changes the hash; batches carry it too.
+        self.assertEqual(
+            self._tool("kv_hlen", {"key": "hr:h"}), 3)
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_hrandfield", "key": "hr:h", "count": 3,
+             "withvalues": True},
+        ]})
+        self.assertEqual(plain["ok"], 1)
+        self.assertEqual(
+            {item["field"]: item["value"]
+             for item in plain["results"][0]["result"]},
+            {"a": "1", "b": "2", "c": "3"})
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_hrandfield", "key": "hr:h"},
+            {"op": "kv_hrandfield", "key": "hr:h", "count": 2},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 2)
+        self.assertIn(atomic["results"][0]["result"],
+                      ["a", "b", "c"])
+        self.assertEqual(len(atomic["results"][1]["result"]), 2)
 
 
 if __name__ == "__main__":
