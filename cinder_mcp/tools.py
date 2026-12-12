@@ -230,8 +230,25 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_client_kill",
+        "description": "Terminate connections: CLIENT KILL (cinder 0.134.0). DESTRUCTIVE: matching connections are closed at once, dropping any MULTI queue, WATCH set, or parked blocking request they held, exactly as a disconnect does; returns how many were killed (0 when nothing matches). Two forms. The old form takes `address` alone, an ip:port as kv_client_list prints it in `addr`, and kills that one connection — including this call's own if the address is its own, after the count has been flushed. The filter form takes any of `id` (a connection id, 1 or more), `type` (\"normal\", \"master\", \"replica\" — \"slave\" accepted as its alias — or \"pubsub\", which matches nothing, cinder has no pub/sub), `user` (only \"default\", cinder's one user, ever matches; the name is case-sensitive), `addr` / `laddr` (the addresses kv_client_list prints), and `max_age_seconds` (0 or more; connections older than that many seconds — 0 matches every connection) — filters combine with AND, so `type: \"normal\"` alone is a broad kill of every normal connection. `skip_me` defaults to true in the filter form, sparing this call's own connection; `skip_me: false` includes it, so a broad filter kills the caller too, after its count (or, in an atomic kv_batch, the EXEC array — the rest of the transaction still runs) has been flushed. At least one selector (`address`, `id`, `type`, `user`, `addr`, `laddr`, or `max_age_seconds`) is required, and `address` cannot combine with the filters or `skip_me`; bad values fail as invalid params and kill nothing. Find targets first with kv_client_list. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string"},
+                "id": {"type": "integer"},
+                "type": {"type": "string"},
+                "user": {"type": "string"},
+                "addr": {"type": "string"},
+                "laddr": {"type": "string"},
+                "skip_me": {"type": "boolean"},
+                "max_age_seconds": {"type": "integer"},
+            },
+        },
+    },
+    {
         "name": "kv_client_help",
-        "description": "The CLIENT subcommands cinder implements: CLIENT HELP (cinder 0.133.0). Takes no arguments and returns cinder's help as a list of lines, including the honest tail: KILL, PAUSE, UNPAUSE, TRACKING and the other Redis CLIENT subcommands are not implemented yet, so there is no kv_client_kill or kv_client_pause to offer. Batchable, plain and atomic",
+        "description": "The CLIENT subcommands cinder implements: CLIENT HELP (cinder 0.133.0). Takes no arguments and returns cinder's help as a list of lines, including the honest tail: PAUSE, UNPAUSE, TRACKING and the other Redis CLIENT subcommands are not implemented yet, so there is no kv_client_pause to offer (KILL landed in cinder 0.134.0 as kv_client_kill). Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -2413,7 +2430,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_kill, kv_client_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2546,7 +2563,7 @@ BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_reset", "kv_auth", "kv_hello",
-    "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_help", 
+    "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_kill", "kv_client_help", 
     "kv_sort", "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
@@ -2691,7 +2708,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_auth", "kv_hello",
-    "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_help", "kv_sort",
+    "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_kill", "kv_client_help", "kv_sort",
     "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
@@ -3552,6 +3569,37 @@ def _op_argv(name, args):
         # _client_setinfo_args, cinder judges the value.
         attribute, value = _client_setinfo_args(args)
         return ["CLIENT", "SETINFO", attribute, value]
+    if name == "kv_client_kill":
+        # CLIENT KILL [address | ID id] [TYPE type]
+        # [USER user] [ADDR addr] [LADDR laddr]
+        # [SKIPME yes|no] [MAXAGE seconds] — one native
+        # command (cinder 0.134.0). The selector is validated
+        # by _client_kill_args so a bad one fails as invalid
+        # params and kills nothing; cinder judges the match
+        # itself (an unknown id or address kills 0). SKIPME
+        # is sent only when given: cinder's filter-form
+        # default is yes, sparing the caller.
+        (address, client_id, client_type, user, addr, laddr,
+         skip_me, max_age) = _client_kill_args(args)
+        cmd = ["CLIENT", "KILL"]
+        if address is not None:
+            cmd.append(address)
+            return cmd
+        if client_id is not None:
+            cmd += ["ID", client_id]
+        if client_type is not None:
+            cmd += ["TYPE", client_type]
+        if user is not None:
+            cmd += ["USER", user]
+        if addr is not None:
+            cmd += ["ADDR", addr]
+        if laddr is not None:
+            cmd += ["LADDR", laddr]
+        if skip_me is not None:
+            cmd += ["SKIPME", "yes" if skip_me else "no"]
+        if max_age is not None:
+            cmd += ["MAXAGE", max_age]
+        return cmd
     if name in ("kv_sort", "kv_sort_ro"):
         # SORT key [BY pattern] [LIMIT offset count]
         # [GET pattern ...] [ASC|DESC] [ALPHA]
@@ -9022,6 +9070,91 @@ def _client_setinfo_args(args):
         raise ValueError(
             "kv_client_setinfo value must be a string")
     return attribute.lower(), value
+
+
+# The connection types CLIENT KILL's TYPE filter accepts
+# (cinder 0.134.0): CLIENT LIST's four plus "slave", Redis's
+# old name for a replica connection, which cinder accepts
+# here (LIST's TYPE does not).
+CLIENT_KILL_TYPES = CLIENT_TYPES + ("slave",)
+
+
+def _client_kill_args(args):
+    """Validate a kv_client_kill call: (address, id, type,
+    user, addr, laddr, skip_me, max_age_seconds), each None
+    when not given. Two forms, as in cinder: `address` alone
+    (the old ip:port form) or filters ANDed together. At
+    least one selector is required — a bare call, or
+    `skip_me` alone, would otherwise be cinder's broadest
+    kill (every other connection) arrived at by omission, so
+    it fails here and kills nothing; `type: "normal"` says
+    the broad kill out loud. `address` cannot combine with
+    any filter or with skip_me (cinder's old form has no
+    SKIPME: naming its own address kills the caller). id
+    must be an integer of 1 or more (cinder answers 0 and
+    negatives with "Client ID must be a number"), type one
+    of CLIENT_KILL_TYPES (any case, sent lowercased), user /
+    addr / laddr non-empty strings (cinder matches them
+    exactly; only user "default" ever matches), skip_me a
+    boolean, max_age_seconds an integer of 0 or more."""
+    address = args.get("address")
+    client_id = args.get("id")
+    client_type = args.get("type")
+    user = args.get("user")
+    addr = args.get("addr")
+    laddr = args.get("laddr")
+    skip_me = args.get("skip_me")
+    max_age = args.get("max_age_seconds")
+    filters = (client_id, client_type, user, addr, laddr,
+               max_age)
+    if address is not None:
+        if not isinstance(address, str) or not address:
+            raise ValueError(
+                "kv_client_kill address must be a non-empty "
+                "string")
+        if any(value is not None for value in filters) \
+                or skip_me is not None:
+            raise ValueError(
+                "kv_client_kill address is the old form and "
+                "cannot combine with filters or skip_me")
+        return (address, None, None, None, None, None,
+                None, None)
+    if all(value is None for value in filters):
+        raise ValueError(
+            "kv_client_kill needs a selector: address, id, "
+            "type, user, addr, laddr, or max_age_seconds")
+    if client_id is not None and (
+            isinstance(client_id, bool)
+            or not isinstance(client_id, int)
+            or client_id < 1):
+        raise ValueError(
+            "kv_client_kill id must be an integer of 1 "
+            "or more")
+    if client_type is not None:
+        if not isinstance(client_type, str) \
+                or client_type.lower() not in CLIENT_KILL_TYPES:
+            raise ValueError(
+                "kv_client_kill type must be one of %s"
+                % ", ".join(CLIENT_KILL_TYPES))
+        client_type = client_type.lower()
+    for field, value in (("user", user), ("addr", addr),
+                         ("laddr", laddr)):
+        if value is not None and (
+                not isinstance(value, str) or not value):
+            raise ValueError(
+                "kv_client_kill %s must be a non-empty string"
+                % field)
+    if skip_me is not None and not isinstance(skip_me, bool):
+        raise ValueError(
+            "kv_client_kill skip_me must be true or false")
+    if max_age is not None and (
+            isinstance(max_age, bool)
+            or not isinstance(max_age, int) or max_age < 0):
+        raise ValueError(
+            "kv_client_kill max_age_seconds must be an "
+            "integer of 0 or more")
+    return (None, client_id, client_type, user, addr, laddr,
+            skip_me, max_age)
 
 
 # CLIENT INFO/LIST fields cinder reports as integers; the

@@ -66,6 +66,7 @@ from .resp import RespError
 from .scan import DEFAULT_SCAN_BATCH_SIZE, iter_keys
 from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_SORT_ELEMENTS,
                     MAX_XPENDING_ENTRIES,
+                    _client_kill_args, _client_list_result,
                     _del_exists_keys_args, _flush_mode, _xack_args,
                     _xadd_args,
                     _xautoclaim_args, _xclaim_args, _xdel_args,
@@ -167,7 +168,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_sadd", "kv_srem", "kv_spop", "kv_sdiffstore",
     "kv_sinterstore", "kv_sunionstore", "kv_smove",
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
-    "kv_sort", "kv_restore", "kv_migrate",
+    "kv_sort", "kv_restore", "kv_migrate", "kv_client_kill",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
@@ -5603,6 +5604,110 @@ def _audit_flush(client, op, name):
     )
 
 
+def _audit_client_kill(client, op):
+    """Audit one kv_client_kill op: it terminates connections,
+    so the live connection list is probed and the selector
+    matched against it the way cinder matches (filters ANDed;
+    a connection's type read off its flags — M master, S
+    replica, otherwise normal, pubsub matching nothing; age
+    compared in whole seconds, so the MAXAGE edge is
+    approximate). A selector matching nothing right now is a
+    safe no-op; matching connections are risky — they close
+    at once, dropping any MULTI queue, WATCH set, or parked
+    blocking request, with no undo. The count is from this
+    audit's own CLIENT LIST probe, whose short-lived
+    connection is in it where it matches; SKIPME (the filter
+    form's default) spares the eventual caller, and
+    skip_me false — or the old address form naming the
+    caller's own address — kills the caller too. Bad
+    arguments would fail and kill nothing, reported as
+    risky would-fail like other bad arguments."""
+    try:
+        (address, client_id, client_type, user, addr, laddr,
+         skip_me, max_age) = _client_kill_args(op)
+    except ValueError as exc:
+        return "risky", (
+            "kv_client_kill — would fail: %s (kills nothing)"
+            % exc)
+    if address is not None:
+        selector = "address %s" % address
+    else:
+        parts = []
+        if client_id is not None:
+            parts.append("id %d" % client_id)
+        if client_type is not None:
+            parts.append("type %s" % client_type)
+        if user is not None:
+            parts.append("user %s" % user)
+        if addr is not None:
+            parts.append("addr %s" % addr)
+        if laddr is not None:
+            parts.append("laddr %s" % laddr)
+        if max_age is not None:
+            parts.append("max_age_seconds %d" % max_age)
+        if skip_me is not None:
+            parts.append("skip_me %s"
+                         % ("true" if skip_me else "false"))
+        selector = ", ".join(parts)
+    try:
+        connections = _client_list_result(
+            client.command("CLIENT", "LIST"))
+    except ValueError:
+        return "risky", (
+            "kv_client_kill %s — more than 1000 connections "
+            "are open, too many to audit one by one; matching "
+            "ones would close at once, dropping any MULTI, "
+            "WATCH, or blocked state" % selector)
+    def matches(conn):
+        if address is not None:
+            return conn.get("addr") == address
+        if client_id is not None \
+                and conn.get("id") != client_id:
+            return False
+        if client_type is not None:
+            flags = conn.get("flags") or ""
+            kind = ("master" if "M" in flags else
+                    "replica" if "S" in flags else "normal")
+            wanted = ("replica" if client_type == "slave"
+                      else client_type)
+            if kind != wanted:
+                return False
+        if user is not None and conn.get("user") != user:
+            return False
+        if addr is not None and conn.get("addr") != addr:
+            return False
+        if laddr is not None and conn.get("laddr") != laddr:
+            return False
+        if max_age is not None \
+                and (conn.get("age") or 0) < max_age:
+            return False
+        return True
+    matched = sum(1 for conn in connections if matches(conn))
+    if matched == 0:
+        return "safe", (
+            "kv_client_kill %s — no-op, no connection "
+            "currently matches" % selector)
+    self_note = ""
+    if address is not None:
+        self_note = ("; if that is the caller's own address "
+                     "the caller dies too, after its count "
+                     "is flushed")
+    elif skip_me is False:
+        self_note = ("; skip_me is false, so the caller is "
+                     "included and dies too, after its count "
+                     "(or EXEC array) is flushed")
+    else:
+        self_note = ("; SKIPME spares the caller itself "
+                     "(this audit's probe connection is in "
+                     "the count where it matches)")
+    return "risky", (
+        "kv_client_kill %s — terminates %d connection(s) "
+        "currently matching, closing them at once and "
+        "dropping any MULTI queue, WATCH set, or parked "
+        "blocking request they hold, with no undo%s"
+        % (selector, matched, self_note))
+
+
 def _audit_write_op(client, op):
     """Audit one write op from a write plan against the live
     keyspace. Returns (verdict, line) where verdict is "safe",
@@ -5749,6 +5854,11 @@ def _audit_write_op(client, op):
         # A flush has no key at all — it deletes every key in
         # the (only) database — so it is audited on its own.
         return _audit_flush(client, op, name)
+    if name == "kv_client_kill":
+        # CLIENT KILL has no key either — it terminates
+        # connections — so it is audited on its own, against
+        # the live connection list.
+        return _audit_client_kill(client, op)
     if name == "kv_mset":
         # MSET writes several keys at once and has no single key.
         return _audit_mset(client, op)

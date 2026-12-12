@@ -768,6 +768,7 @@ class FakeCinder(threading.Thread):
             "name": "", "lib-name": "", "lib-ver": "",
             "connected": time.time(), "last": time.time(),
             "cmd": "NULL", "in_multi": False, "queue_len": 0,
+            "sock": conn, "dead": False,
         }
         self._local.client = state
         self._clients[state["id"]] = state
@@ -779,6 +780,12 @@ class FakeCinder(threading.Thread):
                 try:
                     cmd = self._read_value(f)
                 except (EOFError, ValueError, OSError):
+                    return
+                if state["dead"]:
+                    # CLIENT KILL (0.134.0) terminated this
+                    # connection: its count / EXEC array was
+                    # already flushed, and commands pipelined
+                    # behind the kill never run.
                     return
                 if not isinstance(cmd, list) or not cmd:
                     self._reply(conn, "-ERR empty command\r\n")
@@ -1199,7 +1206,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.133.0")),
+                     ("version", self._bulk("0.134.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -1209,12 +1216,13 @@ class FakeCinder(threading.Thread):
             return "*%d\r\n" % (2 * len(pairs)) + "".join(
                 self._bulk(k) + v for k, v in pairs)
         elif name == "CLIENT":
-            # CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|HELP
-            # (cinder 0.133.0): per-connection state, NOAUTH-
-            # gated by _handle like everything but AUTH / HELLO
-            # / QUIT / RESET, queued inside MULTI by _handle
-            # and run here at EXEC. KILL / PAUSE / TRACKING and
-            # friends are the unknown-subcommand error.
+            # CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|KILL|
+            # HELP (cinder 0.133.0, KILL 0.134.0):
+            # per-connection state, NOAUTH-gated by _handle
+            # like everything but AUTH / HELLO / QUIT / RESET,
+            # queued inside MULTI by _handle and run here at
+            # EXEC. PAUSE / TRACKING and friends are the
+            # unknown-subcommand error.
             state = self._local.client
             state["cmd"] = "client"
             if not args:
@@ -1247,10 +1255,22 @@ class FakeCinder(threading.Thread):
                     "SETINFO <lib-name|lib-ver> <value>",
                     "    Set a client library attribute of the "
                     "current connection.",
+                    "KILL <ip:port>",
+                    "    Kill the connection made from "
+                    "<ip:port>.",
+                    "KILL [ID <id>] [TYPE "
+                    "<normal|master|replica|pubsub>]",
+                    "     [USER <username>] [ADDR <ip:port>] "
+                    "[LADDR <ip:port>]",
+                    "     [SKIPME <yes|no>] [MAXAGE <seconds>]",
+                    "    Kill connections matching every "
+                    "filter given and return",
+                    "    how many were killed (SKIPME "
+                    "defaults to yes).",
                     "HELP",
                     "    Return this help.",
-                    "KILL, PAUSE, UNPAUSE, TRACKING and the "
-                    "other Redis CLIENT",
+                    "PAUSE, UNPAUSE, TRACKING and the other "
+                    "Redis CLIENT",
                     "    subcommands are not implemented yet.",
                 ]
                 return "*%d\r\n" % len(help_lines) + "".join(
@@ -1284,6 +1304,120 @@ class FakeCinder(threading.Thread):
                 return "+OK\r\n"
             if sub == "INFO" and len(args) == 1:
                 return self._bulk(self._client_line(state))
+            if sub == "KILL":
+                # CLIENT KILL (0.134.0): the old ip:port form
+                # (one argument, whatever it looks like) or
+                # ANDed filters with SKIPME defaulting to
+                # yes. Victims are marked dead and dropped
+                # from the registry at once; another
+                # connection's socket is shut down so its
+                # thread wakes and closes, while the
+                # caller's own socket stays open until its
+                # reply (or EXEC array) is flushed and the
+                # next command arrives (_handle drops it).
+                rest = args[1:]
+                if not rest:
+                    return "-ERR syntax error\r\n"
+                address = None
+                filters = {}
+                skip_me = True
+                if len(rest) == 1:
+                    address = rest[0]
+                else:
+                    i = 0
+                    while i < len(rest):
+                        opt = rest[i].upper()
+                        if opt not in ("ID", "TYPE", "USER",
+                                       "ADDR", "LADDR",
+                                       "SKIPME", "MAXAGE") \
+                                or i + 1 >= len(rest):
+                            return "-ERR syntax error\r\n"
+                        value = rest[i + 1]
+                        if opt == "ID":
+                            try:
+                                client_id = int(value)
+                            except ValueError:
+                                client_id = 0
+                            if client_id < 1:
+                                return ("-ERR Client ID must "
+                                        "be a number\r\n")
+                            filters["id"] = client_id
+                        elif opt == "TYPE":
+                            if value.lower() not in (
+                                    "normal", "master",
+                                    "replica", "pubsub",
+                                    "slave"):
+                                if self._label_valid(value) \
+                                        and len(value) < 64:
+                                    return ("-ERR Unknown "
+                                            "client type '%s'"
+                                            "\r\n" % value)
+                                return ("-ERR syntax "
+                                        "error\r\n")
+                            filters["type"] = value.lower()
+                        elif opt == "SKIPME":
+                            if value.lower() not in ("yes",
+                                                     "no"):
+                                return ("-ERR syntax "
+                                        "error\r\n")
+                            skip_me = value.lower() == "yes"
+                        elif opt == "MAXAGE":
+                            try:
+                                max_age = int(value)
+                            except ValueError:
+                                max_age = -1
+                            if max_age < 0:
+                                return ("-ERR syntax "
+                                        "error\r\n")
+                            filters["max_age"] = max_age
+                        else:
+                            filters[opt.lower()] = value
+                        i += 2
+                now = time.time()
+                victims = []
+                for other in list(self._clients.values()):
+                    if other["dead"]:
+                        continue
+                    if address is not None:
+                        matched = other["addr"] == address
+                    else:
+                        # Every fake connection is a normal
+                        # default-user one, as with LIST.
+                        matched = True
+                        if "id" in filters and \
+                                other["id"] != filters["id"]:
+                            matched = False
+                        if filters.get("type") not in (
+                                None, "normal"):
+                            matched = False
+                        if "user" in filters and \
+                                filters["user"] != "default":
+                            matched = False
+                        if "addr" in filters and \
+                                other["addr"] != filters["addr"]:
+                            matched = False
+                        if "laddr" in filters and \
+                                other["laddr"] != \
+                                filters["laddr"]:
+                            matched = False
+                        if "max_age" in filters and \
+                                now - other["connected"] <= \
+                                filters["max_age"]:
+                            matched = False
+                        if skip_me and other is state:
+                            matched = False
+                    if matched:
+                        victims.append(other)
+                for victim in victims:
+                    victim["dead"] = True
+                    self._clients.pop(victim["id"], None)
+                    if victim is not state:
+                        try:
+                            victim["sock"].shutdown(
+                                socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                return ":%d\r\n" % len(victims)
             if sub == "LIST":
                 client_type = None
                 ids = []
@@ -7238,7 +7372,7 @@ class McpTests(unittest.TestCase):
                     "kv_client_id", "kv_client_info",
                     "kv_client_list", "kv_client_setname",
                     "kv_client_getname", "kv_client_setinfo",
-                    "kv_client_help",
+                    "kv_client_kill", "kv_client_help",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
@@ -26414,7 +26548,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.133.0")
+        self.assertEqual(hello["version"], "0.134.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -26653,6 +26787,7 @@ class McpTests(unittest.TestCase):
         self.assertIn("ID", help_lines)
         self.assertIn("SETINFO <lib-name|lib-ver> <value>",
                       help_lines)
+        self.assertIn("KILL <ip:port>", help_lines)
         self.assertTrue(any("not implemented yet" in line
                             for line in help_lines))
         # Bad arguments fail as invalid params and send
@@ -26683,11 +26818,14 @@ class McpTests(unittest.TestCase):
         # CLIENT is NOAUTH-gated on a --requirepass server,
         # HELP included; a credentialed client works.
         self.fake.requirepass = "s3cret"
-        for msg_id, name in enumerate(
-                ("kv_client_id", "kv_client_info",
-                 "kv_client_list", "kv_client_help"), start=1):
+        for msg_id, name, arguments in (
+                (1, "kv_client_id", {}),
+                (2, "kv_client_info", {}),
+                (3, "kv_client_list", {}),
+                (4, "kv_client_help", {}),
+                (5, "kv_client_kill", {"id": 999999})):
             reply = self._call("tools/call", msg_id, {
-                "name": name, "arguments": {}})
+                "name": name, "arguments": arguments})
             self.assertIn("NOAUTH", reply["error"]["message"])
         authed = MCPServer(RespClient(
             "127.0.0.1", self.fake.port, password="s3cret"))
@@ -26695,6 +26833,13 @@ class McpTests(unittest.TestCase):
             "jsonrpc": "2.0", "id": 5, "method": "tools/call",
             "params": {"name": "kv_client_id", "arguments": {}}})
         self.assertNotIn("error", reply)
+        reply = authed.handle_message({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "kv_client_kill",
+                       "arguments": {"id": 999999}}})
+        self.assertNotIn("error", reply)
+        self.assertEqual(
+            json.loads(reply["result"]["content"][0]["text"]), 0)
 
     def test_tools_call_client_family_in_batches(self):
         # Plain batch: each op on its own connection, so a
@@ -26776,6 +26921,216 @@ class McpTests(unittest.TestCase):
             self.assertIn(
                 "op %d: %s is a read, not a write"
                 % (i, op["op"]), text)
+
+    def test_tools_call_client_kill(self):
+        def tool(arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_client_kill",
+                "arguments": arguments})
+            self.assertNotIn("error", reply, arguments)
+            return json.loads(
+                reply["result"]["content"][0]["text"])
+
+        def listed(msg_id):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_client_list", "arguments": {}})
+            return json.loads(
+                reply["result"]["content"][0]["text"])
+
+        def held(name):
+            raw = _RawResp(self.fake.port)
+            raw.cmd("CLIENT", "SETNAME", name)
+            return raw
+
+        def entry(name, msg_id):
+            by_name = {c["name"]: c for c in listed(msg_id)}
+            self.assertIn(name, by_name)
+            return by_name[name]
+
+        # Nothing matching kills 0: an unknown id, another
+        # user (only "default" exists, case-sensitive), the
+        # types no fake connection has, a huge MAXAGE.
+        self.fake.commands.clear()
+        self.assertEqual(tool({"id": 999999}), 0)
+        self.assertEqual(self.fake.commands, ["CLIENT"])
+        self.assertEqual(tool({"user": "alice"}, 2), 0)
+        self.assertEqual(tool({"user": "DEFAULT"}, 3), 0)
+        for msg_id, client_type in enumerate(
+                ("master", "replica", "slave", "pubsub"),
+                start=4):
+            self.assertEqual(
+                tool({"type": client_type}, msg_id), 0)
+        self.assertEqual(
+            tool({"max_age_seconds": 999999}, 8), 0)
+        # Filters AND: the right id with the wrong user
+        # kills nothing and the connection lives; adding the
+        # matching user and type kills it.
+        raw = held("victim-id")
+        try:
+            victim = entry("victim-id", 9)
+            self.assertEqual(tool(
+                {"id": victim["id"], "user": "alice"}, 10), 0)
+            self.assertEqual(raw.cmd("PING"), "PONG")
+            self.assertEqual(tool(
+                {"id": victim["id"], "user": "default",
+                 "type": "NORMAL"}, 11), 1)
+            with self.assertRaises((EOFError, OSError)):
+                raw.cmd("PING")
+            self.assertNotIn(
+                victim["id"],
+                [c["id"] for c in listed(12)])
+        finally:
+            raw.close()
+        # ADDR filter and the old address form, each killing
+        # the one connection at that address.
+        for msg_id, arguments in (
+                (13, "addr"), (15, "address")):
+            raw = held("victim-" + arguments)
+            try:
+                victim = entry("victim-" + arguments, msg_id)
+                self.assertEqual(tool(
+                    {arguments: victim["addr"]},
+                    msg_id + 1), 1)
+                with self.assertRaises((EOFError, OSError)):
+                    raw.cmd("PING")
+            finally:
+                raw.close()
+        # A broad filter spares the caller by default
+        # (SKIPME yes): the held connection dies, the count
+        # comes back, and later calls still work.
+        raw = held("victim-broad")
+        try:
+            self.assertEqual(tool({"type": "normal"}, 17), 1)
+            with self.assertRaises((EOFError, OSError)):
+                raw.cmd("PING")
+        finally:
+            raw.close()
+        # skip_me false includes the caller: MAXAGE 0 matches
+        # every connection, so the held one and this call's
+        # own both die — after the count is flushed, so the
+        # result still arrives.
+        raw = held("victim-self")
+        try:
+            self.assertEqual(tool(
+                {"max_age_seconds": 0, "skip_me": False},
+                18), 2)
+            with self.assertRaises((EOFError, OSError)):
+                raw.cmd("PING")
+        finally:
+            raw.close()
+        # Bad arguments fail as invalid params and send
+        # nothing — including no selector at all and
+        # skip_me alone, which would be the broadest kill
+        # arrived at by omission.
+        self.fake.commands.clear()
+        for msg_id, arguments in enumerate((
+                {}, {"skip_me": True},
+                {"address": "127.0.0.1:1", "id": 1},
+                {"address": "127.0.0.1:1", "skip_me": True},
+                {"address": ""}, {"address": 1},
+                {"id": 0}, {"id": -1}, {"id": "1"},
+                {"id": True}, {"type": "bogus"}, {"type": 1},
+                {"user": ""}, {"addr": 1}, {"laddr": ""},
+                {"skip_me": "yes", "id": 1},
+                {"max_age_seconds": -1},
+                {"max_age_seconds": 1.5},
+                {"max_age_seconds": True}), start=19):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_client_kill",
+                "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             arguments)
+        self.assertEqual(self.fake.commands, [])
+
+    def test_tools_call_client_kill_in_batches(self):
+        # Plain batch: the kill op runs on its own
+        # connection and the ops after it still run.
+        raw = _RawResp(self.fake.port)
+        try:
+            raw.cmd("CLIENT", "SETNAME", "batch-victim")
+            reply = self._call("tools/call", 1, {
+                "name": "kv_client_list", "arguments": {}})
+            listed = json.loads(
+                reply["result"]["content"][0]["text"])
+            victim_id = {c["name"]: c
+                         for c in listed}["batch-victim"]["id"]
+            plain = self._call("tools/call", 2, {
+                "name": "kv_batch",
+                "arguments": {"ops": [
+                    {"op": "kv_client_kill", "id": victim_id},
+                    {"op": "kv_client_id"},
+                ]},
+            })
+            summary = json.loads(
+                plain["result"]["content"][0]["text"])
+            self.assertEqual(summary["ok"], 2)
+            self.assertEqual(
+                summary["results"][0]["result"], 1)
+            with self.assertRaises((EOFError, OSError)):
+                raw.cmd("PING")
+        finally:
+            raw.close()
+        # Atomic batch killing its own connection: the EXEC
+        # array is flushed whole and the ops around the kill
+        # still run, so both SETs land.
+        atomic = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "kill-before",
+                 "value": "1"},
+                {"op": "kv_client_kill", "type": "normal",
+                 "skip_me": False},
+                {"op": "kv_set", "key": "kill-after",
+                 "value": "2"},
+            ]},
+        })
+        summary = json.loads(
+            atomic["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][1]["result"], 1)
+        reply = self._call("tools/call", 4, {
+            "name": "kv_get",
+            "arguments": {"key": "kill-after"}})
+        self.assertEqual(
+            reply["result"]["content"][0]["text"], "2")
+
+    def test_prompts_get_write_safety_client_kill(self):
+        raw = _RawResp(self.fake.port)
+        try:
+            raw.cmd("CLIENT", "SETNAME", "audit-victim")
+            reply = self._call("tools/call", 1, {
+                "name": "kv_client_list", "arguments": {}})
+            listed = json.loads(
+                reply["result"]["content"][0]["text"])
+            victim_id = {c["name"]: c
+                         for c in listed}["audit-victim"]["id"]
+            plan = [
+                {"op": "kv_client_kill", "id": victim_id},
+                {"op": "kv_client_kill", "id": 999999},
+                {"op": "kv_client_kill"},
+                {"op": "kv_client_kill", "type": "normal"},
+            ]
+            text = self._call("prompts/get", 2, {
+                "name": "write-safety",
+                "arguments": {"plan": json.dumps(plan)},
+            })["result"]["messages"][0]["content"]["text"]
+            self.assertIn(
+                "Plan: 4 op(s), 4 audited, 0 not audited.",
+                text)
+            self.assertIn(
+                "op 0: kv_client_kill id %d — terminates 1 "
+                "connection(s)" % victim_id, text)
+            self.assertIn(
+                "op 1: kv_client_kill id 999999 — no-op", text)
+            self.assertIn(
+                "op 2: kv_client_kill — would fail", text)
+            self.assertIn(
+                "op 3: kv_client_kill type normal — "
+                "terminates", text)
+            # The audit only probes: the victim still lives.
+            self.assertEqual(raw.cmd("PING"), "PONG")
+        finally:
+            raw.close()
 
     def test_tools_call_sort(self):
         def tool(name, arguments, msg_id=1):
@@ -45076,7 +45431,11 @@ class LiveCinderPersistTests(unittest.TestCase):
         ]})
         self.assertTrue(atomic["atomic"])
         self.assertEqual(atomic["ok"], 2)
-        self.assertEqual(atomic["results"][0]["result"], 1)
+        # At least the batch's own connection; a just-closed
+        # connection the server has not reaped yet can ride
+        # along in the count.
+        self.assertGreaterEqual(
+            atomic["results"][0]["result"], 1)
         self.assertEqual(atomic["results"][1]["result"], -1)
 
 
@@ -46183,12 +46542,12 @@ class LiveCinderAuthHelloTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderClientTests(unittest.TestCase):
-    """The kv_client_* family against real cinder 0.133.0
+    """The kv_client_* family against real cinder 0.134.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
     the commands themselves: CLIENT ID/INFO/LIST/SETNAME/
-    GETNAME/SETINFO/HELP, HELLO SETNAME landing where
+    GETNAME/SETINFO/KILL/HELP, HELLO SETNAME landing where
     GETNAME reads it, the TYPE/ID filters, label validation,
     labels living only as long as their connection (so they
     read back inside one atomic batch), and the NOAUTH gate.
@@ -46330,7 +46689,7 @@ class LiveCinderClientTests(unittest.TestCase):
             "atomic": True, "ops": [
                 {"op": "kv_client_setname", "name": "atomic-1"},
                 {"op": "kv_client_setinfo",
-                 "attribute": "lib-ver", "value": "0.135.0"},
+                 "attribute": "lib-ver", "value": "0.136.0"},
                 {"op": "kv_client_getname"},
                 {"op": "kv_client_info"},
                 {"op": "kv_client_id"},
@@ -46341,9 +46700,14 @@ class LiveCinderClientTests(unittest.TestCase):
         results = [r["result"] for r in atomic["results"]]
         self.assertEqual(results[2], "atomic-1")
         self.assertEqual(results[3]["name"], "atomic-1")
-        self.assertEqual(results[3]["lib-ver"], "0.135.0")
+        self.assertEqual(results[3]["lib-ver"], "0.136.0")
         self.assertEqual(results[3]["id"], results[4])
-        self.assertEqual(results[5]["version"], "0.133.0")
+        # The live binary may be newer than the release this
+        # family landed in; it must not be older.
+        self.assertGreaterEqual(
+            tuple(int(part) for part in
+                  results[5]["version"].split(".")),
+            (0, 134, 0))
         self.assertEqual(results[5]["id"], results[4])
         self.assertEqual(results[6], "hello-1")
         # Cinder's label validation and HELP's honest tail.
@@ -46353,8 +46717,75 @@ class LiveCinderClientTests(unittest.TestCase):
                       reply["error"]["message"])
         help_lines = self._tool(
             self.server, "kv_client_help", {}, 11)
+        self.assertIn("KILL <ip:port>", help_lines)
         self.assertTrue(any("not implemented yet" in line
                             for line in help_lines))
+
+    def test_client_kill(self):
+        # Nothing matching kills 0.
+        self.assertEqual(self._tool(
+            self.server, "kv_client_kill",
+            {"id": 999999}, 1), 0)
+        self.assertEqual(self._tool(
+            self.server, "kv_client_kill",
+            {"type": "pubsub"}, 2), 0)
+        self.assertEqual(self._tool(
+            self.server, "kv_client_kill",
+            {"user": "alice"}, 3), 0)
+        # Kill a held-open connection by id; ANDed with the
+        # wrong user it survives first.
+        raw = _RawResp(self.PORT)
+        try:
+            raw.cmd("CLIENT", "SETNAME", "live-victim")
+            listed = self._tool(
+                self.server, "kv_client_list", {}, 4)
+            victim = {c["name"]: c
+                      for c in listed}["live-victim"]
+            self.assertEqual(self._tool(
+                self.server, "kv_client_kill",
+                {"id": victim["id"], "user": "alice"}, 5), 0)
+            self.assertEqual(raw.cmd("PING"), "PONG")
+            self.assertEqual(self._tool(
+                self.server, "kv_client_kill",
+                {"id": victim["id"]}, 6), 1)
+            with self.assertRaises((EOFError, OSError)):
+                raw.cmd("PING")
+        finally:
+            raw.close()
+        # The old address form kills the connection there.
+        raw = _RawResp(self.PORT)
+        try:
+            raw.cmd("CLIENT", "SETNAME", "live-victim-2")
+            listed = self._tool(
+                self.server, "kv_client_list", {}, 7)
+            victim = {c["name"]: c
+                      for c in listed}["live-victim-2"]
+            self.assertEqual(self._tool(
+                self.server, "kv_client_kill",
+                {"address": victim["addr"]}, 8), 1)
+            with self.assertRaises((EOFError, OSError)):
+                raw.cmd("PING")
+        finally:
+            raw.close()
+        # An atomic batch killing its own connection still
+        # returns the whole EXEC array, and the SET after
+        # the kill lands.
+        atomic = self._tool(self.server, "kv_batch", {
+            "atomic": True, "ops": [
+                {"op": "kv_client_kill", "type": "normal",
+                 "skip_me": False},
+                {"op": "kv_set", "key": "live-kill-after",
+                 "value": "landed"},
+            ]}, 9)
+        self.assertEqual(atomic["ok"], 2)
+        # At least the batch's own connection; a just-closed
+        # connection the server has not reaped yet can ride
+        # along in the count.
+        self.assertGreaterEqual(
+            atomic["results"][0]["result"], 1)
+        self.assertEqual(self._tool(
+            self.server, "kv_get",
+            {"key": "live-kill-after"}, 10), "landed")
 
     def test_protected_server(self):
         reply = self._call(
@@ -46362,6 +46793,13 @@ class LiveCinderClientTests(unittest.TestCase):
         self.assertIn("NOAUTH", reply["error"]["message"])
         self.assertIsInstance(
             self._tool(self.authed, "kv_client_id", {}, 2), int)
+        reply = self._call(
+            self.protected_server, "kv_client_kill",
+            {"id": 999999}, 3)
+        self.assertIn("NOAUTH", reply["error"]["message"])
+        self.assertEqual(self._tool(
+            self.authed, "kv_client_kill",
+            {"id": 999999}, 4), 0)
 
 
 
