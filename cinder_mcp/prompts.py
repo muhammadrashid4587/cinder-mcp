@@ -4592,49 +4592,65 @@ def _audit_setstore(client, op):
     )
 
 
-def _sort_slice_text(hits, exact):
+def _sort_slice_text(hits, exact, noun="element"):
     """The slice size of a storing kv_sort for an audit line: the
     exact count, or "at least 1001 elements" when the probe hit
-    its bound."""
+    its bound. With get patterns the stored list holds values,
+    one per pattern per element, so the noun says so."""
     if exact:
-        return "%d element(s)" % hits
-    return "at least %d elements" % (MAX_SORT_ELEMENTS + 1)
+        return "%d %s(s)" % (hits, noun)
+    return "at least %d %ss" % (MAX_SORT_ELEMENTS + 1, noun)
 
 
 def _audit_sort(client, op):
     """Audit one kv_sort op: a plain sort writes nothing, so it
     is safe. A storing sort is probed live — the same SORT
     without STORE, bounded one past the tool's return cap, gives
-    the slice it would write (cinder checks every element parses
-    as a number before LIMIT applies, so the bounded probe fails
-    exactly when the store would) — and the destination is
-    judged: the slice overwrites it whatever it held and clears
-    its TTL, an empty slice deletes it instead, and the
-    destination may be the source key itself. A store that
-    reproduces the destination list exactly, with no TTL to
-    clear, is a safe no-op — cinder writes nothing then — and
-    one that only reorders the same elements loses nothing but
-    the TTL. Returns (verdict, line)."""
-    key, desc, alpha, offset, count, store = _sort_args(op)
+    the values it would write (cinder checks every element — or
+    every BY weight — parses as a number before LIMIT applies,
+    so the bounded probe fails exactly when the store would; a
+    null GET value is stored as an empty string, so the probe's
+    nulls are read that way) — and the destination is judged:
+    the slice overwrites it whatever it held and clears its TTL,
+    an empty slice deletes it instead, and the destination may
+    be the source key itself or a BY / GET key, since cinder
+    copies every value out first. A store that reproduces the
+    destination list exactly, with no TTL to clear, is a safe
+    no-op — cinder writes nothing then — and one that only
+    reorders the same values loses nothing but the TTL. Returns
+    (verdict, line)."""
+    key, desc, alpha, offset, count, by, get, store = \
+        _sort_args(op)
     if store is None:
         return "safe", (
             "kv_sort %r — read-only: no store, nothing is written"
             % key
         )
-    bound = MAX_SORT_ELEMENTS + 1
+    # The probe bounds elements so the values it answers stay
+    # one step past the return cap: with get patterns each
+    # element answers len(get) values, so one element more
+    # than fits under the cap proves the slice is wider.
+    per_element = max(1, len(get))
+    bound = MAX_SORT_ELEMENTS // per_element + 1
     if count is not None and 0 <= count < bound:
         bound = count
-    probe = ["SORT", key, "LIMIT",
-             0 if offset is None else offset, bound,
-             "DESC" if desc else "ASC"]
+    probe = ["SORT", key]
+    if by is not None:
+        probe += ["BY", by]
+    probe += ["LIMIT", 0 if offset is None else offset, bound]
+    for pattern in get:
+        probe += ["GET", pattern]
+    probe.append("DESC" if desc else "ASC")
     if alpha:
         probe.append("ALPHA")
     try:
-        expected = list(client.command(*probe) or [])
+        expected = ["" if value is None else value
+                    for value in (client.command(*probe) or [])]
     except RespError as exc:
         return "risky", (
             "kv_sort %r — would fail: %s" % (key, exc))
     exact = len(expected) <= MAX_SORT_ELEMENTS
+    noun = "value" if get else "element"
     if not expected:
         return _audit_zstore_empty(client, "kv_sort", store)
     self_text = ""
@@ -4646,14 +4662,14 @@ def _audit_sort(client, op):
         return "caution", (
             "kv_sort %r — creates a new list with no expiry "
             "holding %s" % (store, _sort_slice_text(len(expected),
-                                                    exact))
+                                                    exact, noun))
         )
     dest_ttl = client.command("TTL", store)
     if dest_ttl == -2:
         return "caution", (
             "kv_sort %r — creates a new list with no expiry "
             "holding %s" % (store, _sort_slice_text(len(expected),
-                                                    exact))
+                                                    exact, noun))
         )
     try:
         dkind, dsize_value, dsize, _ds = _inspect_key(client, store)
@@ -4661,7 +4677,7 @@ def _audit_sort(client, op):
         return "caution", (
             "kv_sort %r — creates a new list with no expiry "
             "holding %s" % (store, _sort_slice_text(len(expected),
-                                                    exact))
+                                                    exact, noun))
         )
     if exact and dkind == "list" and dsize_value == len(expected):
         current = list(client.command("LRANGE", store, 0, -1)
@@ -4670,31 +4686,31 @@ def _audit_sort(client, op):
             if dest_ttl == -1:
                 return "safe", (
                     "kv_sort %r — no-op: the destination already "
-                    "holds the same %d element(s) in order%s"
-                    % (store, len(expected), self_text)
+                    "holds the same %d %s(s) in order%s"
+                    % (store, len(expected), noun, self_text)
                 )
             return "caution", (
-                "kv_sort %r — stores the same %d element(s) the "
+                "kv_sort %r — stores the same %d %s(s) the "
                 "destination already holds, but its expiry "
                 "(currently %s) is cleared%s"
-                % (store, len(expected), _format_ttl(dest_ttl),
-                   self_text)
+                % (store, len(expected), noun,
+                   _format_ttl(dest_ttl), self_text)
             )
         if sorted(current) == sorted(expected):
-            # The same elements in a new order: nothing is lost,
+            # The same values in a new order: nothing is lost,
             # only the TTL is cleared by the rewrite.
             if dest_ttl == -1:
                 return "caution", (
-                    "kv_sort %r — only reorders the %d element(s) "
+                    "kv_sort %r — only reorders the %d %s(s) "
                     "the destination already holds%s"
-                    % (store, len(expected), self_text)
+                    % (store, len(expected), noun, self_text)
                 )
             return "caution", (
-                "kv_sort %r — only reorders the %d element(s) "
+                "kv_sort %r — only reorders the %d %s(s) "
                 "the destination already holds, but its expiry "
                 "(currently %s) is cleared%s"
-                % (store, len(expected), _format_ttl(dest_ttl),
-                   self_text)
+                % (store, len(expected), noun,
+                   _format_ttl(dest_ttl), self_text)
             )
     if dest_ttl == -1:
         return "risky", (
@@ -4702,14 +4718,14 @@ def _audit_sort(client, op):
             "of %s that never expires, replacing it with a list "
             "of %s%s"
             % (key, store, dkind, dsize,
-               _sort_slice_text(len(expected), exact), self_text)
+               _sort_slice_text(len(expected), exact, noun), self_text)
         )
     return "caution", (
         "kv_sort %r — replaces the destination %r, a %s of %s "
         "that %s, with a list of %s; its expiry is cleared too%s"
         % (key, store, dkind, dsize,
            "expires in %s" % _format_ttl(dest_ttl),
-           _sort_slice_text(len(expected), exact), self_text)
+           _sort_slice_text(len(expected), exact, noun), self_text)
     )
 
 

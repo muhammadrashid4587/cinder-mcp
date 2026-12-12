@@ -149,7 +149,7 @@ TOOLS = [
     },
     {
         "name": "kv_sort",
-        "description": "Sort the elements of a list, set, or sorted set: SORT key [LIMIT offset count] [ASC | DESC] [ALPHA] [STORE destination] (cinder 0.127.0). Numeric ascending by default — every element must parse as a number, checked over the whole key before any limit applies, or the call fails with cinder's \"One or more scores can't be converted into double\" — with `alpha=true` for bytewise order instead, and `sort` \"asc\" (the default) or \"desc\" for the exact reverse. A sorted set sorts by its members, not their scores. `offset` / `count` page through the ordered result (offset defaults to 0 and a negative offset is clamped to 0; count defaults to all the rest and a negative count means the same); at most 1000 elements are returned, so narrow the count for a larger key. A missing key answers an empty list; a string, hash, or stream key fails with WRONGTYPE. Cinder has no BY or GET patterns yet. With `store`, the ordered slice is written to that destination as a list instead of being returned, and the call answers the slice length: it overwrites whatever the destination held and clears its TTL, an empty slice deletes the destination instead, and the destination may be the source key itself. Without `store` it is a read and changes nothing.",
+        "description": "Sort the elements of a list, set, or sorted set: SORT key [BY pattern] [LIMIT offset count] [GET pattern ...] [ASC | DESC] [ALPHA] [STORE destination] (cinder 0.128.0). Numeric ascending by default — every element must parse as a number, checked over the whole key before any limit applies, or the call fails with cinder's \"One or more scores can't be converted into double\" — with `alpha=true` for bytewise order instead, and `sort` \"asc\" (the default) or \"desc\" for the exact reverse. A sorted set sorts by its members, not their scores. `by` sorts by external weights instead: the first `*` in the pattern is replaced by the element to name a key (\"weight:*\"), and a `->field` after it reads that field of a hash (\"user:*->score\"); a missing or wrong-type weight counts as 0 numerically and sorts before any present value under `alpha`, and a non-numeric weight fails like a non-numeric element. A `by` pattern with no `*` (\"nosort\") skips sorting: a list keeps its order and a sorted set its score order, `desc` reversing either, while a set stored with `store` is forced alpha order so the stored list is deterministic. `get` is a list of patterns (at most 1000) answering one value per element in the slice, in pattern order — \"#\" is the element itself, \"user:*->name\" reads a hash field, and a missing or wrong-type lookup, or a pattern with no `*`, answers null; without `get` the elements themselves are answered. `offset` / `count` page through the ordered result (offset defaults to 0 and a negative offset is clamped to 0; count defaults to all the rest and a negative count means the same); at most 1000 values are returned, so narrow the count for a larger key or fewer `get` patterns. A missing key answers an empty list; a string, hash, or stream key fails with WRONGTYPE. With `store`, the answered values are written to that destination as a list instead of being returned, and the call answers how many were stored: it overwrites whatever the destination held and clears its TTL, an empty slice deletes the destination instead, a null `get` value is stored as an empty string, and the destination may be the source key or a `by` / `get` key. Without `store` it is a read and changes nothing",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -158,6 +158,9 @@ TOOLS = [
                 "alpha": {"type": "boolean"},
                 "offset": {"type": "integer"},
                 "count": {"type": "integer"},
+                "by": {"type": "string"},
+                "get": {"type": "array",
+                        "items": {"type": "string"}},
                 "store": {"type": "string"},
             },
             "required": ["key"],
@@ -2681,7 +2684,7 @@ def _call_batch_atomic(client, ops, watch=None):
             if isinstance(reply, list) and len(reply) > MAX_SORT_ELEMENTS:
                 results.append(
                     {"op": op_name, "ok": False,
-                     "error": "kv_sort returns at most %d elements; "
+                     "error": "kv_sort returns at most %d values; "
                               "narrow the count" % MAX_SORT_ELEMENTS})
                 continue
             value = list(reply) if isinstance(reply, list) else reply
@@ -3302,15 +3305,21 @@ def _op_argv(name, args):
         # would discard the transaction.
         return ["RESET"]
     if name == "kv_sort":
-        # SORT key [LIMIT offset count] [ASC|DESC] [ALPHA]
+        # SORT key [BY pattern] [LIMIT offset count]
+        # [GET pattern ...] [ASC|DESC] [ALPHA]
         # [STORE destination] — one native command; the options
         # are validated by _sort_args so a bad one fails as
         # invalid params instead of as a server syntax error.
-        key, desc, alpha, offset, count, store = _sort_args(args)
+        key, desc, alpha, offset, count, by, get, store = \
+            _sort_args(args)
         cmd = ["SORT", key]
+        if by is not None:
+            cmd += ["BY", by]
         if offset is not None or count is not None:
             cmd += ["LIMIT", 0 if offset is None else offset,
                     -1 if count is None else count]
+        for pattern in get:
+            cmd += ["GET", pattern]
         cmd.append("DESC" if desc else "ASC")
         if alpha:
             cmd.append("ALPHA")
@@ -4739,22 +4748,30 @@ def _flush_mode(args, name):
     return mode.upper()
 
 
-# The most elements one kv_sort call returns; a wider slice fails
-# instead of dumping a huge container into one tool result. A
-# storing kv_sort answers only the slice length, so the cap does
-# not apply to it.
+# The most values one kv_sort call returns; a wider slice fails
+# instead of dumping a huge container into one tool result. With
+# `get` patterns each element in the slice answers one value per
+# pattern, so the cap is on values, not elements. A storing
+# kv_sort answers only how many values were stored, so the cap
+# does not apply to it.
 MAX_SORT_ELEMENTS = 1000
+
+# The most GET patterns one kv_sort call may carry.
+MAX_SORT_GET_PATTERNS = 1000
 
 
 def _sort_args(args):
     """Validate a kv_sort call: (key, desc, alpha, offset, count,
-    store). `sort` is "asc" (the default) or "desc", `alpha` a
-    boolean, `offset` / `count` integers or None when not given
-    (a negative offset is clamped to 0 by cinder and a negative
-    count means all the rest, as in Redis, so both are sent as
-    given), and `store` the destination key name or None. A
-    returning call may ask for at most MAX_SORT_ELEMENTS elements
-    explicitly; an unbounded one is checked against the reply
+    by, get, store). `sort` is "asc" (the default) or "desc",
+    `alpha` a boolean, `offset` / `count` integers or None when
+    not given (a negative offset is clamped to 0 by cinder and a
+    negative count means all the rest, as in Redis, so both are
+    sent as given), `by` a pattern string or None, `get` a list
+    of pattern strings (empty when not given), and `store` the
+    destination key name or None. A returning call may ask for
+    at most MAX_SORT_ELEMENTS values explicitly — count times
+    the number of get patterns (one value per element without
+    them); an unbounded one is checked against the reply
     instead. Anything else fails as invalid params and sends
     nothing."""
     key = _require(args, "key")
@@ -4775,28 +4792,47 @@ def _sort_args(args):
     if count is not None and (isinstance(count, bool)
                               or not isinstance(count, int)):
         raise ValueError("kv_sort count must be an integer")
+    by = args.get("by")
+    if by is not None and not isinstance(by, str):
+        raise ValueError("kv_sort by must be a string")
+    get = args.get("get")
+    if get is not None and (not isinstance(get, list) or not get
+            or any(not isinstance(pattern, str)
+                   for pattern in get)):
+        raise ValueError(
+            "kv_sort get must be a non-empty list of pattern "
+            "strings")
+    if get is None:
+        get = []
+    if len(get) > MAX_SORT_GET_PATTERNS:
+        raise ValueError(
+            "kv_sort get takes at most %d patterns"
+            % MAX_SORT_GET_PATTERNS)
     store = args.get("store")
     if store is not None and not isinstance(store, str):
         raise ValueError("kv_sort store must be a string")
-    if store is None and count is not None \
-            and count > MAX_SORT_ELEMENTS:
+    if store is None and count is not None and count > 0 \
+            and count * max(1, len(get)) > MAX_SORT_ELEMENTS:
         raise ValueError(
-            "kv_sort returns at most %d elements; narrow the count"
+            "kv_sort returns at most %d values; narrow the count"
             % MAX_SORT_ELEMENTS)
-    return key, sort.lower() == "desc", alpha, offset, count, store
+    return (key, sort.lower() == "desc", alpha, offset, count,
+            by, list(get), store)
 
 
 def _call_sort(client, args):
-    """kv_sort: the ordered slice as a list, or — with `store` —
-    the number of elements stored at the destination. A returning
-    slice wider than the cap fails instead of answering, like
-    kv_smembers; the check runs on the reply, so an atomic batch
-    checks its reply length instead (see _call_batch_atomic)."""
+    """kv_sort: the ordered slice as a list of values (one per
+    element, or one per get pattern per element), or — with
+    `store` — the number of values stored at the destination. A
+    returning slice wider than the cap fails instead of
+    answering, like kv_smembers; the check runs on the reply, so
+    an atomic batch checks its reply length instead (see
+    _call_batch_atomic)."""
     reply = client.command(*_op_argv("kv_sort", args))
     if isinstance(reply, list):
         if len(reply) > MAX_SORT_ELEMENTS:
             raise ValueError(
-                "kv_sort returns at most %d elements; narrow the "
+                "kv_sort returns at most %d values; narrow the "
                 "count" % MAX_SORT_ELEMENTS)
         return list(reply)
     return reply

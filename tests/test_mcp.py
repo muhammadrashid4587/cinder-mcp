@@ -4780,31 +4780,50 @@ class FakeCinder(threading.Thread):
                 return "-ERR DB index is out of range\r\n"
             return "+OK\r\n"
         elif name == "SORT":
-            # SORT key [LIMIT offset count] [ASC | DESC] [ALPHA]
-            # [STORE destination] (cinder 0.127.0): the elements
+            # SORT key [BY pattern] [LIMIT offset count]
+            # [GET pattern ...] [ASC | DESC] [ALPHA]
+            # [STORE destination] (cinder 0.128.0): the elements
             # of a list, set, or sorted set (by member, not
             # score) in sorted order — numeric ascending by
-            # default, every element required to parse as a
-            # double over the whole key before LIMIT applies,
-            # ALPHA bytewise, DESC the exact reverse, equal
-            # numeric scores breaking ties by member name. LIMIT
-            # skips offset (negative clamped to 0) and returns at
-            # most count (negative means all the rest). A missing
-            # key answers an empty array; a string, hash, or
-            # stream key is WRONGTYPE. Options may come in any
-            # order and the last of a repeated option wins; BY /
-            # GET are a syntax error. STORE writes the slice to
-            # the destination as a list — overwriting it,
-            # clearing its TTL, deleting it when the slice is
-            # empty — and answers the slice length; only a real
-            # change is written, so a slice the destination
-            # already holds as a list with no TTL to clear, or an
-            # empty slice to a missing destination, leaves the
+            # default, every element (or, with BY, every
+            # external weight) required to parse as a double
+            # over the whole key before LIMIT applies, ALPHA
+            # bytewise, DESC the exact reverse, equal numeric
+            # scores breaking ties by member name. BY pattern
+            # sorts by the external values the pattern names —
+            # the first * is replaced by the element, a
+            # ->field after it reads that field of a hash; a
+            # missing or wrong-type weight counts as 0
+            # numerically and sorts before any present value
+            # under ALPHA. A BY pattern with no * (BY nosort)
+            # skips sorting: a list keeps its order and a
+            # sorted set its score order, DESC reversing
+            # either, while a set stored with STORE is forced
+            # ALPHA. Each GET pattern answers one value per
+            # element in the slice, in pattern order — # is
+            # the element itself, a missing or wrong-type
+            # lookup or a pattern with no * answers nil;
+            # without GET the elements themselves are
+            # answered. LIMIT skips offset (negative clamped
+            # to 0) and returns at most count (negative means
+            # all the rest). A missing key answers an empty
+            # array; a string, hash, or stream key is
+            # WRONGTYPE. Options may come in any order, the
+            # last of a repeated option wins, GET accumulates.
+            # STORE writes the answered values to the
+            # destination as a list — overwriting it, clearing
+            # its TTL, deleting it when the slice is empty, a
+            # nil GET stored as an empty string — and answers
+            # how many were stored; only a real change is
+            # written, so values the destination already holds
+            # as a list with no TTL to clear, or an empty
+            # slice to a missing destination, leave the
             # keyspace (and any WATCH) alone.
             if not args:
                 return ("-ERR wrong number of arguments for "
                         "'sort' command\r\n")
             offset, count, desc, alpha, store = 0, -1, False, False, None
+            by, get = None, []
             i = 1
             while i < len(args):
                 token = args[i].upper()
@@ -4823,6 +4842,16 @@ class FakeCinder(threading.Thread):
                         return ("-ERR value is not an integer or out "
                                 "of range\r\n")
                     i += 2
+                elif token == "BY":
+                    if i + 1 >= len(args):
+                        return "-ERR syntax error\r\n"
+                    by = args[i + 1]
+                    i += 1
+                elif token == "GET":
+                    if i + 1 >= len(args):
+                        return "-ERR syntax error\r\n"
+                    get.append(args[i + 1])
+                    i += 1
                 elif token == "STORE":
                     if i + 1 >= len(args):
                         return "-ERR syntax error\r\n"
@@ -4833,30 +4862,84 @@ class FakeCinder(threading.Thread):
                 i += 1
             value = self._get(args[0])
             if value is None:
-                members = []
+                members, kind = [], "none"
             elif isinstance(value, list):
-                members = list(value)
+                members, kind = list(value), "list"
             elif isinstance(value, set):
-                members = list(value)
+                members, kind = list(value), "set"
             elif isinstance(value, ZSet):
-                members = list(value.members)
+                # Score order, member name breaking ties: the
+                # order BY nosort keeps, and a stable base for
+                # the sorted forms.
+                members = [m for m, _score in sorted(
+                    value.members.items(),
+                    key=lambda item: (item[1], item[0]))]
+                kind = "zset"
             else:
                 return ("-WRONGTYPE Operation against a key holding "
                         "the wrong kind of value\r\n")
-            if alpha:
-                ordered = sorted(members)
+
+            def lookup(pattern, member):
+                # The pattern # is the element itself; otherwise
+                # the first * is replaced by the element to name
+                # a key, and a ->field after the * (with a
+                # non-empty field) reads that field of the hash
+                # at the key. No * names nothing. A missing key
+                # or field, or a wrong-type key, answers None.
+                if pattern == "#":
+                    return member
+                star = pattern.find("*")
+                if star < 0:
+                    return None
+                rest = pattern[star + 1:]
+                arrow = rest.find("->")
+                field = None
+                if arrow >= 0 and arrow + 2 < len(rest):
+                    field = rest[arrow + 2:]
+                    rest = rest[:arrow]
+                target = self._get(
+                    pattern[:star] + member + rest)
+                if field is not None:
+                    if isinstance(target, dict):
+                        return target.get(field)
+                    return None
+                if isinstance(target, str):
+                    return target
+                return None
+
+            nosort = by is not None and "*" not in by
+            if nosort:
+                ordered = list(members)
+                if kind == "set" and store is not None:
+                    ordered = sorted(ordered)
+            elif alpha:
+                if by is None:
+                    ordered = sorted(members)
+                else:
+                    def alpha_key(member):
+                        weight = lookup(by, member)
+                        # A missing weight sorts before any
+                        # present one; ties break by member.
+                        return (weight is not None, weight or "",
+                                member)
+                    ordered = sorted(members, key=alpha_key)
             else:
                 def numeric(member):
                     # Cinder's parse_double is strtod with NaN
                     # rejected; Python's float also accepts
                     # underscores and surrounding whitespace, which
-                    # strtod does not.
-                    if member != member.strip() or "_" in member:
-                        raise ValueError(member)
-                    value = float(member)
-                    if math.isnan(value):
-                        raise ValueError(member)
-                    return (value, member)
+                    # strtod does not. A missing BY weight
+                    # counts as 0.
+                    weight = member if by is None \
+                        else lookup(by, member)
+                    if weight is None:
+                        return (0.0, member)
+                    if weight != weight.strip() or "_" in weight:
+                        raise ValueError(weight)
+                    parsed = float(weight)
+                    if math.isnan(parsed):
+                        raise ValueError(weight)
+                    return (parsed, member)
 
                 try:
                     ordered = sorted(members, key=numeric)
@@ -4869,19 +4952,26 @@ class FakeCinder(threading.Thread):
             sliced = ordered[start:]
             if count >= 0:
                 sliced = sliced[:count]
+            if get:
+                values = [lookup(pattern, member)
+                          for member in sliced
+                          for pattern in get]
+            else:
+                values = list(sliced)
             if store is None:
-                return "*%d\r\n" % len(sliced) + "".join(
-                    self._bulk(m) for m in sliced)
+                return "*%d\r\n" % len(values) + "".join(
+                    self._bulk(v) for v in values)
+            stored = ["" if v is None else v for v in values]
             current = self._get(store)
-            if not sliced and current is None:
+            if not stored and current is None:
                 return ":0\r\n"
-            if isinstance(current, list) and current == sliced \
+            if isinstance(current, list) and current == stored \
                     and self.store[store][1] is None:
-                return ":%d\r\n" % len(sliced)
+                return ":%d\r\n" % len(stored)
             self.store.pop(store, None)
-            if sliced:
-                self.store[store] = (list(sliced), None)
-            return ":%d\r\n" % len(sliced)
+            if stored:
+                self.store[store] = (list(stored), None)
+            return ":%d\r\n" % len(stored)
         elif name == "TYPE":
             # TYPE key answers the value's type as a simple
             # string: a HyperLogLog reads as "string" and a geo
@@ -25939,6 +26029,234 @@ class McpTests(unittest.TestCase):
         self.assertIn("only reorders", text)
         self.assertIn("destination is the source key itself", text)
 
+    def test_tools_call_sort_by_get(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        def audit(plan):
+            return self._call("prompts/get", 1, {
+                "name": "write-safety",
+                "arguments": {"plan": json.dumps(plan)},
+            })["result"]["messages"][0]["content"]["text"]
+
+        tool("kv_rpush", {"key": "ids",
+                          "elements": ["3", "1", "2"]})
+        for key, weight in (("w:1", "30"), ("w:2", "10"),
+                            ("w:3", "20")):
+            tool("kv_set", {"key": key, "value": weight})
+        for key, name, score in (("user:1", "ann", "5"),
+                                 ("user:2", "bob", "9"),
+                                 ("user:3", "cat", "1")):
+            tool("kv_hset", {"key": key, "fields": {
+                "name": name, "score": score}})
+        # BY sorts by the external weights, one native SORT.
+        self.fake.commands.clear()
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids", "by": "w:*"}),
+            ["2", "3", "1"])
+        self.assertEqual(self.fake.commands, ["SORT"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids", "by": "w:*",
+                             "sort": "desc"}),
+            ["1", "3", "2"])
+        # A ->field pattern reads the hash field as the weight.
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids",
+                             "by": "user:*->score"}),
+            ["3", "1", "2"])
+        # GET answers one value per element per pattern, in
+        # pattern order; # is the element itself.
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids",
+                             "get": ["user:*->name"]}),
+            ["ann", "bob", "cat"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids", "by": "w:*",
+                             "get": ["#", "user:*->name"]}),
+            ["2", "bob", "3", "cat", "1", "ann"])
+        # A missing or wrong-type lookup, or a pattern with no
+        # *, answers null; LIMIT pages elements, not values.
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids",
+                             "get": ["missing:*"]}),
+            [None, None, None])
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids", "get": ["plain"]}),
+            [None, None, None])
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids", "offset": 1,
+                             "count": 1, "get": ["#", "#"]}),
+            ["2", "2"])
+        # A missing weight counts as 0; a non-numeric one fails
+        # without alpha and sorts bytewise with it.
+        tool("kv_del", {"key": "w:2"})
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids", "by": "w:*"}),
+            ["2", "3", "1"])
+        tool("kv_set", {"key": "w:2", "value": "abc"})
+        reply = self._call("tools/call", 2, {
+            "name": "kv_sort",
+            "arguments": {"key": "ids", "by": "w:*"}})
+        self.assertIn("can't be converted",
+                      reply["error"]["message"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids", "by": "w:*",
+                             "alpha": True}),
+            ["3", "1", "2"])
+        # Under alpha a missing weight sorts before any present
+        # value, and desc is the exact reverse.
+        tool("kv_set", {"key": "w:1", "value": "banana"})
+        tool("kv_set", {"key": "w:3", "value": "apple"})
+        tool("kv_del", {"key": "w:2"})
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids", "by": "w:*",
+                             "alpha": True}),
+            ["2", "3", "1"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids", "by": "w:*",
+                             "alpha": True, "sort": "desc"}),
+            ["1", "3", "2"])
+        # BY nosort skips sorting: a list keeps its order, a
+        # sorted set its score order, desc reversing either;
+        # alpha does not change it.
+        tool("kv_rpush", {"key": "lst",
+                          "elements": ["b", "a", "c"]})
+        self.assertEqual(
+            tool("kv_sort", {"key": "lst", "by": "nosort"}),
+            ["b", "a", "c"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "lst", "by": "nosort",
+                             "sort": "desc"}),
+            ["c", "a", "b"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "lst", "by": "nosort",
+                             "alpha": True}),
+            ["b", "a", "c"])
+        tool("kv_zadd", {"key": "z", "members": {
+            "b": 2, "a": 1, "c": 3}})
+        self.assertEqual(
+            tool("kv_sort", {"key": "z", "by": "nosort"}),
+            ["a", "b", "c"])
+        # A set stored with BY nosort is forced alpha order.
+        tool("kv_sadd", {"key": "st",
+                         "members": ["b", "a", "c"]})
+        self.assertEqual(
+            tool("kv_sort", {"key": "st", "by": "nosort",
+                             "store": "out"}), 3)
+        self.assertEqual(tool("kv_lrange", {"key": "out"}),
+                         ["a", "b", "c"])
+        # STORE writes the GET values, a null as an empty
+        # string, and answers how many were stored.
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids",
+                             "by": "user:*->score",
+                             "get": ["user:*->name"],
+                             "store": "names"}), 3)
+        self.assertEqual(tool("kv_lrange", {"key": "names"}),
+                         ["cat", "ann", "bob"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids",
+                             "get": ["missing:*"],
+                             "store": "blanks"}), 3)
+        self.assertEqual(tool("kv_lrange", {"key": "blanks"}),
+                         ["", "", ""])
+        # The destination may be a BY / GET key: every value is
+        # copied out first.
+        tool("kv_set", {"key": "w:1", "value": "30"})
+        tool("kv_set", {"key": "w:2", "value": "10"})
+        tool("kv_set", {"key": "w:3", "value": "20"})
+        self.assertEqual(
+            tool("kv_sort", {"key": "ids", "by": "w:*",
+                             "get": ["#"], "store": "w:1"}), 3)
+        self.assertEqual(tool("kv_lrange", {"key": "w:1"}),
+                         ["2", "3", "1"])
+        # The return cap counts values: two patterns over 501
+        # elements is over it, and an explicit count that wide
+        # fails as invalid params before anything is sent,
+        # while a storing call may slice past it.
+        tool("kv_rpush", {"key": "big", "elements": [
+            str(i) for i in range(501)]})
+        reply = self._call("tools/call", 3, {
+            "name": "kv_sort",
+            "arguments": {"key": "big", "get": ["#", "#"]}})
+        self.assertIn("at most 1000", reply["error"]["message"])
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 4, {
+            "name": "kv_sort",
+            "arguments": {"key": "big", "count": 501,
+                          "get": ["#", "#"]}})
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(self.fake.commands, [])
+        self.assertEqual(
+            tool("kv_sort", {"key": "big", "get": ["#", "#"],
+                             "store": "bigout"}), 1002)
+        # Bad by / get arguments fail as invalid params and
+        # send nothing.
+        self.fake.commands.clear()
+        for arguments in (
+                {"key": "ids", "by": 1},
+                {"key": "ids", "get": "user:*->name"},
+                {"key": "ids", "get": []},
+                {"key": "ids", "get": ["#", 1]},
+                {"key": "ids", "get": ["#"] * 1001}):
+            reply = self._call("tools/call", 5, {
+                "name": "kv_sort", "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             arguments)
+        self.assertEqual(self.fake.commands, [])
+        # Plain and atomic batches carry BY / GET as one
+        # native SORT each. (w:1 is a list by now, from the
+        # store-into-a-BY-key case above; restore its weight.)
+        tool("kv_set", {"key": "w:1", "value": "30"})
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_sort", "key": "ids", "by": "w:*",
+             "get": ["#"]},
+        ]})
+        self.assertEqual(plain["results"][0]["result"],
+                         ["2", "3", "1"])
+        self.fake.commands.clear()
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sort", "key": "ids",
+             "by": "user:*->score", "get": ["user:*->name"],
+             "store": "anames"},
+        ]})
+        self.assertEqual(atomic["ok"], 1)
+        self.assertEqual(self.fake.commands,
+                         ["MULTI", "SORT", "EXEC"])
+        self.assertEqual(tool("kv_lrange", {"key": "anames"}),
+                         ["cat", "ann", "bob"])
+        # The write-safety audit probes the same BY / GET sort
+        # without STORE: a plain one is a read, a storing one
+        # is judged by the values it would write, nulls read
+        # as the empty strings they would store as.
+        text = audit([{"op": "kv_sort", "key": "ids",
+                       "by": "w:*", "get": ["#"]}])
+        self.assertIn("kv_sort 'ids' — read-only: no store",
+                      text)
+        text = audit([{"op": "kv_sort", "key": "ids",
+                       "by": "user:*->score",
+                       "get": ["user:*->name"],
+                       "store": "fresh"}])
+        self.assertIn(
+            "kv_sort 'fresh' — creates a new list with no "
+            "expiry holding 3 value(s)", text)
+        text = audit([{"op": "kv_sort", "key": "ids",
+                       "get": ["missing:*"], "store": "blanks"}])
+        self.assertIn("no-op: the destination already holds",
+                      text)
+        tool("kv_set", {"key": "w:2", "value": "abc"})
+        text = audit([{"op": "kv_sort", "key": "ids",
+                       "by": "w:*", "store": "fresh"}])
+        self.assertIn("would fail", text)
+        self.assertIn("can't be converted", text)
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -43748,7 +44066,7 @@ class LiveCinderSortTests(unittest.TestCase):
     """kv_sort against a real cinder instance.
 
     The fake server above proves the tool wiring; this proves
-    the command itself on cinder 0.127.0: numeric ascending by
+    the command itself on cinder 0.128.0: numeric ascending by
     default with every element required to parse as a double
     (checked before LIMIT applies), ALPHA bytewise, DESC the
     exact reverse, LIMIT paging with a clamped negative offset
@@ -43757,8 +44075,10 @@ class LiveCinderSortTests(unittest.TestCase):
     WRONGTYPE on a string, STORE writing the slice as a list
     (overwriting and clearing the TTL, deleting on an empty
     slice, the destination allowed to be the source), both
-    forms queueing in an atomic batch, and the write-safety
-    audit's read / create / discard / no-op verdicts. Runs on
+    forms queueing in an atomic batch, BY / GET patterns
+    (external weights, hash fields, nosort, nil values stored
+    as empty strings), and the write-safety audit's read /
+    create / discard / no-op verdicts. Runs on
     scratch port 7805 with a throwaway data dir under ~/tmp.
     """
 
@@ -43906,6 +44226,63 @@ class LiveCinderSortTests(unittest.TestCase):
                          ["10", "2.5", "2", "2", "-3"])
         self.assertEqual(self._tool("kv_lrange", {"key": "s:rout"}),
                          ["10", "2.5", "2", "2", "-3"])
+        # BY / GET patterns (cinder 0.128.0): external weights,
+        # hash fields, and one value per pattern per element.
+        self._tool("kv_rpush", {"key": "s:ids",
+                                "elements": ["3", "1", "2"]})
+        for key, weight in (("s:w:1", "30"), ("s:w:2", "10"),
+                            ("s:w:3", "20")):
+            self._tool("kv_set", {"key": key, "value": weight})
+        for key, name, score in (("s:user:1", "ann", "5"),
+                                 ("s:user:2", "bob", "9"),
+                                 ("s:user:3", "cat", "1")):
+            self._tool("kv_hset", {"key": key, "fields": {
+                "name": name, "score": score}})
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:ids",
+                                   "by": "s:w:*"}),
+            ["2", "3", "1"])
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:ids",
+                                   "by": "s:user:*->score",
+                                   "get": ["#",
+                                           "s:user:*->name"]}),
+            ["3", "cat", "1", "ann", "2", "bob"])
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:ids",
+                                   "get": ["s:missing:*"]}),
+            [None, None, None])
+        # BY nosort keeps list order; a stored set is forced
+        # alpha order. A nil GET stores as an empty string.
+        self._tool("kv_rpush", {"key": "s:lst",
+                                "elements": ["b", "a", "c"]})
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:lst",
+                                   "by": "nosort"}),
+            ["b", "a", "c"])
+        self._tool("kv_sadd", {"key": "s:st",
+                               "members": ["b", "a", "c"]})
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:st",
+                                   "by": "nosort",
+                                   "store": "s:out"}), 3)
+        self.assertEqual(self._tool("kv_lrange",
+                                    {"key": "s:out"}),
+                         ["a", "b", "c"])
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:ids",
+                                   "get": ["s:missing:*"],
+                                   "store": "s:out"}), 3)
+        self.assertEqual(self._tool("kv_lrange",
+                                    {"key": "s:out"}),
+                         ["", "", ""])
+        # A non-numeric weight fails without alpha.
+        self._tool("kv_set", {"key": "s:w:2", "value": "abc"})
+        bad = self._call("tools/call", 6, {
+            "name": "kv_sort",
+            "arguments": {"key": "s:ids", "by": "s:w:*"}})
+        self.assertIn("can't be converted",
+                      bad["error"]["message"])
         # The write-safety audit: a plain sort is a read, a
         # storing one is judged by its destination.
         text = self._call("prompts/get", 4, {
