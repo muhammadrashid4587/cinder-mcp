@@ -29,7 +29,8 @@ HINCRBYs that would fail
 on a non-integer field or a container, HINCRBYFLOATs that would fail
 on a non-float field or a container, HEXPIREs that would delete
 fields at once or fail on a bad timeout, condition, or container,
-and HPERSISTs that would strip a field's expiry, XADDs that would
+HPERSISTs that would strip a field's expiry, and PERSISTs that
+would strip a key's expiry so it never expires, XADDs that would
 fail on a container or trim entries off a stream, GEORADIUSes and
 GEORADIUSBYMEMBERs that would store their hits at a destination —
 a plain GEORADIUS is a read, and GEOSEARCH is a read too — and
@@ -143,7 +144,7 @@ MAX_MIGRATION_FLAGGED_LISTED = 10
 # kv_batch op at all, so it lands in the unparseable list instead.
 WRITE_SAFETY_WRITE_OPS = (
     "kv_set", "kv_del", "kv_incr", "kv_expire",
-    "kv_pexpire", "kv_expireat", "kv_pexpireat",
+    "kv_pexpire", "kv_expireat", "kv_pexpireat", "kv_persist",
     "kv_mset", "kv_setnx", "kv_setex", "kv_getset", "kv_getdel",
     "kv_append", "kv_decr", "kv_decrby", "kv_getex", "kv_setrange",
     "kv_setbit", "kv_bitop", "kv_bitfield",
@@ -5321,7 +5322,8 @@ def _audit_write_op(client, op):
     than the audit can read, a HSETNX
     that creates a hash with no expiry or adds a field to a hash
     that never expires, a GETEX that gives a never-expiring key
-    an expiry or removes one, a ZPOP that takes some but not all
+    an expiry or removes one, a PERSIST that strips a key's
+    expiry so it never expires, a ZPOP that takes some but not all
     members, an HDEL, SREM or ZREM that removes some but not all
     fields or members, an LPOP or RPOP that takes some but not
     all elements of a list, a ZREMRANGEBYSCORE, ZREMRANGEBYRANK or ZREMRANGEBYLEX that removes
@@ -5941,6 +5943,13 @@ def _audit_write_op(client, op):
             _expire_audit_args(op)
             return "safe", (
                 "%s %r — no-op, the key does not exist" % (name, key)
+            )
+        if name == "kv_persist":
+            # PERSIST on a missing key answers 0 and changes
+            # nothing, as in Redis.
+            return "safe", (
+                "kv_persist %r — no-op, the key does not exist"
+                % key
             )
         # kv_expire on a missing key.
         seconds = op.get("seconds")
@@ -7526,6 +7535,21 @@ def _audit_write_op(client, op):
             "kv_hpersist %r — removes the expiry from %d field(s) "
             "of a hash of %s that %s"
             % (key, expiring, size, ttl_text)
+        )
+    if name == "kv_persist":
+        # PERSIST works on any type: stripping the expiry makes
+        # the key permanent, the same caution a GETEX PERSIST
+        # earns; with no expiry it is a no-op that changes
+        # nothing and leaves a WATCH alone.
+        if ttl == -1:
+            return "safe", (
+                "kv_persist %r — no-op, the key has no expiry "
+                "to remove" % key
+            )
+        return "caution", (
+            "kv_persist %r — removes the expiry from a %s of "
+            "%s that %s, so it never expires"
+            % (key, kind, size, ttl_text)
         )
     # kv_expire / kv_pexpire / kv_expireat / kv_pexpireat on
     # an existing key. The current TTL is probed live in

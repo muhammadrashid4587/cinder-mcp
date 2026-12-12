@@ -1,7 +1,7 @@
 """Tests for cinder-mcp, against a fake RESP server on a socket.
 
 The fake server implements just enough of cinder's surface (PING, SET,
-GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
+GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HRANDFIELD, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
@@ -4886,6 +4886,23 @@ class FakeCinder(threading.Thread):
                         else float(when))
             return ":%d\r\n" % self._apply_expire(
                 args[0], deadline, condition)
+        elif name == "PERSIST":
+            # PERSIST key — remove the key's expiry, whatever
+            # type it holds: 1 when a timeout was actually
+            # removed, 0 when the key is missing (or expired)
+            # or has no expiry, as in real cinder. The expiry
+            # is part of the WATCH fingerprint, so only a real
+            # removal bumps the key's version.
+            if len(args) != 1:
+                return ("-ERR wrong number of arguments for "
+                        "'persist' command\r\n")
+            if self._get(args[0]) is None:
+                return ":0\r\n"
+            value, deadline = self.store[args[0]]
+            if deadline is None:
+                return ":0\r\n"
+            self.store[args[0]] = (value, None)
+            return ":1\r\n"
         elif name == "XADD":
             # XADD key [MAXLEN [~] threshold [KEEPREF | DELREF |
             # ACKED]] id field value ..., as in real cinder: the
@@ -6325,7 +6342,7 @@ class McpTests(unittest.TestCase):
                     "kv_dbsize", "kv_lastsave", "kv_bgsave",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
                     "kv_expire", "kv_pexpire", "kv_expireat",
-                    "kv_pexpireat",
+                    "kv_pexpireat", "kv_persist",
                     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx",
                     "kv_setex", "kv_getset",
                     "kv_append", "kv_strlen", "kv_decr", "kv_decrby",
@@ -24921,6 +24938,138 @@ class McpTests(unittest.TestCase):
         self.assertIn("kv_hmset fields must be a non-empty object",
                       text)
 
+    def test_tools_call_persist(self):
+        # PERSIST strips the expiry and answers 1; one native
+        # PERSIST is sent, nothing else.
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "k", "value": "v", "ex": 100},
+        })
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 2, {
+            "name": "kv_persist", "arguments": {"key": "k"},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "1")
+        self.assertEqual(self.fake.commands, ["PERSIST"])
+        ttl = self._call("tools/call", 3, {
+            "name": "kv_ttl", "arguments": {"key": "k"},
+        })
+        self.assertEqual(ttl["result"]["content"][0]["text"], "-1")
+        # A second PERSIST has nothing to remove and answers 0,
+        # as does a missing key.
+        for msg_id, key in ((4, "k"), (5, "ghost")):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_persist", "arguments": {"key": key},
+            })
+            self.assertEqual(
+                reply["result"]["content"][0]["text"], "0")
+        # Any type works: a hash key's expiry goes too, with no
+        # WRONGTYPE, and the fields survive.
+        self._call("tools/call", 6, {
+            "name": "kv_hset",
+            "arguments": {"key": "h", "fields": {"a": "1"}},
+        })
+        self._call("tools/call", 7, {
+            "name": "kv_expire",
+            "arguments": {"key": "h", "seconds": 100},
+        })
+        reply = self._call("tools/call", 8, {
+            "name": "kv_persist", "arguments": {"key": "h"},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "1")
+        ttl = self._call("tools/call", 9, {
+            "name": "kv_ttl", "arguments": {"key": "h"},
+        })
+        self.assertEqual(ttl["result"]["content"][0]["text"], "-1")
+        got = self._call("tools/call", 10, {
+            "name": "kv_hgetall", "arguments": {"key": "h"},
+        })
+        self.assertEqual(
+            json.loads(got["result"]["content"][0]["text"]),
+            {"a": "1"})
+
+    def test_tools_call_persist_rejects_bad_arguments(self):
+        reply = self._call("tools/call", 1, {
+            "name": "kv_persist", "arguments": {},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32602)
+
+    def test_tools_call_persist_in_plain_and_atomic_batch(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "k", "value": "v", "ex": 100},
+        })
+        plain = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_persist", "key": "k"},
+                {"op": "kv_persist", "key": "k"},
+                {"op": "kv_ttl", "key": "k"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], 1)
+        self.assertEqual(summary["results"][1]["result"], 0)
+        self.assertEqual(summary["results"][2]["result"], -1)
+        self._call("tools/call", 3, {
+            "name": "kv_set",
+            "arguments": {"key": "k2", "value": "v", "ex": 100},
+        })
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 4, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_persist", "key": "k2"},
+                {"op": "kv_ttl", "key": "k2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][0]["result"], 1)
+        self.assertEqual(summary["results"][1]["result"], -1)
+        # The PERSIST queued inside the one transaction.
+        self.assertEqual(
+            self.fake.commands,
+            ["MULTI", "PERSIST", "TTL", "EXEC"])
+
+    def test_prompts_get_write_safety_persist(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "soon", "value": "v", "ex": 100},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set",
+            "arguments": {"key": "forever", "value": "v"},
+        })
+        plan = [
+            {"op": "kv_persist", "key": "soon"},
+            {"op": "kv_persist", "key": "forever"},
+            {"op": "kv_persist", "key": "ghost"},
+        ]
+        text = self._call("prompts/get", 3, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn(
+            "op 0: kv_persist 'soon' — removes the expiry from "
+            "a string of 1 bytes that expires in ", text)
+        self.assertIn("so it never expires", text)
+        self.assertIn(
+            "op 1: kv_persist 'forever' — no-op, the key has no "
+            "expiry to remove", text)
+        self.assertIn(
+            "op 2: kv_persist 'ghost' — no-op, the key does not "
+            "exist", text)
+        # The audit changed nothing.
+        ttl = self._call("tools/call", 4, {
+            "name": "kv_ttl", "arguments": {"key": "soon"},
+        })
+        self.assertGreater(
+            int(ttl["result"]["content"][0]["text"]), 0)
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -42196,6 +42345,130 @@ class LiveCinderHmsetTests(unittest.TestCase):
         self.assertEqual(atomic["ok"], 2)
         self.assertEqual(atomic["results"][0]["result"], "OK")
         self.assertEqual(atomic["results"][1]["result"], "2")
+
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderPersistTests(unittest.TestCase):
+    """kv_persist against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the command itself on cinder 0.123.0: PERSIST removes a
+    key's expiry whatever type it holds and answers 1, answers
+    0 when the key is missing or has no expiry, and queues
+    inside MULTI/EXEC. Runs on scratch port 7800 with a
+    throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7800
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-persist-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_persist(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "p:k", "value": "v",
+                                  "ex": 100}), "OK")
+        self.assertGreater(self._tool("kv_ttl", {"key": "p:k"}), 0)
+        self.assertEqual(
+            self._tool("kv_persist", {"key": "p:k"}), 1)
+        self.assertEqual(self._tool("kv_ttl", {"key": "p:k"}), -1)
+        # Nothing left to remove, and a missing key: both 0.
+        self.assertEqual(
+            self._tool("kv_persist", {"key": "p:k"}), 0)
+        self.assertEqual(
+            self._tool("kv_persist", {"key": "p:ghost"}), 0)
+        # Any type: a hash key's expiry goes too.
+        self.assertEqual(
+            self._tool("kv_hset", {"key": "p:h",
+                                   "fields": {"a": "1"}}), 1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "p:h",
+                                     "seconds": 100}), 1)
+        self.assertEqual(
+            self._tool("kv_persist", {"key": "p:h"}), 1)
+        self.assertEqual(self._tool("kv_ttl", {"key": "p:h"}), -1)
+        # Bad arguments fail as invalid params.
+        reply = self._call("tools/call", 2, {
+            "name": "kv_persist", "arguments": {}})
+        self.assertEqual(reply["error"]["code"], -32602)
+        # Batches carry it, plain and atomic.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "p:b", "value": "v",
+                                  "ex": 100}), "OK")
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_persist", "key": "p:b"},
+            {"op": "kv_ttl", "key": "p:b"},
+        ]})
+        self.assertEqual(plain["ok"], 2)
+        self.assertEqual(plain["results"][0]["result"], 1)
+        self.assertEqual(plain["results"][1]["result"], -1)
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "p:b",
+                                     "seconds": 100}), 1)
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_persist", "key": "p:b"},
+            {"op": "kv_ttl", "key": "p:b"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 2)
+        self.assertEqual(atomic["results"][0]["result"], 1)
+        self.assertEqual(atomic["results"][1]["result"], -1)
 
 
 if __name__ == "__main__":
