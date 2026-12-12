@@ -1,7 +1,7 @@
 """Tests for cinder-mcp, against a fake RESP server on a socket.
 
 The fake server implements just enough of cinder's surface (PING, SET,
-GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, SORT, SORT_RO, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
+GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, SORT, SORT_RO, DUMP, RESTORE, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HRANDFIELD, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
@@ -4779,6 +4779,171 @@ class FakeCinder(threading.Thread):
             if index != 0:
                 return "-ERR DB index is out of range\r\n"
             return "+OK\r\n"
+        elif name == "DUMP":
+            # DUMP key (cinder 0.130.0): the value, whatever type
+            # it holds, as a hex payload RESTORE can recreate it
+            # from; nil when missing or expired. The fake payload
+            # is its own encoding (a tagged JSON value plus hash
+            # field expiries, hex-encoded, with a checksum
+            # trailer), as cinder's is its own — the tests prove
+            # the round trip and the error shapes, not the bytes.
+            # The key's TTL does not ride along.
+            if len(args) != 1:
+                return ("-ERR wrong number of arguments for "
+                        "'dump' command\r\n")
+            value = self._get(args[0])
+            if value is None:
+                return "$-1\r\n"
+            if isinstance(value, str):
+                tagged = ["string", value]
+            elif isinstance(value, list):
+                tagged = ["list", list(value)]
+            elif isinstance(value, set):
+                tagged = ["set", sorted(value)]
+            elif isinstance(value, dict):
+                tagged = ["hash", dict(value),
+                          dict(self.hexpires.get(args[0], {}))]
+            elif isinstance(value, ZSet):
+                tagged = ["zset", dict(value.members)]
+            elif isinstance(value, HLL):
+                tagged = ["hll", sorted(value.elements)]
+            elif isinstance(value, Stream):
+                tagged = ["stream",
+                          [[ms, seq, pairs]
+                           for ms, seq, pairs in value.entries],
+                          value.top_ms, value.top_seq,
+                          value.entries_added,
+                          list(value.max_deleted),
+                          {g: [grp["cursor"], grp["entries_read"],
+                               {"%d-%d" % ident: rec for ident, rec
+                                in grp["pel"].items()},
+                               grp["consumers"], grp["seen"]]
+                           for g, grp in value.groups.items()}]
+            else:
+                return ("-ERR Bad data format\r\n")
+            raw = json.dumps(tagged).encode()
+            payload = raw.hex() + hashlib.sha256(raw).hexdigest()[:16]
+            return self._bulk(payload)
+        elif name == "RESTORE":
+            # RESTORE key ttl payload [REPLACE] [ABSTTL]
+            # [IDLETIME seconds] [FREQ frequency] (cinder
+            # 0.130.0): recreate the payload's value at the key.
+            # ttl is milliseconds, 0 for no expiry, or an
+            # absolute Unix time in milliseconds under ABSTTL
+            # (already past restores a key already gone). An
+            # existing key without REPLACE is BUSYKEY, checked
+            # after the arguments parse but before the payload
+            # is looked at; a bad payload changes nothing, even
+            # with REPLACE. FREQ is refused (LRU, not LFU).
+            if len(args) < 3:
+                return ("-ERR wrong number of arguments for "
+                        "'restore' command\r\n")
+            key, payload = args[0], args[2]
+            try:
+                ttl = int(args[1])
+            except ValueError:
+                return ("-ERR value is not an integer or out of "
+                        "range\r\n")
+            if ttl < 0:
+                return ("-ERR Invalid TTL value, must be >= 0\r\n")
+            replace = absttl = False
+            idle = None
+            i = 3
+            while i < len(args):
+                token = args[i].upper()
+                if token == "REPLACE":
+                    replace = True
+                elif token == "ABSTTL":
+                    absttl = True
+                elif token == "IDLETIME":
+                    try:
+                        idle = int(args[i + 1])
+                        if idle < 0:
+                            raise ValueError
+                    except (IndexError, ValueError):
+                        return ("-ERR Invalid IDLETIME value, "
+                                "must be >= 0\r\n")
+                    i += 1
+                elif token == "FREQ":
+                    return ("-ERR RESTORE FREQ is not supported: "
+                            "cinder evicts by LRU, not LFU, so it "
+                            "tracks no access frequency\r\n")
+                else:
+                    return "-ERR syntax error\r\n"
+                i += 1
+            if not replace and self._get(key, touch=False) is not None:
+                return ("-BUSYKEY Target key name already "
+                        "exists.\r\n")
+            try:
+                raw = bytes.fromhex(payload)
+            except ValueError:
+                return "-ERR Bad data format\r\n"
+            if len(raw) < 9:
+                return "-ERR Bad data format\r\n"
+            body, trailer = raw[:-8], raw[-8:]
+            if hashlib.sha256(body).hexdigest()[:16] != trailer.hex():
+                return ("-ERR DUMP payload version or checksum "
+                        "are wrong\r\n")
+            try:
+                tagged = json.loads(body)
+                kind = tagged[0]
+                if kind == "string":
+                    value = tagged[1]
+                elif kind == "list":
+                    value = list(tagged[1])
+                elif kind == "set":
+                    value = set(tagged[1])
+                elif kind == "hash":
+                    value = dict(tagged[1])
+                elif kind == "zset":
+                    restored = ZSet()
+                    restored.members = {
+                        m: float(sc) for m, sc in tagged[1].items()}
+                    value = restored
+                elif kind == "hll":
+                    restored = HLL()
+                    restored.elements = set(tagged[1])
+                    value = restored
+                elif kind == "stream":
+                    restored = Stream()
+                    restored.entries = [
+                        (ms, seq, [tuple(pair) for pair in pairs])
+                        for ms, seq, pairs in tagged[1]]
+                    restored.top_ms, restored.top_seq = tagged[2:4]
+                    restored.entries_added = tagged[4]
+                    restored.max_deleted = tuple(tagged[5])
+                    for g, grp in tagged[6].items():
+                        restored.groups[g] = {
+                            "cursor": tuple(grp[0]),
+                            "entries_read": grp[1],
+                            "pel": {tuple(int(x) for x in
+                                          ident.split("-")): rec
+                                    for ident, rec
+                                    in grp[2].items()},
+                            "consumers": grp[3],
+                            "seen": grp[4],
+                        }
+                    value = restored
+                else:
+                    return "-ERR Bad data format\r\n"
+            except (ValueError, TypeError, IndexError, KeyError):
+                return "-ERR Bad data format\r\n"
+            if not ttl:
+                expires = None
+            elif absttl:
+                expires = ttl / 1000.0
+            else:
+                expires = time.time() + ttl / 1000.0
+            self.store[key] = (value, expires)
+            self.hexpires.pop(key, None)
+            if kind == "hash" and tagged[2]:
+                self.hexpires[key] = {
+                    f: float(t) for f, t in tagged[2].items()}
+            if idle is not None:
+                self.last_access[key] = time.time() - idle
+            else:
+                self.last_access[key] = time.time()
+            return "+OK\r\n"
         elif name in ("SORT", "SORT_RO"):
             # SORT / SORT_RO key [BY pattern] [LIMIT offset count]
             # [GET pattern ...] [ASC | DESC] [ALPHA]
@@ -6635,7 +6800,7 @@ class McpTests(unittest.TestCase):
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
                     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb",
                     "kv_flushall", "kv_randomkey", "kv_select", "kv_reset",
-                    "kv_sort", "kv_sort_ro",
+                    "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
                     "kv_expire", "kv_pexpire", "kv_expireat",
                     "kv_pexpireat", "kv_persist",
@@ -26353,6 +26518,138 @@ class McpTests(unittest.TestCase):
         })["result"]["messages"][0]["content"]["text"]
         self.assertIn("kv_sort_ro is a read, not a write", text)
 
+    def test_tools_call_dump_restore(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        tool("kv_set", {"key": "k", "value": "hello"})
+        self.fake.commands.clear()
+        payload = tool("kv_dump", {"key": "k"})
+        self.assertEqual(self.fake.commands, ["DUMP"])
+        self.assertIsInstance(payload, str)
+        int(payload, 16)  # hex, as cinder 0.130.0 answers
+        self.assertIsNone(tool("kv_dump", {"key": "missing"}))
+        # Round trip: the value lands under a new key, no expiry.
+        self.fake.commands.clear()
+        self.assertEqual(
+            tool("kv_restore", {"key": "k2", "payload": payload}),
+            "OK")
+        self.assertEqual(self.fake.commands, ["RESTORE"])
+        self.assertEqual(tool("kv_get", {"key": "k2"}), "hello")
+        self.assertEqual(tool("kv_ttl", {"key": "k2"}), -1)
+        # An existing key without replace is BUSYKEY, checked
+        # before the payload: even a bad payload gets BUSYKEY.
+        for bad_payload in (payload, "zz"):
+            reply = self._call("tools/call", 2, {
+                "name": "kv_restore",
+                "arguments": {"key": "k2", "payload": bad_payload}})
+            self.assertIn("BUSYKEY", reply["error"]["message"])
+        self.assertEqual(
+            tool("kv_restore", {"key": "k2", "payload": payload,
+                                "replace": True}), "OK")
+        # ttl_ms arms an expiry; absttl takes an absolute time,
+        # and one already past restores a key already gone.
+        tool("kv_restore", {"key": "k3", "payload": payload,
+                            "ttl_ms": 60000})
+        self.assertGreater(tool("kv_pttl", {"key": "k3"}), 0)
+        future = int(time.time() * 1000) + 60000
+        tool("kv_restore", {"key": "k4", "payload": payload,
+                            "ttl_ms": future, "absttl": True})
+        self.assertGreater(tool("kv_pttl", {"key": "k4"}), 0)
+        tool("kv_restore", {"key": "k5", "payload": payload,
+                            "ttl_ms": 1000, "absttl": True})
+        self.assertEqual(tool("kv_exists", {"key": "k5"}), 0)
+        # A container round-trips with its type; the source TTL
+        # does not ride along.
+        tool("kv_rpush", {"key": "l", "elements": ["a", "b"]})
+        tool("kv_expire", {"key": "l", "seconds": 100})
+        list_payload = tool("kv_dump", {"key": "l"})
+        tool("kv_restore", {"key": "l2", "payload": list_payload})
+        self.assertEqual(tool("kv_type", {"key": "l2"}), "list")
+        self.assertEqual(tool("kv_lrange", {"key": "l2"}),
+                         ["a", "b"])
+        self.assertEqual(tool("kv_ttl", {"key": "l2"}), -1)
+        # A bad payload changes nothing, even with replace.
+        reply = self._call("tools/call", 3, {
+            "name": "kv_restore",
+            "arguments": {"key": "k", "payload": "zz",
+                          "replace": True}})
+        self.assertIn("Bad data format", reply["error"]["message"])
+        self.assertEqual(tool("kv_get", {"key": "k"}), "hello")
+        corrupted = payload[:-2] + (
+            "00" if payload[-2:] != "00" else "ff")
+        reply = self._call("tools/call", 4, {
+            "name": "kv_restore",
+            "arguments": {"key": "k9", "payload": corrupted}})
+        self.assertIn("version or checksum",
+                      reply["error"]["message"])
+        self.assertEqual(tool("kv_exists", {"key": "k9"}), 0)
+        # idle_time_seconds backdates OBJECT IDLETIME.
+        tool("kv_restore", {"key": "k6", "payload": payload,
+                            "idle_time_seconds": 100})
+        self.assertGreaterEqual(
+            tool("kv_object", {"key": "k6",
+                               "subcommand": "idletime"}), 100)
+        # Bad arguments fail as invalid params before anything
+        # is sent, freq included — cinder refuses FREQ.
+        self.fake.commands.clear()
+        for name, arguments in (
+                ("kv_dump", {}), ("kv_dump", {"key": 1}),
+                ("kv_restore", {"key": "x"}),
+                ("kv_restore", {"key": "x", "payload": 1}),
+                ("kv_restore", {"key": "x", "payload": payload,
+                                "ttl_ms": -1}),
+                ("kv_restore", {"key": "x", "payload": payload,
+                                "ttl_ms": True}),
+                ("kv_restore", {"key": "x", "payload": payload,
+                                "replace": "yes"}),
+                ("kv_restore", {"key": "x", "payload": payload,
+                                "idle_time_seconds": -1}),
+                ("kv_restore", {"key": "x", "payload": payload,
+                                "freq": 5})):
+            reply = self._call("tools/call", 5, {
+                "name": name, "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             (name, arguments))
+        self.assertEqual(self.fake.commands, [])
+        # Batchable, plain and atomic, queueing native commands.
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_dump", "key": "k"}]})
+        self.assertEqual(plain["results"][0]["result"], payload)
+        self.fake.commands.clear()
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_restore", "key": "k7",
+             "payload": payload}]})
+        self.assertEqual(atomic["results"][0]["result"], "OK")
+        self.assertEqual(self.fake.commands,
+                         ["MULTI", "RESTORE", "EXEC"])
+        self.assertEqual(tool("kv_get", {"key": "k7"}), "hello")
+        # The write-safety audit: kv_dump is a read; kv_restore
+        # is judged on its destination.
+        text = self._call("prompts/get", 6, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps([
+                {"op": "kv_dump", "key": "k"},
+                {"op": "kv_restore", "key": "fresh",
+                 "payload": payload},
+                {"op": "kv_restore", "key": "k",
+                 "payload": payload},
+                {"op": "kv_restore", "key": "k",
+                 "payload": payload, "replace": True},
+            ])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("kv_dump is a read, not a write", text)
+        self.assertIn("creates a new key with no expiry", text)
+        self.assertIn("BUSYKEY", text)
+        self.assertIn("would overwrite", text)
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -44159,7 +44456,7 @@ class LiveCinderSelectResetTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderSortTests(unittest.TestCase):
-    """kv_sort / kv_sort_ro against a real cinder instance.
+    """kv_sort / kv_sort_ro / kv_dump / kv_restore against a real cinder instance.
 
     The fake server above proves the tool wiring; this proves
     the command itself on cinder 0.129.0: numeric ascending by
@@ -44420,6 +44717,61 @@ class LiveCinderSortTests(unittest.TestCase):
             {"op": "kv_sort_ro", "key": "s:ro", "sort": "desc"}]})
         self.assertEqual(atomic["results"][0]["result"],
                          ["3", "2", "1"])
+        # kv_dump / kv_restore (cinder 0.130.0 DUMP / RESTORE):
+        # a hex payload round-trips any type, BUSYKEY guards an
+        # existing key, a bad payload changes nothing.
+        self._tool("kv_set", {"key": "s:dump", "value": "hello"})
+        payload = self._tool("kv_dump", {"key": "s:dump"})
+        self.assertIsInstance(payload, str)
+        int(payload, 16)
+        self.assertIsNone(self._tool("kv_dump",
+                                     {"key": "s:missing"}))
+        self.assertEqual(
+            self._tool("kv_restore",
+                       {"key": "s:restored", "payload": payload}),
+            "OK")
+        self.assertEqual(self._tool("kv_get",
+                                    {"key": "s:restored"}),
+                         "hello")
+        self.assertEqual(self._tool("kv_ttl",
+                                    {"key": "s:restored"}), -1)
+        busy = self._call("tools/call", 8, {
+            "name": "kv_restore",
+            "arguments": {"key": "s:restored",
+                          "payload": "zz"}})
+        self.assertIn("BUSYKEY", busy["error"]["message"])
+        bad = self._call("tools/call", 9, {
+            "name": "kv_restore",
+            "arguments": {"key": "s:dump", "payload": "zz",
+                          "replace": True}})
+        self.assertIn("Bad data format", bad["error"]["message"])
+        self.assertEqual(self._tool("kv_get", {"key": "s:dump"}),
+                         "hello")
+        self._tool("kv_rpush", {"key": "s:dlist",
+                                "elements": ["a", "b"]})
+        list_payload = self._tool("kv_dump", {"key": "s:dlist"})
+        self._tool("kv_restore", {"key": "s:dlist2",
+                                  "payload": list_payload,
+                                  "ttl_ms": 60000})
+        self.assertEqual(self._tool("kv_lrange",
+                                    {"key": "s:dlist2"}),
+                         ["a", "b"])
+        self.assertGreater(self._tool("kv_pttl",
+                                      {"key": "s:dlist2"}), 0)
+        freq = self._call("tools/call", 10, {
+            "name": "kv_restore",
+            "arguments": {"key": "s:freq", "payload": payload,
+                          "freq": 5}})
+        self.assertEqual(freq["error"]["code"], -32602)
+        self.assertEqual(self._tool("kv_exists",
+                                    {"key": "s:freq"}), 0)
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_restore", "key": "s:atomic",
+             "payload": payload}]})
+        self.assertEqual(atomic["results"][0]["result"], "OK")
+        self.assertEqual(self._tool("kv_get",
+                                    {"key": "s:atomic"}),
+                         "hello")
 
 
 

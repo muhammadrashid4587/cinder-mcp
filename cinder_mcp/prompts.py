@@ -73,7 +73,7 @@ from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_SORT_ELEMENTS,
                     _xgroup_delconsumer_args,
                     _xgroup_destroy_args, _xgroup_setid_args,
                     _xinfo_groups_result,
-                    _sort_args, _xreadgroup_args, _xtrim_args)
+                    _restore_args, _sort_args, _xreadgroup_args, _xtrim_args)
 
 # Keys per batch when ttl-audit and cleanup-plan scan the keyspace.
 # The prompts process one batch at a time and keep only bounded
@@ -166,7 +166,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_sadd", "kv_srem", "kv_spop", "kv_sdiffstore",
     "kv_sinterstore", "kv_sunionstore", "kv_smove",
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
-    "kv_sort",
+    "kv_sort", "kv_restore",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
@@ -180,7 +180,7 @@ WRITE_SAFETY_WRITE_OPS = (
 )
 WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
                          "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_randomkey",
-                         "kv_select", "kv_reset", "kv_sort_ro",
+                         "kv_select", "kv_reset", "kv_sort_ro", "kv_dump",
                          "kv_ttl", "kv_pttl",
                          "kv_exists", "kv_type",
                          "kv_strlen", "kv_getrange", "kv_getbit",
@@ -3799,6 +3799,85 @@ def _audit_copy(client, op):
     )
 
 
+def _audit_restore(client, op):
+    """Audit one kv_restore op: the destination is probed live,
+    because RESTORE recreates a payload's value at that key —
+    whatever type the payload holds — and, with REPLACE,
+    destroys whatever the destination held. An existing
+    destination without REPLACE is BUSYKEY, checked before the
+    payload is even looked at, so it is a safe no-op however bad
+    the payload is. Overwriting is judged like deleting the
+    destination: risky when it never expires, is large, or is a
+    container, caution when it is a small expiring string. A
+    fresh key with no expiry is caution, one expiring is safe,
+    and an ABSTTL time already past restores a key that is
+    already gone, so nothing lands. The payload itself cannot
+    be judged without restoring it, so a bad one is not flagged
+    here — cinder refuses it whole and changes nothing.
+    Returns (verdict, line)."""
+    key, _payload, ttl_ms, replace, absttl, _idle = \
+        _restore_args(op)
+    if client.command("EXISTS", key) != 0:
+        if not replace:
+            return "safe", (
+                "kv_restore %r — no-op, the key already exists "
+                "and replace was not given (BUSYKEY)" % key
+            )
+        dest_ttl = client.command("TTL", key)
+        if dest_ttl != -2:
+            try:
+                kind, size_value, size, _sample = \
+                    _inspect_key(client, key)
+            except ValueError:
+                pass
+            else:
+                large = (
+                    (kind == "string"
+                     and size_value >= HEALTH_BIG_STRING_BYTES)
+                    or (kind != "string"
+                        and size_value
+                        >= HEALTH_BIG_CONTAINER_ELEMENTS)
+                )
+                if dest_ttl == -1 or large or kind != "string":
+                    flags = []
+                    if dest_ttl == -1:
+                        flags.append("never expires")
+                    if large:
+                        flags.append("is large (%s)" % size)
+                    if kind != "string":
+                        flags.append(
+                            "is a %s of %s" % (kind, size))
+                    return "risky", (
+                        "kv_restore %r — would overwrite the "
+                        "key, which %s"
+                        % (key, "; ".join(flags))
+                    )
+                return "caution", (
+                    "kv_restore %r — overwrites a %s of %s that "
+                    "expires in %s"
+                    % (key, kind, size, _format_ttl(dest_ttl))
+                )
+    if absttl and ttl_ms and ttl_ms <= int(time.time() * 1000):
+        return "safe", (
+            "kv_restore %r — restores a key whose absolute "
+            "expiry is already past, so nothing lands" % key
+        )
+    if not ttl_ms:
+        return "caution", (
+            "kv_restore %r — creates a new key with no expiry"
+            % key
+        )
+    if absttl:
+        return "safe", (
+            "kv_restore %r — creates a new key expiring at an "
+            "absolute time" % key
+        )
+    return "safe", (
+        "kv_restore %r — creates a new key expiring in %dms"
+        % (key, ttl_ms)
+    )
+
+
 def _audit_unlink(client, op):
     """Audit one multi-key kv_unlink op: every key in `keys` is
     probed live, because one UNLINK can delete several keys at
@@ -5607,6 +5686,11 @@ def _audit_write_op(client, op):
         # COPY duplicates a value between two keys — a source and
         # a destination — so it is audited on its own.
         return _audit_copy(client, op)
+    if name == "kv_restore":
+        # RESTORE recreates a value from a payload at one key,
+        # overwriting it only with REPLACE, so it is audited on
+        # its own.
+        return _audit_restore(client, op)
     if name == "kv_unlink" and op.get("keys") is not None:
         # A multi-key UNLINK deletes several keys at once, so it
         # is audited on its own; a single-key UNLINK falls

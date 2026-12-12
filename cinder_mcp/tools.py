@@ -185,6 +185,31 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_dump",
+        "description": "Serialize the value at a key: DUMP key (cinder 0.130.0). Answers a hex payload string that kv_restore can recreate the value from, whatever type the key holds, or null when the key does not exist (or has expired). The payload is cinder's own snapshot encoding with a format-version and CRC64 trailer, hex-encoded so it survives as an ordinary command argument — a Redis DUMP payload does not restore here, and vice versa. A hash field's expiry rides along in the payload; the key's own TTL does not, kv_restore takes its own. A read, so it changes nothing and does not disturb a WATCH",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"key": {"type": "string"}},
+            "required": ["key"],
+        },
+    },
+    {
+        "name": "kv_restore",
+        "description": "Recreate a value from a kv_dump payload: RESTORE key ttl payload [REPLACE] [ABSTTL] [IDLETIME seconds] (cinder 0.130.0). `payload` is the hex string kv_dump answered; `ttl_ms` is the new key's lifetime in milliseconds (0, the default, means no expiry), or an absolute Unix time in milliseconds with `absttl: true` (0 still means no expiry, and an absolute time already past restores a key that is already gone). An existing key without `replace: true` fails with BUSYKEY, checked before the payload is looked at; with replace it is overwritten whatever it held. A bad payload fails (\"DUMP payload version or checksum are wrong\", or \"Bad data format\") and changes nothing, destination included, even with replace. `idle_time_seconds` backdates the idle time kv_object reports. There is no freq: cinder evicts by LRU, not LFU, and refuses FREQ, so a `freq` argument fails as invalid params and sends nothing. Answers OK",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "payload": {"type": "string"},
+                "ttl_ms": {"type": "integer"},
+                "replace": {"type": "boolean"},
+                "absttl": {"type": "boolean"},
+                "idle_time_seconds": {"type": "integer"},
+            },
+            "required": ["key", "payload"],
+        },
+    },
+    {
         "name": "kv_incr",
         "description": "Increment the integer stored at a key by a given amount (default 1).",
         "inputSchema": {
@@ -2276,7 +2301,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_sort, kv_sort_ro, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2403,6 +2428,7 @@ BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_reset", "kv_sort", "kv_sort_ro",
+    "kv_dump", "kv_restore",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
     "kv_expireat", "kv_pexpireat", "kv_persist",
     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx", "kv_setex", "kv_getset",
@@ -2545,6 +2571,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_sort", "kv_sort_ro",
+    "kv_dump", "kv_restore",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
     "kv_expireat", "kv_pexpireat", "kv_persist",
     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx", "kv_setex", "kv_getset",
@@ -3348,6 +3375,30 @@ def _op_argv(name, args):
             cmd.append("ALPHA")
         if store is not None:
             cmd += ["STORE", store]
+        return cmd
+    if name == "kv_dump":
+        # DUMP key — one native command (cinder 0.130.0); the
+        # key is validated here so a non-string fails as
+        # invalid params instead of being stringified.
+        return ["DUMP", _dump_args(args)]
+    if name == "kv_restore":
+        # RESTORE key ttl payload [REPLACE] [ABSTTL]
+        # [IDLETIME seconds] — one native command (cinder
+        # 0.130.0). The options are validated by _restore_args
+        # so a bad one (a negative ttl, a non-boolean replace,
+        # a freq cinder refuses) fails as invalid params
+        # instead of as a server error; the payload itself is
+        # cinder's to judge, so a bad one comes back as its
+        # checksum / Bad data format error.
+        key, payload, ttl_ms, replace, absttl, idle = \
+            _restore_args(args)
+        cmd = ["RESTORE", key, ttl_ms, payload]
+        if replace:
+            cmd.append("REPLACE")
+        if absttl:
+            cmd.append("ABSTTL")
+        if idle is not None:
+            cmd += ["IDLETIME", idle]
         return cmd
     if name == "kv_type":
         # TYPE key — one native command (cinder 0.98.0); the
@@ -8568,6 +8619,57 @@ def _copy_args(args):
     if not isinstance(replace, bool):
         raise ValueError("kv_copy replace must be true or false")
     return source, destination, replace
+
+
+def _dump_args(args):
+    """Validate a kv_dump call: the key, which must be a string.
+    A bad value fails the call instead of sending a half-formed
+    DUMP."""
+    key = _require(args, "key")
+    if not isinstance(key, str):
+        raise ValueError("kv_dump key must be a string")
+    return key
+
+
+def _restore_args(args):
+    """Validate a kv_restore call: (key, payload, ttl_ms, replace,
+    absttl, idle_time_seconds). The key and payload must be
+    strings, ttl_ms (default 0, no expiry — or an absolute Unix
+    time in milliseconds under absttl) and idle_time_seconds
+    integers of 0 or more, replace and absttl booleans. A freq
+    argument is refused here: cinder evicts by LRU, not LFU, and
+    answers FREQ with an error, so the tool rejects it as
+    invalid params before anything is sent. The payload's
+    contents are cinder's to judge."""
+    if args.get("freq") is not None:
+        raise ValueError(
+            "kv_restore does not take freq: cinder evicts by "
+            "LRU, not LFU, so it tracks no access frequency")
+    key = _require(args, "key")
+    if not isinstance(key, str):
+        raise ValueError("kv_restore key must be a string")
+    payload = _require(args, "payload")
+    if not isinstance(payload, str):
+        raise ValueError("kv_restore payload must be a string")
+    ttl_ms = args.get("ttl_ms", 0)
+    if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int) \
+            or ttl_ms < 0:
+        raise ValueError(
+            "kv_restore ttl_ms must be an integer of 0 or more")
+    replace = args.get("replace", False)
+    if not isinstance(replace, bool):
+        raise ValueError("kv_restore replace must be true or false")
+    absttl = args.get("absttl", False)
+    if not isinstance(absttl, bool):
+        raise ValueError("kv_restore absttl must be true or false")
+    idle = args.get("idle_time_seconds")
+    if idle is not None and (isinstance(idle, bool)
+                             or not isinstance(idle, int)
+                             or idle < 0):
+        raise ValueError(
+            "kv_restore idle_time_seconds must be an integer "
+            "of 0 or more")
+    return key, payload, ttl_ms, replace, absttl, idle
 
 
 def _lrange_args(args):
