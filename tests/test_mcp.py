@@ -1,7 +1,7 @@
 """Tests for cinder-mcp, against a fake RESP server on a socket.
 
 The fake server implements just enough of cinder's surface (PING, SET,
-GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
+GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HRANDFIELD, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
@@ -781,6 +781,21 @@ class FakeCinder(threading.Thread):
                         in_multi = True
                         queue = []
                         self._reply(conn, "+OK\r\n")
+                elif name == "RESET":
+                    # RESET (cinder 0.126.0) is never queued: it
+                    # clears the watch set and discards any open
+                    # MULTI at once, then answers +RESET. An
+                    # argument is a wrong-arguments error.
+                    if len(cmd) > 1:
+                        self._reply(
+                            conn,
+                            "-ERR wrong number of arguments for "
+                            "'reset' command\r\n")
+                    else:
+                        in_multi = False
+                        queue = []
+                        watched.clear()
+                        self._reply(conn, "+RESET\r\n")
                 elif name == "DISCARD":
                     if not in_multi:
                         self._reply(conn, "-ERR DISCARD without MULTI\r\n")
@@ -4749,6 +4764,21 @@ class FakeCinder(threading.Thread):
             if not keys:
                 return "$-1\r\n"
             return self._bulk(random.choice(keys))
+        elif name == "SELECT":
+            # SELECT index (cinder 0.126.0): cinder has one
+            # database, so 0 answers OK and any other integer is
+            # out of range; a non-integer is cinder's parse error.
+            if len(args) != 1:
+                return ("-ERR wrong number of arguments for "
+                        "'select' command\r\n")
+            try:
+                index = int(args[0])
+            except ValueError:
+                return ("-ERR value is not an integer or out of "
+                        "range\r\n")
+            if index != 0:
+                return "-ERR DB index is out of range\r\n"
+            return "+OK\r\n"
         elif name == "TYPE":
             # TYPE key answers the value's type as a simple
             # string: a HyperLogLog reads as "string" and a geo
@@ -6404,7 +6434,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
                     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb",
-                    "kv_flushall", "kv_randomkey", "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
+                    "kv_flushall", "kv_randomkey", "kv_select", "kv_reset",
+                    "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
                     "kv_expire", "kv_pexpire", "kv_expireat",
                     "kv_pexpireat", "kv_persist",
                     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx",
@@ -25418,6 +25449,120 @@ class McpTests(unittest.TestCase):
         self.assertIn(
             "op 0: kv_randomkey is a read, not a write", text)
 
+    def test_tools_call_select_and_reset(self):
+        # SELECT 0: OK, one native SELECT sent.
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 1, {
+            "name": "kv_select", "arguments": {"index": 0},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "OK")
+        self.assertEqual(self.fake.commands, ["SELECT"])
+        # Any other index is cinder's own out-of-range error:
+        # there is only database 0.
+        for msg_id, index in ((2, 1), (3, -1), (4, 16)):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_select", "arguments": {"index": index},
+            })
+            self.assertIn("error", reply, index)
+            self.assertIn("DB index is out of range",
+                          reply["error"]["message"])
+        # A non-integer index fails as invalid params and sends
+        # nothing; so does a missing one.
+        self.fake.commands.clear()
+        for msg_id, arguments in enumerate(
+                ({"index": "0"}, {"index": 0.0}, {"index": True},
+                 {}), start=5):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_select", "arguments": arguments,
+            })
+            self.assertEqual(reply["error"]["code"], -32602, arguments)
+        self.assertEqual(self.fake.commands, [])
+        # RESET: the simple string RESET, one native RESET, and
+        # the keyspace is untouched.
+        self._call("tools/call", 9, {
+            "name": "kv_set", "arguments": {"key": "a", "value": "1"},
+        })
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 10, {
+            "name": "kv_reset", "arguments": {},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "RESET")
+        self.assertEqual(self.fake.commands, ["RESET"])
+        reply = self._call("tools/call", 11, {
+            "name": "kv_get", "arguments": {"key": "a"},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "1")
+
+    def test_tools_call_select_reset_in_batches(self):
+        # Plain batch: both run, each on its own connection; a
+        # bad SELECT index is recorded in place and the batch
+        # keeps going.
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_select", "index": 0},
+                {"op": "kv_select", "index": 3},
+                {"op": "kv_reset"},
+                {"op": "kv_dbsize"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["results"][0]["result"], "OK")
+        self.assertIn("DB index is out of range",
+                      summary["results"][1]["error"])
+        self.assertEqual(summary["results"][2]["result"], "RESET")
+        # Atomic batch: SELECT queues like any other command, a
+        # bad index fails at EXEC time in place, the rest run.
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_select", "index": 0},
+                {"op": "kv_select", "index": 2},
+                {"op": "kv_set", "key": "b", "value": "2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][0]["result"], "OK")
+        self.assertIn("DB index is out of range",
+                      summary["results"][1]["error"])
+        self.assertEqual(
+            self.fake.commands,
+            ["MULTI", "SELECT", "SELECT", "SET", "EXEC"])
+        # Atomic batch with kv_reset fails before anything runs:
+        # RESET inside MULTI would discard the transaction.
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "c", "value": "3"},
+                {"op": "kv_reset"},
+            ]},
+        })
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertIn("kv_reset", reply["error"]["message"])
+        self.assertEqual(self.fake.commands, [])
+        reply = self._call("tools/call", 4, {
+            "name": "kv_get", "arguments": {"key": "c"},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "null")
+
+    def test_prompts_get_write_safety_select_reset_are_reads(self):
+        plan = [{"op": "kv_select", "index": 0}, {"op": "kv_reset"}]
+        text = self._call("prompts/get", 1, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 2 op(s), 0 audited, 2 not audited.", text)
+        self.assertIn(
+            "op 0: kv_select is a read, not a write", text)
+        self.assertIn(
+            "op 1: kv_reset is a read, not a write", text)
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -43084,6 +43229,141 @@ class LiveCinderRandomkeyTests(unittest.TestCase):
         })["result"]["messages"][0]["content"]["text"]
         self.assertIn(
             "op 0: kv_randomkey is a read, not a write", text)
+
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderSelectResetTests(unittest.TestCase):
+    """kv_select / kv_reset against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the commands themselves on cinder 0.126.0: SELECT 0 answers
+    OK, any other index is out of range (one database), RESET
+    answers the simple string RESET and leaves the keyspace
+    alone, SELECT queues inside MULTI/EXEC with a bad index
+    failing at EXEC time in place, and an atomic batch refuses
+    kv_reset before anything runs. Runs on scratch port 7804
+    with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7804
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-select-reset-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_select_and_reset(self):
+        self.assertEqual(self._tool("kv_flushdb", {}), "OK")
+        self.assertEqual(
+            self._tool("kv_select", {"index": 0}), "OK")
+        bad = self._call("tools/call", 2, {
+            "name": "kv_select", "arguments": {"index": 1}})
+        self.assertIn("error", bad)
+        self.assertIn("DB index is out of range",
+                      bad["error"]["message"])
+        self.assertEqual(
+            self._tool("kv_set", {"key": "s:a", "value": "1"}), "OK")
+        self.assertEqual(self._tool("kv_reset", {}), "RESET")
+        # RESET cleared connection state only; the key survives.
+        self.assertEqual(
+            self._tool("kv_get", {"key": "s:a"}), 1)
+        # Plain batch carries both; the bad index is in place.
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_select", "index": 0},
+            {"op": "kv_select", "index": 9},
+            {"op": "kv_reset"},
+        ]})
+        self.assertEqual(plain["ok"], 2)
+        self.assertIn("DB index is out of range",
+                      plain["results"][1]["error"])
+        self.assertEqual(plain["results"][2]["result"], "RESET")
+        # Atomic batch queues SELECT; a bad index fails at EXEC
+        # time in place while the rest still run.
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_select", "index": 0},
+            {"op": "kv_select", "index": 2},
+            {"op": "kv_dbsize"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 2)
+        self.assertEqual(atomic["results"][0]["result"], "OK")
+        self.assertIn("DB index is out of range",
+                      atomic["results"][1]["error"])
+        self.assertEqual(atomic["results"][2]["result"], 1)
+        # An atomic batch refuses kv_reset before anything runs.
+        refused = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "s:b", "value": "2"},
+                {"op": "kv_reset"},
+            ]}})
+        self.assertIn("error", refused)
+        self.assertIsNone(self._tool("kv_get", {"key": "s:b"}))
+        # The write-safety audit treats both as reads.
+        text = self._call("prompts/get", 4, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(
+                [{"op": "kv_select", "index": 0},
+                 {"op": "kv_reset"}])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn(
+            "op 0: kv_select is a read, not a write", text)
+        self.assertIn(
+            "op 1: kv_reset is a read, not a write", text)
 
 
 if __name__ == "__main__":
