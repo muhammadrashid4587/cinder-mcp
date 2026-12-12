@@ -210,6 +210,28 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_migrate",
+        "description": "Move keys to another cinder instance: MIGRATE host port key destination-db timeout [COPY] [REPLACE] [AUTH password | AUTH2 user password] [KEYS key ...] (cinder 0.131.0). DESTRUCTIVE: without `copy: true` each migrated key is deleted here once the destination confirms it, so the data leaves this instance — there is no undo. Takes `host` and `port` of the destination, exactly one of `key` (one key) or `keys` (a list of at most 1000, sent as the KEYS form), `destination_db` (default 0; cinder has only database 0, so any other index fails with the destination's out-of-range error wrapped as \"Target instance replied with error: ...\") and `timeout_ms` (default 1000, at most 4000: the socket to cinder times out after 5 seconds, so a longer wait would die as a connection error instead of cinder's own IOERR). Answers \"OK\" when every existing key landed, or \"NOKEY\" when none of the named keys exist (or all have expired) — then the destination is never even contacted. Missing keys in a `keys` list are skipped. The value moves whole, whatever type it holds, with its remaining TTL and any hash-field expiries. Without `replace: true` a key the destination already holds fails the call with the destination's BUSYKEY wrapped as \"Target instance replied with error: BUSYKEY ...\" and that key stays here; with replace it overwrites whatever the destination held. Keys move one at a time in list order, not atomically: if a later key fails, the earlier ones have already moved (and, without copy, are already deleted here). An unreachable destination fails with IOERR and every key stays here. `auth` sends AUTH password to the destination, `auth_user` with `auth_password` sends AUTH2 — the two forms cannot combine; a cinder destination has no AUTH command yet (0.131.0), so either fails there with the wrapped unknown-command error and nothing moves. Never migrate to this same instance: cinder is single-threaded, so it cannot answer itself and the call blocks until the timeout, then fails with IOERR, keys intact. Bad arguments (a non-string host, a port outside 1-65535, both or neither of key/keys, an empty keys list, a negative destination_db, a timeout_ms outside 0-4000, non-boolean copy/replace) fail as invalid params and send nothing",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string"},
+                "port": {"type": "integer"},
+                "key": {"type": "string"},
+                "keys": {"type": "array",
+                         "items": {"type": "string"}},
+                "destination_db": {"type": "integer"},
+                "timeout_ms": {"type": "integer"},
+                "copy": {"type": "boolean"},
+                "replace": {"type": "boolean"},
+                "auth": {"type": "string"},
+                "auth_user": {"type": "string"},
+                "auth_password": {"type": "string"},
+            },
+            "required": ["host", "port"],
+        },
+    },
+    {
         "name": "kv_incr",
         "description": "Increment the integer stored at a key by a given amount (default 1).",
         "inputSchema": {
@@ -2301,7 +2323,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2369,6 +2391,12 @@ TOOLS = [
                             "to": {"type": "string"},
                             "batch_size": {"type": "integer"},
                             "cursor": {"type": "string"},
+                            "host": {"type": "string"},
+                            "port": {"type": "integer"},
+                            "destination_db": {"type": "integer"},
+                            "timeout_ms": {"type": "integer"},
+                            "copy": {"type": "boolean"},
+                            "replace": {"type": "boolean"},
                         },
                         "required": ["op"],
                     },
@@ -2428,7 +2456,7 @@ BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_reset", "kv_sort", "kv_sort_ro",
-    "kv_dump", "kv_restore",
+    "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
     "kv_expireat", "kv_pexpireat", "kv_persist",
     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx", "kv_setex", "kv_getset",
@@ -2571,7 +2599,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_sort", "kv_sort_ro",
-    "kv_dump", "kv_restore",
+    "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
     "kv_expireat", "kv_pexpireat", "kv_persist",
     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx", "kv_setex", "kv_getset",
@@ -3399,6 +3427,34 @@ def _op_argv(name, args):
             cmd.append("ABSTTL")
         if idle is not None:
             cmd += ["IDLETIME", idle]
+        return cmd
+    if name == "kv_migrate":
+        # MIGRATE host port key|"" db timeout [COPY] [REPLACE]
+        # [AUTH password | AUTH2 user password] [KEYS key ...]
+        # — one native command (cinder 0.131.0). The options are
+        # validated by _migrate_args so a bad one (a port out of
+        # range, both key and keys, a timeout past the socket
+        # cap) fails as invalid params instead of as a server
+        # error; the destination's own answers (BUSYKEY, an
+        # out-of-range db, IOERR) come back as cinder wraps
+        # them. The keys form sends an empty key argument plus
+        # KEYS, exactly as Redis spells it.
+        (host, port, keys, use_keys_form, destination_db,
+         timeout_ms, copy, replace, auth, auth_user,
+         auth_password) = _migrate_args(args)
+        cmd = ["MIGRATE", host, port,
+               "" if use_keys_form else keys[0],
+               destination_db, timeout_ms]
+        if copy:
+            cmd.append("COPY")
+        if replace:
+            cmd.append("REPLACE")
+        if auth is not None:
+            cmd += ["AUTH", auth]
+        elif auth_user is not None:
+            cmd += ["AUTH2", auth_user, auth_password]
+        if use_keys_form:
+            cmd += ["KEYS"] + list(keys)
         return cmd
     if name == "kv_type":
         # TYPE key — one native command (cinder 0.98.0); the
@@ -8670,6 +8726,114 @@ def _restore_args(args):
             "kv_restore idle_time_seconds must be an integer "
             "of 0 or more")
     return key, payload, ttl_ms, replace, absttl, idle
+
+
+# The most keys one kv_migrate call moves; a wider move fails as
+# invalid params instead of sending a huge KEYS list (the same cap
+# kv_del / kv_exists use).
+MAX_MIGRATE_KEYS = 1000
+
+# The longest kv_migrate timeout_ms accepted: cinder waits that
+# long for the destination, and the socket to cinder times out
+# after 5 seconds, so a longer wait would die as a connection
+# error with the outcome unknown instead of cinder's own IOERR
+# (the same cap the blocking pops use, in milliseconds).
+MAX_MIGRATE_TIMEOUT_MS = 4000
+
+
+def _migrate_args(args):
+    """Validate a kv_migrate call: (host, port, keys,
+    use_keys_form, destination_db, timeout_ms, copy, replace,
+    auth, auth_user, auth_password). host must be a non-empty string and port an
+    integer in 1-65535, the destination cinder will connect to.
+    Exactly one of key (one key name) or keys (a list of
+    1-MAX_MIGRATE_KEYS key names) names what moves; an empty
+    string is not a key name here — on the wire it is the KEYS
+    form's placeholder, so cinder answers it with a syntax
+    error. destination_db defaults to 0 and must be 0 or more
+    (cinder has only database 0, but the destination judges
+    that, wrapped as a target error). timeout_ms defaults to
+    1000 and must be 0-MAX_MIGRATE_TIMEOUT_MS. copy and replace
+    are booleans. auth (a password) and auth_user with
+    auth_password are the two destination-login forms and
+    cannot combine, as cinder's parser refuses AUTH with
+    AUTH2. Bad values fail the call instead of sending a
+    half-formed MIGRATE — nothing moves."""
+    host = _require(args, "host")
+    if not isinstance(host, str) or not host:
+        raise ValueError("kv_migrate host must be a non-empty string")
+    port = _require(args, "port")
+    if isinstance(port, bool) or not isinstance(port, int) \
+            or not 1 <= port <= 65535:
+        raise ValueError(
+            "kv_migrate port must be an integer in 1-65535")
+    key = args.get("key")
+    keys = args.get("keys")
+    if (key is None) == (keys is None):
+        raise ValueError(
+            "kv_migrate needs exactly one of key or keys")
+    if key is not None:
+        if not isinstance(key, str) or not key:
+            raise ValueError(
+                "kv_migrate key must be a non-empty string")
+        keys = [key]
+    else:
+        if not isinstance(keys, list) or not keys:
+            raise ValueError(
+                "kv_migrate keys must be a list of at least "
+                "one key")
+        if len(keys) > MAX_MIGRATE_KEYS:
+            raise ValueError(
+                "kv_migrate moves at most %d keys, got %d"
+                % (MAX_MIGRATE_KEYS, len(keys)))
+        for name in keys:
+            if not isinstance(name, str) or not name:
+                raise ValueError(
+                    "kv_migrate keys must be non-empty strings")
+    destination_db = args.get("destination_db", 0)
+    if isinstance(destination_db, bool) \
+            or not isinstance(destination_db, int) \
+            or destination_db < 0:
+        raise ValueError(
+            "kv_migrate destination_db must be an integer "
+            "of 0 or more")
+    timeout_ms = args.get("timeout_ms", 1000)
+    if isinstance(timeout_ms, bool) \
+            or not isinstance(timeout_ms, int) \
+            or not 0 <= timeout_ms <= MAX_MIGRATE_TIMEOUT_MS:
+        raise ValueError(
+            "kv_migrate timeout_ms must be an integer in "
+            "0-%d" % MAX_MIGRATE_TIMEOUT_MS)
+    copy = args.get("copy", False)
+    if not isinstance(copy, bool):
+        raise ValueError("kv_migrate copy must be true or false")
+    replace = args.get("replace", False)
+    if not isinstance(replace, bool):
+        raise ValueError(
+            "kv_migrate replace must be true or false")
+    auth = args.get("auth")
+    auth_user = args.get("auth_user")
+    auth_password = args.get("auth_password")
+    if auth is not None and (auth_user is not None
+                             or auth_password is not None):
+        raise ValueError(
+            "kv_migrate auth cannot combine with auth_user / "
+            "auth_password")
+    if auth is not None and not isinstance(auth, str):
+        raise ValueError("kv_migrate auth must be a string")
+    if (auth_user is None) != (auth_password is None):
+        raise ValueError(
+            "kv_migrate auth_user and auth_password go "
+            "together")
+    if auth_user is not None and not isinstance(auth_user, str):
+        raise ValueError("kv_migrate auth_user must be a string")
+    if auth_password is not None \
+            and not isinstance(auth_password, str):
+        raise ValueError(
+            "kv_migrate auth_password must be a string")
+    return (host, port, list(keys), key is None, destination_db,
+            timeout_ms, copy, replace, auth, auth_user,
+            auth_password)
 
 
 def _lrange_args(args):

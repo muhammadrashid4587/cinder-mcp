@@ -1,7 +1,7 @@
 """Tests for cinder-mcp, against a fake RESP server on a socket.
 
 The fake server implements just enough of cinder's surface (PING, SET,
-GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, SORT, SORT_RO, DUMP, RESTORE, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
+GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, SORT, SORT_RO, DUMP, RESTORE, MIGRATE, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HRANDFIELD, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
@@ -4944,6 +4944,145 @@ class FakeCinder(threading.Thread):
             else:
                 self.last_access[key] = time.time()
             return "+OK\r\n"
+        elif name == "MIGRATE":
+            # MIGRATE host port key|"" db timeout [COPY]
+            # [REPLACE] [AUTH password | AUTH2 user password]
+            # [KEYS key ...] (cinder 0.131.0): move each
+            # existing key to the destination instance whole,
+            # with its remaining TTL, deleting it here unless
+            # COPY. The fake really connects to the destination
+            # (a second fake in the tests) and RESTOREs the
+            # DUMP payload there, so BUSYKEY, a bad db, and an
+            # AUTH the destination does not know come back
+            # wrapped as "Target instance replied with error:
+            # ..." exactly as cinder wraps them, keys before a
+            # failure have already moved, and an unreachable
+            # destination is IOERR with every key kept. No
+            # existing key answers NOKEY without contacting
+            # the destination. Migrating to this same instance
+            # is IOERR, as in single-threaded cinder, which
+            # cannot answer itself (the fake answers at once
+            # instead of after the timeout).
+            if len(args) < 5:
+                return ("-ERR wrong number of arguments for "
+                        "'migrate' command\r\n")
+            host, key_arg = args[0], args[2]
+            try:
+                port = int(args[1])
+                if not 1 <= port <= 65535:
+                    raise ValueError
+            except ValueError:
+                return "-ERR invalid port\r\n"
+            try:
+                destination_db = int(args[3])
+            except ValueError:
+                return ("-ERR value is not an integer or out of "
+                        "range\r\n")
+            if destination_db < 0:
+                return "-ERR DB index is out of range\r\n"
+            try:
+                timeout_ms = int(args[4])
+            except ValueError:
+                return ("-ERR timeout is not an integer or out "
+                        "of range\r\n")
+            if timeout_ms < 0:
+                return "-ERR timeout is negative\r\n"
+            copy_flag = replace = False
+            auth = None
+            keys = None
+            i = 5
+            while i < len(args):
+                token = args[i].upper()
+                if token == "COPY":
+                    copy_flag = True
+                elif token == "REPLACE":
+                    replace = True
+                elif token == "AUTH":
+                    if auth is not None or i + 1 >= len(args):
+                        return "-ERR syntax error\r\n"
+                    auth = ["AUTH", args[i + 1]]
+                    i += 1
+                elif token == "AUTH2":
+                    if auth is not None or i + 2 >= len(args):
+                        return "-ERR syntax error\r\n"
+                    auth = ["AUTH2", args[i + 1], args[i + 2]]
+                    i += 2
+                elif token == "KEYS":
+                    keys = args[i + 1:]
+                    if not keys or key_arg:
+                        return "-ERR syntax error\r\n"
+                    i = len(args)
+                    break
+                else:
+                    return "-ERR syntax error\r\n"
+                i += 1
+            if keys is None:
+                if not key_arg:
+                    return "-ERR syntax error\r\n"
+                keys = [key_arg]
+            if not any(self._get(k, touch=False) is not None
+                       for k in keys):
+                return "+NOKEY\r\n"
+            if host in ("127.0.0.1", "localhost", "::1") \
+                    and port == self.port:
+                return ("-IOERR error or timeout reading from "
+                        "the destination instance\r\n")
+            try:
+                dest = socket.create_connection(
+                    (host, port),
+                    timeout=max(timeout_ms, 1000) / 1000.0)
+            except OSError as exc:
+                return ("-IOERR error connecting to the "
+                        "destination instance: %s\r\n"
+                        % (exc.strerror or exc))
+            dest_file = dest.makefile("rb")
+
+            def dest_command(*parts):
+                out = "*%d\r\n" % len(parts)
+                for part in parts:
+                    part = str(part)
+                    out += "$%d\r\n%s\r\n" % (
+                        len(part.encode()), part)
+                dest.sendall(out.encode())
+                line = dest_file.readline().rstrip(b"\r\n")
+                return line.decode(errors="replace")
+
+            try:
+                steps = []
+                if auth is not None:
+                    steps.append(auth)
+                steps.append(["SELECT", destination_db])
+                for step in steps:
+                    reply = dest_command(*step)
+                    if reply.startswith("-"):
+                        return ("-ERR Target instance replied "
+                                "with error: %s\r\n" % reply[1:])
+                for key in keys:
+                    if self._get(key, touch=False) is None:
+                        continue
+                    dumped = self._dispatch(["DUMP", key])
+                    payload = dumped.split("\r\n", 1)[1] \
+                        .rstrip("\r\n")
+                    expires = self.store[key][1]
+                    ttl_ms = 0 if expires is None else max(
+                        0, int((expires - time.time()) * 1000))
+                    restore = ["RESTORE", key, ttl_ms, payload]
+                    if replace:
+                        restore.append("REPLACE")
+                    reply = dest_command(*restore)
+                    if reply.startswith("-"):
+                        return ("-ERR Target instance replied "
+                                "with error: %s\r\n" % reply[1:])
+                    if not copy_flag:
+                        del self.store[key]
+                        self.hexpires.pop(key, None)
+                        self.last_access.pop(key, None)
+                return "+OK\r\n"
+            except OSError:
+                return ("-IOERR error or timeout reading from "
+                        "the destination instance\r\n")
+            finally:
+                dest.close()
         elif name in ("SORT", "SORT_RO"):
             # SORT / SORT_RO key [BY pattern] [LIMIT offset count]
             # [GET pattern ...] [ASC | DESC] [ALPHA]
@@ -6801,6 +6940,7 @@ class McpTests(unittest.TestCase):
                     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb",
                     "kv_flushall", "kv_randomkey", "kv_select", "kv_reset",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
+                    "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
                     "kv_expire", "kv_pexpire", "kv_expireat",
                     "kv_pexpireat", "kv_persist",
@@ -26650,6 +26790,186 @@ class McpTests(unittest.TestCase):
         self.assertIn("BUSYKEY", text)
         self.assertIn("would overwrite", text)
 
+    def test_tools_call_migrate(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # A second fake is the destination instance; MIGRATE
+        # really connects to it and RESTOREs there.
+        dest = FakeCinder()
+        dest.start()
+        self.addCleanup(dest.stop)
+        dest_client = RespClient("127.0.0.1", dest.port)
+        where = {"host": "127.0.0.1", "port": dest.port}
+
+        tool("kv_set", {"key": "k", "value": "hello"})
+        self.fake.commands.clear()
+        dest.commands.clear()
+        self.assertEqual(
+            tool("kv_migrate", dict(where, key="k")), "OK")
+        self.assertEqual(self.fake.commands, ["MIGRATE"])
+        self.assertEqual(dest.commands, ["SELECT", "RESTORE"])
+        self.assertEqual(tool("kv_exists", {"key": "k"}), 0)
+        self.assertEqual(dest_client.command("GET", "k"), "hello")
+        # A missing key is NOKEY and the destination is never
+        # contacted.
+        dest.commands.clear()
+        self.assertEqual(
+            tool("kv_migrate", dict(where, key="missing")),
+            "NOKEY")
+        self.assertEqual(dest.commands, [])
+        # An existing destination key without replace is the
+        # wrapped BUSYKEY and the source stays; replace
+        # overwrites it and the source goes.
+        tool("kv_set", {"key": "k", "value": "again"})
+        reply = self._call("tools/call", 2, {
+            "name": "kv_migrate",
+            "arguments": dict(where, key="k")})
+        self.assertIn("Target instance replied with error: "
+                      "BUSYKEY", reply["error"]["message"])
+        self.assertEqual(tool("kv_get", {"key": "k"}), "again")
+        self.assertEqual(dest_client.command("GET", "k"), "hello")
+        self.assertEqual(
+            tool("kv_migrate",
+                 dict(where, key="k", replace=True)), "OK")
+        self.assertEqual(tool("kv_exists", {"key": "k"}), 0)
+        self.assertEqual(dest_client.command("GET", "k"), "again")
+        # COPY keeps the source, the type and the remaining
+        # TTL ride along.
+        tool("kv_rpush", {"key": "l", "elements": ["a", "b"]})
+        tool("kv_expire", {"key": "l", "seconds": 100})
+        self.assertEqual(
+            tool("kv_migrate", dict(where, key="l", copy=True)),
+            "OK")
+        self.assertEqual(tool("kv_lrange", {"key": "l"}),
+                         ["a", "b"])
+        self.assertEqual(dest_client.command("TYPE", "l"), "list")
+        self.assertGreater(dest_client.command("PTTL", "l"), 0)
+        # The keys form moves several at once, skipping the
+        # missing; a BUSYKEY part-way is partial — the keys
+        # before it have already moved.
+        tool("kv_set", {"key": "m1", "value": "1"})
+        tool("kv_set", {"key": "m2", "value": "2"})
+        self.assertEqual(
+            tool("kv_migrate",
+                 dict(where, keys=["m1", "missing", "m2"])),
+            "OK")
+        self.assertEqual(tool("kv_exists", {"keys": ["m1", "m2"]}),
+                         0)
+        tool("kv_set", {"key": "p1", "value": "new1"})
+        tool("kv_set", {"key": "p2", "value": "new2"})
+        dest_client.command("SET", "p2", "old2")
+        reply = self._call("tools/call", 3, {
+            "name": "kv_migrate",
+            "arguments": dict(where, keys=["p1", "p2"])})
+        self.assertIn("BUSYKEY", reply["error"]["message"])
+        self.assertEqual(tool("kv_exists", {"key": "p1"}), 0)
+        self.assertEqual(tool("kv_get", {"key": "p2"}), "new2")
+        self.assertEqual(dest_client.command("GET", "p1"), "new1")
+        # A destination db cinder does not have, an AUTH it
+        # does not know, and an unreachable destination all
+        # fail with the source kept.
+        reply = self._call("tools/call", 4, {
+            "name": "kv_migrate",
+            "arguments": dict(where, key="p2",
+                              destination_db=1)})
+        self.assertIn("Target instance replied with error: "
+                      "ERR DB index is out of range",
+                      reply["error"]["message"])
+        reply = self._call("tools/call", 5, {
+            "name": "kv_migrate",
+            "arguments": dict(where, key="p2", auth="secret")})
+        self.assertIn("unknown command",
+                      reply["error"]["message"])
+        self.assertNotIn("secret", reply["error"]["message"])
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+        probe.close()
+        reply = self._call("tools/call", 6, {
+            "name": "kv_migrate",
+            "arguments": {"host": "127.0.0.1",
+                          "port": closed_port, "key": "p2",
+                          "timeout_ms": 500}})
+        self.assertIn("IOERR", reply["error"]["message"])
+        self.assertEqual(tool("kv_get", {"key": "p2"}), "new2")
+        # Bad arguments fail as invalid params before anything
+        # is sent.
+        self.fake.commands.clear()
+        for arguments in (
+                {"port": dest.port, "key": "p2"},
+                {"host": "127.0.0.1", "key": "p2"},
+                dict(where),
+                dict(where, key="p2", keys=["p2"]),
+                dict(where, key=""),
+                dict(where, keys=[]),
+                dict(where, keys=["p2", 1]),
+                dict(where, key="p2", port=0),
+                dict(where, key="p2", port=65536),
+                dict(where, key="p2", port="6380"),
+                dict(where, key="p2", destination_db=-1),
+                dict(where, key="p2", timeout_ms=-1),
+                dict(where, key="p2", timeout_ms=4001),
+                dict(where, key="p2", copy="yes"),
+                dict(where, key="p2", replace=1),
+                dict(where, key="p2", auth="x",
+                     auth_user="u", auth_password="y"),
+                dict(where, key="p2", auth_user="u"),
+                dict(where, key="p2", auth=1)):
+            reply = self._call("tools/call", 7, {
+                "name": "kv_migrate", "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             arguments)
+        self.assertEqual(self.fake.commands, [])
+        # Batchable, plain and atomic, queueing native
+        # MIGRATE.
+        tool("kv_set", {"key": "b1", "value": "1"})
+        plain = tool("kv_batch", {"ops": [
+            dict(where, op="kv_migrate", key="b1")]})
+        self.assertEqual(plain["results"][0]["result"], "OK")
+        tool("kv_set", {"key": "b2", "value": "2"})
+        self.fake.commands.clear()
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            dict(where, op="kv_migrate", key="b2")]})
+        self.assertEqual(atomic["results"][0]["result"], "OK")
+        self.assertEqual(self.fake.commands,
+                         ["MULTI", "MIGRATE", "EXEC"])
+        self.assertEqual(dest_client.command("GET", "b2"), "2")
+        # The write-safety audit: a move out is risky for a
+        # never-expiring key, REPLACE is risky sight unseen,
+        # COPY is caution, a missing key a safe NOKEY, and
+        # the AUTH password is never printed.
+        tool("kv_set", {"key": "audit-k", "value": "v"})
+        text = self._call("prompts/get", 8, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps([
+                dict(where, op="kv_migrate", key="audit-k"),
+                dict(where, op="kv_migrate", key="audit-k",
+                     replace=True),
+                dict(where, op="kv_migrate", key="audit-k",
+                     copy=True),
+                dict(where, op="kv_migrate", key="missing"),
+                dict(where, op="kv_migrate", key="audit-k",
+                     copy=True, auth="secret"),
+            ])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("moves a key that never expires out of "
+                      "this instance", text)
+        self.assertIn("REPLACE overwrites whatever the "
+                      "destination holds", text)
+        self.assertIn("copies 1 existing key(s)", text)
+        self.assertIn("NOKEY, the destination is never "
+                      "contacted", text)
+        self.assertIn("an AUTH password will be sent", text)
+        self.assertNotIn("secret", text)
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -44772,6 +45092,215 @@ class LiveCinderSortTests(unittest.TestCase):
         self.assertEqual(self._tool("kv_get",
                                     {"key": "s:atomic"}),
                          "hello")
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderMigrateTests(unittest.TestCase):
+    """kv_migrate against two real cinder instances.
+
+    The fake server above proves the tool wiring; this proves
+    the command itself on cinder 0.131.0: a key moves whole
+    with its type and remaining TTL and is deleted here, a
+    missing key answers NOKEY, an existing destination key is
+    the wrapped BUSYKEY until REPLACE, COPY keeps the source,
+    the KEYS form moves several and is partial on a failure,
+    a bad destination db and an AUTH the destination does not
+    know come back wrapped, an unreachable destination is
+    IOERR with the source kept, and it queues in an atomic
+    batch. Runs on scratch ports 7806/7807 with throwaway
+    data dirs under ~/tmp.
+    """
+
+    PORT = 7806
+    DEST_PORT = 7807
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-migrate-data")
+    DEST_DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-migrate-dest-data")
+
+    @classmethod
+    def _start(cls, port, data_dir):
+        shutil.rmtree(data_dir, ignore_errors=True)
+        proc = subprocess.Popen(
+            [CINDER_BIN, "--port", str(port),
+             "--data-dir", data_dir],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", port), timeout=0.5):
+                    return proc
+            except OSError:
+                time.sleep(0.1)
+        proc.terminate()
+        raise RuntimeError("cinder did not start on port %d"
+                           % port)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cinder = cls._start(cls.PORT, cls.DATA_DIR)
+        try:
+            cls.dest = cls._start(cls.DEST_PORT,
+                                  cls.DEST_DATA_DIR)
+        except Exception:
+            cls.tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        for port, proc, data_dir in (
+                (cls.PORT, getattr(cls, "cinder", None),
+                 cls.DATA_DIR),
+                (cls.DEST_PORT, getattr(cls, "dest", None),
+                 cls.DEST_DATA_DIR)):
+            if proc is None:
+                continue
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", port), timeout=2) as sock:
+                    sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait(timeout=5)
+            shutil.rmtree(data_dir, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+        self.dest_server = MCPServer(
+            RespClient("127.0.0.1", self.DEST_PORT))
+
+    def _call(self, method, msg_id=1, params=None, server=None):
+        return (server or self.server).handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1, server=None):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments}, server=server)
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def _dest(self, name, arguments):
+        return self._tool(name, arguments, server=self.dest_server)
+
+    def test_live_migrate(self):
+        self.assertEqual(self._tool("kv_flushdb", {}), "OK")
+        self.assertEqual(self._dest("kv_flushdb", {}), "OK")
+        where = {"host": "127.0.0.1", "port": self.DEST_PORT}
+        self._tool("kv_set", {"key": "mg:k", "value": "hello"})
+        self.assertEqual(
+            self._tool("kv_migrate", dict(where, key="mg:k")),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "mg:k"}), 0)
+        self.assertEqual(
+            self._dest("kv_get", {"key": "mg:k"}), "hello")
+        self.assertEqual(
+            self._tool("kv_migrate",
+                       dict(where, key="mg:missing")), "NOKEY")
+        # BUSYKEY without replace, source kept; replace moves.
+        self._tool("kv_set", {"key": "mg:k", "value": "again"})
+        reply = self._call("tools/call", 2, {
+            "name": "kv_migrate",
+            "arguments": dict(where, key="mg:k")})
+        self.assertIn("BUSYKEY", reply["error"]["message"])
+        self.assertEqual(
+            self._tool("kv_get", {"key": "mg:k"}), "again")
+        self.assertEqual(
+            self._tool("kv_migrate",
+                       dict(where, key="mg:k", replace=True)),
+            "OK")
+        self.assertEqual(
+            self._dest("kv_get", {"key": "mg:k"}), "again")
+        # COPY keeps the source; type and TTL ride along.
+        self._tool("kv_rpush", {"key": "mg:l",
+                                "elements": ["a", "b"]})
+        self._tool("kv_expire", {"key": "mg:l", "seconds": 100})
+        self.assertEqual(
+            self._tool("kv_migrate",
+                       dict(where, key="mg:l", copy=True)), "OK")
+        self.assertEqual(
+            self._tool("kv_lrange", {"key": "mg:l"}), ["a", "b"])
+        self.assertEqual(
+            self._dest("kv_lrange", {"key": "mg:l"}), ["a", "b"])
+        self.assertGreater(self._dest("kv_pttl", {"key": "mg:l"}),
+                           0)
+        # KEYS moves several, skipping missing, and is partial
+        # when a later key is BUSYKEY.
+        self._tool("kv_set", {"key": "mg:m1", "value": "1"})
+        self._tool("kv_set", {"key": "mg:m2", "value": "2"})
+        self.assertEqual(
+            self._tool("kv_migrate", dict(
+                where, keys=["mg:m1", "mg:missing", "mg:m2"])),
+            "OK")
+        self._tool("kv_set", {"key": "mg:p1", "value": "new1"})
+        self._tool("kv_set", {"key": "mg:p2", "value": "new2"})
+        self._dest("kv_set", {"key": "mg:p2", "value": "old2"})
+        reply = self._call("tools/call", 3, {
+            "name": "kv_migrate",
+            "arguments": dict(where,
+                              keys=["mg:p1", "mg:p2"])})
+        self.assertIn("BUSYKEY", reply["error"]["message"])
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "mg:p1"}), 0)
+        self.assertEqual(
+            self._tool("kv_get", {"key": "mg:p2"}), "new2")
+        # A bad destination db and an AUTH the destination
+        # does not know come back wrapped; an unreachable
+        # destination is IOERR. The source stays throughout.
+        reply = self._call("tools/call", 4, {
+            "name": "kv_migrate",
+            "arguments": dict(where, key="mg:p2",
+                              destination_db=1)})
+        self.assertIn("DB index is out of range",
+                      reply["error"]["message"])
+        reply = self._call("tools/call", 5, {
+            "name": "kv_migrate",
+            "arguments": dict(where, key="mg:p2",
+                              auth="secret")})
+        self.assertIn("unknown command",
+                      reply["error"]["message"])
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+        probe.close()
+        reply = self._call("tools/call", 6, {
+            "name": "kv_migrate",
+            "arguments": {"host": "127.0.0.1",
+                          "port": closed_port, "key": "mg:p2",
+                          "timeout_ms": 500}})
+        self.assertIn("IOERR", reply["error"]["message"])
+        self.assertEqual(
+            self._tool("kv_get", {"key": "mg:p2"}), "new2")
+        # It queues in an atomic batch.
+        self._tool("kv_set", {"key": "mg:b", "value": "two"})
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            dict(where, op="kv_migrate", key="mg:b")]})
+        self.assertEqual(atomic["results"][0]["result"], "OK")
+        self.assertEqual(self._dest("kv_get", {"key": "mg:b"}),
+                         "two")
+        # The write-safety audit flags the move out as risky.
+        self._tool("kv_set", {"key": "mg:audit", "value": "v"})
+        text = self._call("prompts/get", 7, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps([
+                dict(where, op="kv_migrate", key="mg:audit")])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("moves a key that never expires out of "
+                      "this instance", text)
 
 
 

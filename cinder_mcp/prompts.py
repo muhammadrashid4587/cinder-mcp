@@ -73,7 +73,8 @@ from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_SORT_ELEMENTS,
                     _xgroup_delconsumer_args,
                     _xgroup_destroy_args, _xgroup_setid_args,
                     _xinfo_groups_result,
-                    _restore_args, _sort_args, _xreadgroup_args, _xtrim_args)
+                    _migrate_args, _restore_args, _sort_args,
+                    _xreadgroup_args, _xtrim_args)
 
 # Keys per batch when ttl-audit and cleanup-plan scan the keyspace.
 # The prompts process one batch at a time and keep only bounded
@@ -166,7 +167,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_sadd", "kv_srem", "kv_spop", "kv_sdiffstore",
     "kv_sinterstore", "kv_sunionstore", "kv_smove",
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
-    "kv_sort", "kv_restore",
+    "kv_sort", "kv_restore", "kv_migrate",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
@@ -3878,6 +3879,101 @@ def _audit_restore(client, op):
     )
 
 
+def _audit_migrate(client, op):
+    """Audit one kv_migrate op: the source keys are probed live,
+    because without COPY each one is deleted here once the
+    destination confirms it — the data leaves this instance.
+    The destination itself is never probed: an audit must not
+    connect to an arbitrary host, so what the destination
+    already holds is unknown, which is exactly why REPLACE is
+    risky sight unseen and why a plain move can still fail
+    BUSYKEY there. Keys move one at a time in order, so a
+    failure part-way leaves the earlier keys already moved.
+    No existing key is a safe NOKEY no-op — cinder answers
+    without contacting the destination at all. Moving a key
+    that never expires, is large, or is a container is risky,
+    judged like deleting it; moving only small expiring
+    strings is caution. COPY keeps the source, so it is
+    caution without REPLACE and risky with it. An AUTH
+    password will be sent to the destination; it is never
+    printed. Returns (verdict, line)."""
+    (host, port, keys, _use_keys_form, destination_db,
+     _timeout_ms, copy, replace, auth, auth_user,
+     _auth_password) = _migrate_args(op)
+    distinct = list(dict.fromkeys(keys))
+    destination = "%s:%d" % (host, port)
+    if destination_db:
+        destination += " db %d" % destination_db
+    auth_note = ("; an AUTH password will be sent to that "
+                 "destination" if auth is not None
+                 or auth_user is not None else "")
+    flags = []
+    existed = 0
+    for key in distinct:
+        if client.command("EXISTS", key) == 0:
+            continue
+        ttl = client.command("TTL", key)
+        if ttl == -2:
+            continue
+        try:
+            kind, size_value, size, _sample = \
+                _inspect_key(client, key)
+        except ValueError:
+            continue
+        existed += 1
+        if copy:
+            continue
+        large = (
+            (kind == "string"
+             and size_value >= HEALTH_BIG_STRING_BYTES)
+            or (kind != "string"
+                and size_value >= HEALTH_BIG_CONTAINER_ELEMENTS)
+        )
+        if ttl == -1:
+            flags.append(
+                "%r moves a key that never expires out of "
+                "this instance" % key)
+        if large:
+            flags.append("%r moves a large key (%s) out of "
+                         "this instance" % (key, size))
+        if kind != "string":
+            flags.append("%r moves a %s of %s out of this "
+                         "instance" % (key, kind, size))
+    shown = _format_key_list(distinct)
+    if existed == 0:
+        return "safe", (
+            "kv_migrate %s to %s — no-op, none of the keys "
+            "exist (NOKEY, the destination is never contacted)"
+            % (shown, destination))
+    if replace:
+        return "risky", (
+            "kv_migrate %s to %s — REPLACE overwrites whatever "
+            "the destination holds under %s, sight unseen, and "
+            "%s%s"
+            % (shown, destination,
+               "those names" if existed > 1 else "that name",
+               "the source keys stay here (COPY)" if copy
+               else "the source keys are deleted here once "
+                    "moved",
+               auth_note))
+    if flags:
+        return "risky", "kv_migrate %s to %s — %s%s" % (
+            shown, destination, "; ".join(flags), auth_note)
+    if copy:
+        return "caution", (
+            "kv_migrate %s to %s — copies %d existing key(s) "
+            "to the destination and keeps them here; a key the "
+            "destination already holds fails BUSYKEY, and keys "
+            "before it have already landed%s"
+            % (shown, destination, existed, auth_note))
+    return "caution", (
+        "kv_migrate %s to %s — moves %d existing key(s) out "
+        "of this instance and deletes them here once moved; a "
+        "key the destination already holds fails BUSYKEY and "
+        "stays, and keys before it have already moved%s"
+        % (shown, destination, existed, auth_note))
+
+
 def _audit_unlink(client, op):
     """Audit one multi-key kv_unlink op: every key in `keys` is
     probed live, because one UNLINK can delete several keys at
@@ -5691,6 +5787,12 @@ def _audit_write_op(client, op):
         # overwriting it only with REPLACE, so it is audited on
         # its own.
         return _audit_restore(client, op)
+    if name == "kv_migrate":
+        # MIGRATE moves keys out to another instance, deleting
+        # them here without COPY and overwriting the
+        # destination with REPLACE, so it is audited on its
+        # own; the destination is never probed.
+        return _audit_migrate(client, op)
     if name == "kv_unlink" and op.get("keys") is not None:
         # A multi-key UNLINK deletes several keys at once, so it
         # is audited on its own; a single-key UNLINK falls
