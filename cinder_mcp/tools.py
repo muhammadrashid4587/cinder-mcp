@@ -161,7 +161,7 @@ TOOLS = [
     },
     {
         "name": "kv_hello",
-        "description": "The RESP handshake: HELLO [protover [AUTH username password] [SETNAME name]] (cinder 0.132.0). Returns the handshake as an object: {\"server\": \"cinder\", \"version\": ..., \"proto\": 2, \"id\": connection id, \"mode\": \"standalone\", \"role\": \"master\", \"modules\": []}. `protover` defaults to 2, the only protocol cinder speaks; any other integer fails with NOPROTO. Optional `username` + `password` (both or neither) authenticate inline — on a --requirepass server a bare HELLO without them fails with NOAUTH, and a wrong pair fails with WRONGPASS; on a server with no password configured the default user is nopass, so any password for `default` is accepted. Optional `setname` is accepted and ignored by cinder (there is no CLIENT command to read it back yet). A non-integer protover, a lone username or password, or a non-string setname fails as invalid params and sends nothing; the password is never echoed back. Batchable, plain and atomic: inside MULTI it queues and runs at EXEC",
+        "description": "The RESP handshake: HELLO [protover [AUTH username password] [SETNAME name]] (cinder 0.132.0). Returns the handshake as an object: {\"server\": \"cinder\", \"version\": ..., \"proto\": 2, \"id\": connection id, \"mode\": \"standalone\", \"role\": \"master\", \"modules\": []}. `protover` defaults to 2, the only protocol cinder speaks; any other integer fails with NOPROTO. Optional `username` + `password` (both or neither) authenticate inline — on a --requirepass server a bare HELLO without them fails with NOAUTH, and a wrong pair fails with WRONGPASS; on a server with no password configured the default user is nopass, so any password for `default` is accepted. Optional `setname` stores the connection name kv_client_getname reads back (cinder 0.133.0; applied only once the handshake succeeds, so a NOAUTH or WRONGPASS HELLO names nothing, and a name with spaces or newlines is refused) — on this bridge's short-lived connections that name is only visible later in the same atomic kv_batch. A non-integer protover, a lone username or password, or a non-string setname fails as invalid params and sends nothing; the password is never echoed back. Batchable, plain and atomic: inside MULTI it queues and runs at EXEC",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -170,6 +170,71 @@ TOOLS = [
                 "password": {"type": "string"},
                 "setname": {"type": "string"},
             },
+        },
+    },
+    {
+        "name": "kv_client_id",
+        "description": "The id of this connection: CLIENT ID (cinder 0.133.0). Takes no arguments and returns the connection id as an integer, the same id kv_hello reports as `id` and kv_client_list filters on. Honest limit: this bridge opens a short-lived connection per call, so the id names that call's own connection, which closes when the call returns — it is useful inside an atomic kv_batch (where every op shares one connection, so kv_client_id and a kv_client_list `ids` filter agree) and to verify the command, not as a handle on a lasting session. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "kv_client_info",
+        "description": "Information about this connection: CLIENT INFO (cinder 0.133.0). Takes no arguments and returns cinder's space-separated key=value line parsed into an object: `id`, `addr`, `laddr`, `fd`, `name`, `age` and `idle` (seconds), `flags` (M primary link, S replica, B blocked, x in MULTI, d watched key changed, N none), `db` (always 0), `multi` (queue length, -1 outside MULTI), `qbuf`, `obl`, `events`, `cmd` (last command), `user` (always default), `resp` (always 2), `lib-name` and `lib-ver`. Only fields cinder really tracks are present — no argv-mem, tot-mem, or pub/sub counters are invented. Honest limit: the connection described is this call's own short-lived one; use kv_client_list to see the other connections, and an atomic kv_batch to label this connection (kv_client_setname / kv_client_setinfo) and read the labels back in one transaction. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "kv_client_list",
+        "description": "Information about every connection: CLIENT LIST [TYPE normal|master|replica|pubsub] [ID id ...] (cinder 0.133.0). Returns a list of objects in the same shape as kv_client_info, one per connection, this call's own short-lived connection included. Optional `type` filters by connection kind — `master` is this node's link to its primary, `replica` a replica connection, `pubsub` matches nothing (cinder has no pub/sub) — and optional `ids` (a list of at most 1000 connection ids) keeps only those connections; the two filters combine, and an id no connection has simply matches nothing. At most 1000 connections are returned; a wider list fails instead of truncating. A `type` outside the four, an empty `ids` list, or a non-integer id fails as invalid params and sends nothing. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string"},
+                "ids": {"type": "array",
+                        "items": {"type": "integer"}},
+            },
+        },
+    },
+    {
+        "name": "kv_client_setname",
+        "description": "Name this connection: CLIENT SETNAME name (cinder 0.133.0). Takes a required `name` string and returns OK; an empty name clears it, and a name with spaces, newlines, or other control characters fails with cinder's error, so the name can ride unquoted in a kv_client_info / kv_client_list line. Honest limit: this bridge opens a short-lived connection per call, so a name set standalone dies with the call and a later kv_client_getname answers null; inside an atomic kv_batch every op shares one connection, so kv_client_setname followed by kv_client_getname or kv_client_info in the same transaction reads the name back. A non-string name fails as invalid params and sends nothing. Batchable, plain and atomic: inside MULTI it queues and lands only when the transaction runs",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "kv_client_getname",
+        "description": "The name of this connection: CLIENT GETNAME (cinder 0.133.0). Takes no arguments and returns the name kv_client_setname (or kv_hello's `setname`) stored, or null when the connection is unnamed. Honest limit: this bridge opens a short-lived connection per call, so standalone this answers null — the name only exists within the call that set it, which means inside one atomic kv_batch (kv_client_setname then kv_client_getname), or in a kv_client_list line for a connection some other client named. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "kv_client_setinfo",
+        "description": "Label this connection with a client library attribute: CLIENT SETINFO lib-name|lib-ver value (cinder 0.133.0). Takes a required `attribute` (\"lib-name\" or \"lib-ver\", the only two Redis accepts, any case) and a required `value` string, and returns OK; an empty value clears the label, and a value with spaces, newlines, or other control characters fails with cinder's error. The labels show as `lib-name` / `lib-ver` in kv_client_info and kv_client_list. Honest limit: this bridge opens a short-lived connection per call, so a label set standalone dies with the call; set it and read it back inside one atomic kv_batch. An attribute outside the two, or a non-string value, fails as invalid params and sends nothing. Batchable, plain and atomic: inside MULTI it queues and lands only when the transaction runs",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "attribute": {"type": "string"},
+                "value": {"type": "string"},
+            },
+            "required": ["attribute", "value"],
+        },
+    },
+    {
+        "name": "kv_client_help",
+        "description": "The CLIENT subcommands cinder implements: CLIENT HELP (cinder 0.133.0). Takes no arguments and returns cinder's help as a list of lines, including the honest tail: KILL, PAUSE, UNPAUSE, TRACKING and the other Redis CLIENT subcommands are not implemented yet, so there is no kv_client_kill or kv_client_pause to offer. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
         },
     },
     {
@@ -2348,7 +2413,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2481,6 +2546,7 @@ BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_reset", "kv_auth", "kv_hello",
+    "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_help", 
     "kv_sort", "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
@@ -2624,7 +2690,8 @@ def _call_batch(client, args):
 ATOMIC_BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
-    "kv_randomkey", "kv_select", "kv_auth", "kv_hello", "kv_sort",
+    "kv_randomkey", "kv_select", "kv_auth", "kv_hello",
+    "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_help", "kv_sort",
     "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
@@ -2752,6 +2819,24 @@ def _call_batch_atomic(client, ops, watch=None):
             # the transaction; shape it into the handshake object
             # like the standalone tool does.
             value = _hello_result(reply)
+        elif op_name == "kv_client_info":
+            # CLIENT INFO came back as the key=value line inside
+            # the transaction; parse it into an object like the
+            # standalone tool does.
+            value = _client_info_result(reply)
+        elif op_name == "kv_client_list":
+            # CLIENT LIST came back as key=value lines inside the
+            # transaction; parse them like the standalone tool
+            # does. A list wider than the cap is recorded as
+            # this op's error, in place, like an EXEC-time
+            # failure — the rest still run.
+            try:
+                value = _client_list_result(reply)
+            except ValueError as exc:
+                results.append(
+                    {"op": op_name, "ok": False,
+                     "error": str(exc)})
+                continue
         elif op_name == "kv_hgetall":
             # HGETALL came back as a flat [field, value, ...] list
             # inside the transaction; shape it into a dict like the
@@ -3436,6 +3521,37 @@ def _op_argv(name, args):
         if setname is not None:
             cmd += ["SETNAME", setname]
         return cmd
+    if name in ("kv_client_id", "kv_client_info",
+                "kv_client_getname", "kv_client_help"):
+        # CLIENT ID / INFO / GETNAME / HELP — one native
+        # command each (cinder 0.133.0), no arguments; cinder
+        # judges the rest (the NOAUTH gate on a --requirepass
+        # server covers CLIENT like everything but AUTH /
+        # HELLO / QUIT / RESET).
+        return ["CLIENT", name[len("kv_client_"):].upper()]
+    if name == "kv_client_list":
+        # CLIENT LIST [TYPE type] [ID id ...] — one native
+        # command (cinder 0.133.0). The filters are validated
+        # by _client_list_args so a bad type or id fails as
+        # invalid params instead of as a server syntax error.
+        client_type, ids = _client_list_args(args)
+        cmd = ["CLIENT", "LIST"]
+        if client_type is not None:
+            cmd += ["TYPE", client_type]
+        if ids:
+            cmd += ["ID"] + ids
+        return cmd
+    if name == "kv_client_setname":
+        # CLIENT SETNAME name — one native command (cinder
+        # 0.133.0); an empty name clears the label, and cinder
+        # judges a name with spaces or newlines itself.
+        return ["CLIENT", "SETNAME", _client_setname_args(args)]
+    if name == "kv_client_setinfo":
+        # CLIENT SETINFO attribute value — one native command
+        # (cinder 0.133.0); the attribute is validated by
+        # _client_setinfo_args, cinder judges the value.
+        attribute, value = _client_setinfo_args(args)
+        return ["CLIENT", "SETINFO", attribute, value]
     if name in ("kv_sort", "kv_sort_ro"):
         # SORT key [BY pattern] [LIMIT offset count]
         # [GET pattern ...] [ASC|DESC] [ALPHA]
@@ -8833,6 +8949,120 @@ def _hello_result(reply):
     return {flat[i]: flat[i + 1] for i in range(0, len(flat) - 1, 2)}
 
 
+# The connection types CLIENT LIST's TYPE filter accepts
+# (cinder 0.133.0); pubsub matches nothing, cinder has no
+# pub/sub, but the token is Redis's and cinder accepts it.
+CLIENT_TYPES = ("normal", "master", "replica", "pubsub")
+
+# The most connection ids one kv_client_list call filters on,
+# and the most connections it returns; a wider list fails
+# instead of dumping every connection into one tool result
+# (the same cap the key/member lists use).
+MAX_CLIENT_IDS = 1000
+MAX_CLIENT_LIST = 1000
+
+
+def _client_list_args(args):
+    """Validate a kv_client_list call: (type or None, ids).
+    The type, when given, must be one of CLIENT_TYPES (any
+    case, sent lowercased); ids, when given, a non-empty list
+    of at most MAX_CLIENT_IDS integers — an id no connection
+    has matches nothing, as in cinder, so only the type is
+    judged here."""
+    client_type = args.get("type")
+    if client_type is not None:
+        if not isinstance(client_type, str) \
+                or client_type.lower() not in CLIENT_TYPES:
+            raise ValueError(
+                "kv_client_list type must be one of %s"
+                % ", ".join(CLIENT_TYPES))
+        client_type = client_type.lower()
+    ids = args.get("ids")
+    if ids is None:
+        ids = []
+    if not isinstance(ids, list) or not ids and "ids" in args:
+        raise ValueError(
+            "kv_client_list ids must be a non-empty list")
+    if len(ids) > MAX_CLIENT_IDS:
+        raise ValueError(
+            "kv_client_list filters on at most %d ids, got %d"
+            % (MAX_CLIENT_IDS, len(ids)))
+    for client_id in ids:
+        if isinstance(client_id, bool) \
+                or not isinstance(client_id, int):
+            raise ValueError(
+                "kv_client_list ids must be integers")
+    return client_type, list(ids)
+
+
+def _client_setname_args(args):
+    """Validate a kv_client_setname call: the name, a required
+    string (empty clears the label). Whether the name may
+    hold spaces or newlines is cinder's to judge."""
+    name = _require(args, "name")
+    if not isinstance(name, str):
+        raise ValueError("kv_client_setname name must be a string")
+    return name
+
+
+def _client_setinfo_args(args):
+    """Validate a kv_client_setinfo call: (attribute, value).
+    The attribute must be lib-name or lib-ver, the only two
+    Redis accepts (any case, sent lowercased); the value a
+    required string (empty clears the label), its contents
+    cinder's to judge."""
+    attribute = _require(args, "attribute")
+    if not isinstance(attribute, str) \
+            or attribute.lower() not in ("lib-name", "lib-ver"):
+        raise ValueError(
+            "kv_client_setinfo attribute must be lib-name "
+            "or lib-ver")
+    value = _require(args, "value")
+    if not isinstance(value, str):
+        raise ValueError(
+            "kv_client_setinfo value must be a string")
+    return attribute.lower(), value
+
+
+# CLIENT INFO/LIST fields cinder reports as integers; the
+# rest (addr, name, flags, cmd, the lib labels, ...) stay
+# strings, empty when unset.
+_CLIENT_INT_FIELDS = ("id", "fd", "age", "idle", "db", "multi",
+                      "qbuf", "obl", "resp")
+
+
+def _client_info_result(reply):
+    """Shape a CLIENT INFO reply — one space-separated
+    key=value line, values never holding spaces (cinder
+    refuses labels that would) — into an object. A value may
+    hold "=", so each token splits on its first one."""
+    info = {}
+    for token in (reply or "").split(" "):
+        if not token:
+            continue
+        field, _, value = token.partition("=")
+        if field in _CLIENT_INT_FIELDS:
+            try:
+                value = int(value)
+            except ValueError:
+                pass
+        info[field] = value
+    return info
+
+
+def _client_list_result(reply):
+    """Shape a CLIENT LIST reply — one key=value line per
+    connection, empty when nothing matches — into a list of
+    objects. More than MAX_CLIENT_LIST connections fails
+    instead of returning a truncated list."""
+    lines = [line for line in (reply or "").split("\n") if line]
+    if len(lines) > MAX_CLIENT_LIST:
+        raise ValueError(
+            "kv_client_list returns at most %d connections; "
+            "narrow the type or ids filter" % MAX_CLIENT_LIST)
+    return [_client_info_result(line) for line in lines]
+
+
 # The most keys one kv_migrate call moves; a wider move fails as
 # invalid params instead of sending a huge KEYS list (the same cap
 # kv_del / kv_exists use).
@@ -9106,6 +9336,12 @@ def _call_single(client, name, args):
         return _call_xinfo_consumers(client, args)
     if name == "kv_hello":
         return _hello_result(
+            client.command(*_op_argv(name, args)))
+    if name == "kv_client_info":
+        return _client_info_result(
+            client.command(*_op_argv(name, args)))
+    if name == "kv_client_list":
+        return _client_list_result(
             client.command(*_op_argv(name, args)))
     if name in ("kv_sort", "kv_sort_ro"):
         return _call_sort(client, args, name)

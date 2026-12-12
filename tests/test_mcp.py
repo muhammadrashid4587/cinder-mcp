@@ -364,6 +364,10 @@ class FakeCinder(threading.Thread):
         self.requirepass = None
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
+        # Live connections for CLIENT LIST (cinder 0.133.0):
+        # id -> the state dict that connection's thread keeps
+        # current (name, lib labels, last command, MULTI).
+        self._clients = {}
         # Wall-clock time of each key's last read or write, for
         # OBJECT IDLETIME: stamped by _get on a successful lookup
         # and by the string-write branches that create a key
@@ -752,6 +756,21 @@ class FakeCinder(threading.Thread):
         self._conn_seq += 1
         self._local.conn_id = self._conn_seq
         self._local.authed = self.requirepass is None
+        # This connection's CLIENT state (cinder 0.133.0),
+        # registered for CLIENT LIST and dropped on close.
+        peer = conn.getpeername()
+        local = conn.getsockname()
+        state = {
+            "id": self._conn_seq,
+            "addr": "%s:%d" % peer[:2],
+            "laddr": "%s:%d" % local[:2],
+            "fd": conn.fileno(),
+            "name": "", "lib-name": "", "lib-ver": "",
+            "connected": time.time(), "last": time.time(),
+            "cmd": "NULL", "in_multi": False, "queue_len": 0,
+        }
+        self._local.client = state
+        self._clients[state["id"]] = state
         # Keys this connection watches, key -> the version each had
         # when WATCH ran; EXEC aborts when any of them moved.
         watched = {}
@@ -766,6 +785,10 @@ class FakeCinder(threading.Thread):
                     continue
                 name = cmd[0].upper()
                 self.commands.append(name)
+                state["cmd"] = name.lower()
+                state["last"] = time.time()
+                state["in_multi"] = in_multi
+                state["queue_len"] = len(queue)
                 if name == "QUIT":
                     self._reply(conn, "+OK\r\n")
                     return
@@ -824,9 +847,13 @@ class FakeCinder(threading.Thread):
                         queue = []
                         watched.clear()
                         # RESET drops the AUTH state too, back to
-                        # unauthenticated on a protected server.
+                        # unauthenticated on a protected server,
+                        # and the CLIENT labels with it (0.133.0).
                         self._local.authed = \
                             self.requirepass is None
+                        state["name"] = ""
+                        state["lib-name"] = ""
+                        state["lib-ver"] = ""
                         self._reply(conn, "+RESET\r\n")
                 elif name == "DISCARD":
                     if not in_multi:
@@ -876,7 +903,34 @@ class FakeCinder(threading.Thread):
                 else:
                     self._reply(conn, self._dispatch_tracked(cmd))
         finally:
+            self._clients.pop(state["id"], None)
             conn.close()
+
+    def _client_line(self, state):
+        """One CLIENT INFO/LIST line for a connection state, in
+        cinder 0.133.0's field order. qbuf/obl are 0 and events
+        r: the fake does not buffer like the epoll loop does."""
+        now = time.time()
+        return (
+            "id=%d addr=%s laddr=%s fd=%d name=%s age=%d "
+            "idle=%d flags=%s db=0 multi=%d qbuf=0 obl=0 "
+            "events=r cmd=%s user=default resp=2 lib-name=%s "
+            "lib-ver=%s" % (
+                state["id"], state["addr"], state["laddr"],
+                state["fd"], state["name"],
+                max(0, int(now - state["connected"])),
+                max(0, int(now - state["last"])),
+                "x" if state["in_multi"] else "N",
+                state["queue_len"] if state["in_multi"] else -1,
+                state["cmd"], state["lib-name"],
+                state["lib-ver"]))
+
+    @staticmethod
+    def _label_valid(value):
+        # A CLIENT label: no spaces, newlines, or other control
+        # characters (empty is valid and clears), as in cinder.
+        return all(ord(ch) > 32 and ord(ch) != 127
+                   for ch in value)
 
     def _geo_options(self, args, i, store_ok, storedist_ok=False):
         """Parse the trailing options of a GEOSEARCH / GEORADIUS
@@ -1101,8 +1155,10 @@ class FakeCinder(threading.Thread):
             # protover but 2 is NOPROTO — checked before the
             # NOAUTH gate, as are syntax errors. A well-formed
             # HELLO on a protected server still needs its inline
-            # AUTH (or an already-authenticated connection);
-            # SETNAME is accepted and ignored.
+            # AUTH (or an already-authenticated connection).
+            # SETNAME stores the connection name CLIENT GETNAME
+            # reads back (0.133.0), applied only once the
+            # handshake succeeds.
             protover = 2
             i = 0
             if args:
@@ -1115,13 +1171,14 @@ class FakeCinder(threading.Thread):
             if protover != 2:
                 return ("-NOPROTO sorry, this protocol version "
                         "is not supported\r\n")
-            username = password = None
+            username = password = setname = None
             while i < len(args):
                 opt = args[i].upper()
                 if opt == "AUTH" and i + 3 <= len(args):
                     username, password = args[i + 1], args[i + 2]
                     i += 3
                 elif opt == "SETNAME" and i + 1 < len(args):
+                    setname = args[i + 1]
                     i += 2
                 else:
                     return "-ERR syntax error\r\n"
@@ -1135,8 +1192,14 @@ class FakeCinder(threading.Thread):
                 self._local.authed = True
             elif not getattr(self._local, "authed", True):
                 return "-NOAUTH Authentication required.\r\n"
+            if setname is not None:
+                if not self._label_valid(setname):
+                    return ("-ERR Client names cannot contain "
+                            "spaces, newlines or special "
+                            "characters.\r\n")
+                self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.132.0")),
+                     ("version", self._bulk("0.133.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -1145,6 +1208,129 @@ class FakeCinder(threading.Thread):
                      ("modules", "*0\r\n")]
             return "*%d\r\n" % (2 * len(pairs)) + "".join(
                 self._bulk(k) + v for k, v in pairs)
+        elif name == "CLIENT":
+            # CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|HELP
+            # (cinder 0.133.0): per-connection state, NOAUTH-
+            # gated by _handle like everything but AUTH / HELLO
+            # / QUIT / RESET, queued inside MULTI by _handle
+            # and run here at EXEC. KILL / PAUSE / TRACKING and
+            # friends are the unknown-subcommand error.
+            state = self._local.client
+            state["cmd"] = "client"
+            if not args:
+                return ("-ERR wrong number of arguments for "
+                        "'client' command\r\n")
+            sub = args[0].upper()
+            unknown = ("-ERR Unknown subcommand or wrong number "
+                       "of arguments for 'CLIENT'. Try CLIENT "
+                       "HELP.\r\n")
+            if sub == "HELP" and len(args) == 1:
+                help_lines = [
+                    "CLIENT <subcommand> [<arg> [value] [opt] "
+                    "...]. Subcommands are:",
+                    "ID",
+                    "    Return the ID of the current "
+                    "connection.",
+                    "INFO",
+                    "    Return information about the current "
+                    "connection.",
+                    "LIST [TYPE <normal|master|replica|pubsub>] "
+                    "[ID <id> [<id> ...]]",
+                    "    Return information about connections, "
+                    "one per line.",
+                    "SETNAME <name>",
+                    "    Set the name of the current connection "
+                    "(empty clears it).",
+                    "GETNAME",
+                    "    Return the name of the current "
+                    "connection, or nil.",
+                    "SETINFO <lib-name|lib-ver> <value>",
+                    "    Set a client library attribute of the "
+                    "current connection.",
+                    "HELP",
+                    "    Return this help.",
+                    "KILL, PAUSE, UNPAUSE, TRACKING and the "
+                    "other Redis CLIENT",
+                    "    subcommands are not implemented yet.",
+                ]
+                return "*%d\r\n" % len(help_lines) + "".join(
+                    self._bulk(line) for line in help_lines)
+            if sub == "ID" and len(args) == 1:
+                return ":%d\r\n" % state["id"]
+            if sub == "GETNAME" and len(args) == 1:
+                return self._bulk(state["name"] or None)
+            if sub == "SETNAME" and len(args) == 2:
+                if not self._label_valid(args[1]):
+                    return ("-ERR Client names cannot contain "
+                            "spaces, newlines or special "
+                            "characters.\r\n")
+                state["name"] = args[1]
+                return "+OK\r\n"
+            if sub == "SETINFO" and len(args) == 3:
+                attribute = args[1].lower()
+                if attribute not in ("lib-name", "lib-ver"):
+                    if self._label_valid(args[1]) \
+                            and len(args[1]) < 64:
+                        return ("-ERR Unrecognized CLIENT "
+                                "SETINFO attribute '%s'\r\n"
+                                % args[1])
+                    return ("-ERR Unrecognized CLIENT SETINFO "
+                            "attribute\r\n")
+                if not self._label_valid(args[2]):
+                    return ("-ERR lib-name/lib-ver cannot "
+                            "contain spaces, newlines or "
+                            "special characters.\r\n")
+                state[attribute] = args[2]
+                return "+OK\r\n"
+            if sub == "INFO" and len(args) == 1:
+                return self._bulk(self._client_line(state))
+            if sub == "LIST":
+                client_type = None
+                ids = []
+                i = 1
+                while i < len(args):
+                    opt = args[i].upper()
+                    if opt == "TYPE":
+                        if i + 1 >= len(args):
+                            return "-ERR syntax error\r\n"
+                        token = args[i + 1]
+                        if token.lower() in ("normal", "master",
+                                             "replica",
+                                             "pubsub"):
+                            client_type = token.lower()
+                        elif self._label_valid(token) \
+                                and len(token) < 64:
+                            return ("-ERR Unknown client type "
+                                    "'%s'\r\n" % token)
+                        else:
+                            return "-ERR syntax error\r\n"
+                        i += 2
+                    elif opt == "ID":
+                        if i + 1 >= len(args):
+                            return "-ERR syntax error\r\n"
+                        i += 1
+                        while i < len(args) and args[i].upper() \
+                                not in ("TYPE", "ID"):
+                            try:
+                                ids.append(int(args[i]))
+                            except ValueError:
+                                return ("-ERR Client ID must "
+                                        "be a number\r\n")
+                            i += 1
+                    else:
+                        return "-ERR syntax error\r\n"
+                # Every fake connection is a normal one: master,
+                # replica, and pubsub match nothing.
+                if client_type not in (None, "normal"):
+                    return self._bulk("")
+                lines = [self._client_line(other)
+                         for other in sorted(
+                             self._clients.values(),
+                             key=lambda other: other["id"])
+                         if not ids or other["id"] in ids]
+                return self._bulk(
+                    "".join(line + "\n" for line in lines))
+            return unknown
         elif name == "PING":
             return "+PONG\r\n"
         elif name == "UNWATCH":
@@ -7049,6 +7235,10 @@ class McpTests(unittest.TestCase):
                     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb",
                     "kv_flushall", "kv_randomkey", "kv_select", "kv_reset",
                     "kv_auth", "kv_hello",
+                    "kv_client_id", "kv_client_info",
+                    "kv_client_list", "kv_client_setname",
+                    "kv_client_getname", "kv_client_setinfo",
+                    "kv_client_help",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
@@ -26224,7 +26414,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.132.0")
+        self.assertEqual(hello["version"], "0.133.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -26356,6 +26546,236 @@ class McpTests(unittest.TestCase):
         self.assertIn("op 0: kv_auth is a read, not a write", text)
         self.assertIn("op 1: kv_hello is a read, not a write", text)
         self.assertNotIn('"x"', text)
+
+    def test_tools_call_client_family(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # CLIENT ID: an integer, one native CLIENT sent.
+        self.fake.commands.clear()
+        client_id = tool("kv_client_id", {})
+        self.assertIsInstance(client_id, int)
+        self.assertEqual(self.fake.commands, ["CLIENT"])
+        # CLIENT INFO: the key=value line parsed into an
+        # object, integers typed, empty labels empty strings.
+        info = tool("kv_client_info", {}, 2)
+        self.assertIsInstance(info["id"], int)
+        self.assertTrue(info["addr"].startswith("127.0.0.1:"))
+        self.assertTrue(info["laddr"].startswith("127.0.0.1:"))
+        self.assertEqual(info["name"], "")
+        self.assertEqual(info["flags"], "N")
+        self.assertEqual(info["db"], 0)
+        self.assertEqual(info["multi"], -1)
+        self.assertEqual(info["cmd"], "client")
+        self.assertEqual(info["user"], "default")
+        self.assertEqual(info["resp"], 2)
+        self.assertEqual(info["lib-name"], "")
+        self.assertEqual(info["lib-ver"], "")
+        # CLIENT LIST: this call's own connection is in it;
+        # TYPE normal keeps it, master/replica/pubsub match
+        # nothing on the fake (and pubsub anywhere).
+        listed = tool("kv_client_list", {}, 3)
+        self.assertTrue(any(
+            c["cmd"] == "client" and c["name"] == ""
+            for c in listed))
+        self.assertTrue(tool(
+            "kv_client_list", {"type": "NORMAL"}, 4))
+        for msg_id, client_type in enumerate(
+                ("master", "replica", "pubsub"), start=5):
+            self.assertEqual(
+                tool("kv_client_list", {"type": client_type},
+                     msg_id), [])
+        # The ids filter: an id nobody has matches nothing
+        # (a real id keeping its connection is checked on the
+        # held-open connection below, since each tool call's
+        # own connection closes with the call).
+        self.assertEqual(
+            tool("kv_client_list", {"ids": [999999]}, 9), [])
+        # A second, named connection held open by hand shows
+        # up in LIST with its name and lib labels.
+        raw = _RawResp(self.fake.port)
+        try:
+            raw.cmd("CLIENT", "SETNAME", "held-open")
+            raw.cmd("CLIENT", "SETINFO", "lib-name", "probe")
+            raw.cmd("CLIENT", "SETINFO", "lib-ver", "1.0")
+            listed = tool("kv_client_list", {}, 10)
+            by_name = {c["name"]: c for c in listed}
+            self.assertIn("held-open", by_name)
+            self.assertEqual(
+                by_name["held-open"]["lib-name"], "probe")
+            self.assertEqual(
+                by_name["held-open"]["lib-ver"], "1.0")
+            held_id = by_name["held-open"]["id"]
+            self.assertEqual(
+                [c["id"] for c in tool(
+                    "kv_client_list",
+                    {"type": "normal", "ids": [held_id]}, 11)],
+                [held_id])
+            self.assertEqual(
+                tool("kv_client_list",
+                     {"type": "pubsub", "ids": [held_id]}, 12),
+                [])
+        finally:
+            raw.close()
+        # SETNAME / GETNAME / SETINFO standalone: each answers
+        # OK, but the label dies with the short-lived
+        # connection, so a later GETNAME is null.
+        self.assertEqual(
+            tool("kv_client_setname", {"name": "agent-1"}, 13),
+            "OK")
+        self.assertIsNone(tool("kv_client_getname", {}, 14))
+        self.assertEqual(
+            tool("kv_client_setname", {"name": ""}, 15), "OK")
+        self.assertEqual(
+            tool("kv_client_setinfo",
+                 {"attribute": "LIB-NAME", "value": "probe"}, 16),
+            "OK")
+        # Cinder judges label contents: spaces and newlines
+        # are its error, for the name and the lib value alike.
+        for msg_id, name, arguments in (
+                (17, "kv_client_setname", {"name": "has space"}),
+                (18, "kv_client_setname", {"name": "a\nb"}),
+                (19, "kv_client_setinfo",
+                 {"attribute": "lib-ver", "value": "has space"})):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertIn("cannot contain spaces",
+                          reply["error"]["message"])
+        # HELP: cinder's lines, honest tail included.
+        help_lines = tool("kv_client_help", {}, 20)
+        self.assertIn("ID", help_lines)
+        self.assertIn("SETINFO <lib-name|lib-ver> <value>",
+                      help_lines)
+        self.assertTrue(any("not implemented yet" in line
+                            for line in help_lines))
+        # Bad arguments fail as invalid params and send
+        # nothing.
+        self.fake.commands.clear()
+        for msg_id, name, arguments in (
+                (21, "kv_client_list", {"type": "bogus"}),
+                (22, "kv_client_list", {"type": 1}),
+                (23, "kv_client_list", {"ids": []}),
+                (24, "kv_client_list", {"ids": ["1"]}),
+                (25, "kv_client_list", {"ids": [True]}),
+                (26, "kv_client_list", {"ids": list(range(1001))}),
+                (27, "kv_client_setname", {}),
+                (28, "kv_client_setname", {"name": 1}),
+                (29, "kv_client_setinfo", {"attribute": "bogus",
+                                           "value": "x"}),
+                (30, "kv_client_setinfo",
+                 {"attribute": "lib-name"}),
+                (31, "kv_client_setinfo",
+                 {"attribute": "lib-name", "value": 1})):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             (name, arguments))
+        self.assertEqual(self.fake.commands, [])
+
+    def test_tools_call_client_family_protected_server(self):
+        # CLIENT is NOAUTH-gated on a --requirepass server,
+        # HELP included; a credentialed client works.
+        self.fake.requirepass = "s3cret"
+        for msg_id, name in enumerate(
+                ("kv_client_id", "kv_client_info",
+                 "kv_client_list", "kv_client_help"), start=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": {}})
+            self.assertIn("NOAUTH", reply["error"]["message"])
+        authed = MCPServer(RespClient(
+            "127.0.0.1", self.fake.port, password="s3cret"))
+        reply = authed.handle_message({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "kv_client_id", "arguments": {}}})
+        self.assertNotIn("error", reply)
+
+    def test_tools_call_client_family_in_batches(self):
+        # Plain batch: each op on its own connection, so a
+        # SETNAME does not carry to the GETNAME after it.
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_client_setname", "name": "plain"},
+                {"op": "kv_client_getname"},
+                {"op": "kv_client_id"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], "OK")
+        self.assertIsNone(summary["results"][1]["result"])
+        self.assertIsInstance(summary["results"][2]["result"], int)
+        # Atomic batch: one connection, so the labels land and
+        # read back inside the transaction — SETNAME, SETINFO,
+        # GETNAME, INFO, LIST filtered on the batch's own id,
+        # and HELLO's SETNAME naming the same connection.
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_client_setname", "name": "atomic-1"},
+                {"op": "kv_client_setinfo",
+                 "attribute": "lib-name", "value": "probe"},
+                {"op": "kv_client_getname"},
+                {"op": "kv_client_info"},
+                {"op": "kv_client_id"},
+                {"op": "kv_hello", "setname": "hello-1"},
+                {"op": "kv_client_getname"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 7)
+        results = [r["result"] for r in summary["results"]]
+        self.assertEqual(results[2], "atomic-1")
+        self.assertEqual(results[3]["name"], "atomic-1")
+        self.assertEqual(results[3]["lib-name"], "probe")
+        self.assertEqual(results[3]["id"], results[4])
+        self.assertEqual(results[5]["id"], results[4])
+        self.assertEqual(results[6], "hello-1")
+        self.assertEqual(
+            self.fake.commands,
+            ["MULTI"] + ["CLIENT"] * 5 + ["HELLO", "CLIENT",
+                                          "EXEC"])
+        # A bad label inside an atomic batch fails at EXEC
+        # time in place; the rest still run.
+        atomic = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_client_setname", "name": "has space"},
+                {"op": "kv_client_getname"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 1)
+        self.assertIn("cannot contain spaces",
+                      summary["results"][0]["error"])
+        self.assertIsNone(summary["results"][1]["result"])
+
+    def test_prompts_get_write_safety_client_family_are_reads(self):
+        plan = [{"op": "kv_client_id"}, {"op": "kv_client_info"},
+                {"op": "kv_client_list"},
+                {"op": "kv_client_setname", "name": "x"},
+                {"op": "kv_client_getname"},
+                {"op": "kv_client_setinfo",
+                 "attribute": "lib-name", "value": "y"},
+                {"op": "kv_client_help"}]
+        text = self._call("prompts/get", 1, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 7 op(s), 0 audited, 7 not audited.",
+                      text)
+        for i, op in enumerate(plan):
+            self.assertIn(
+                "op %d: %s is a read, not a write"
+                % (i, op["op"]), text)
 
     def test_tools_call_sort(self):
         def tool(name, arguments, msg_id=1):
@@ -45758,6 +46178,190 @@ class LiveCinderAuthHelloTests(unittest.TestCase):
         hello = self._tool(self.nopass_server, "kv_hello", {})
         self.assertEqual(hello["server"], "cinder")
         self.assertEqual(hello["proto"], 2)
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderClientTests(unittest.TestCase):
+    """The kv_client_* family against real cinder 0.133.0
+    instances, one --requirepass-protected and one not.
+
+    The fake server above proves the tool wiring; this proves
+    the commands themselves: CLIENT ID/INFO/LIST/SETNAME/
+    GETNAME/SETINFO/HELP, HELLO SETNAME landing where
+    GETNAME reads it, the TYPE/ID filters, label validation,
+    labels living only as long as their connection (so they
+    read back inside one atomic batch), and the NOAUTH gate.
+    Runs on scratch ports 7810 (nopass) and 7811 (protected)
+    with throwaway data dirs under ~/tmp.
+    """
+
+    PORT = 7810
+    PROTECTED_PORT = 7811
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-client-data")
+    PROTECTED_DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-client-protected-data")
+
+    @classmethod
+    def _start(cls, port, data_dir, extra):
+        shutil.rmtree(data_dir, ignore_errors=True)
+        proc = subprocess.Popen(
+            [CINDER_BIN, "--port", str(port),
+             "--data-dir", data_dir] + extra,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", port), timeout=0.5):
+                    return proc
+            except OSError:
+                time.sleep(0.1)
+        proc.terminate()
+        raise RuntimeError("cinder did not start on port %d" % port)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cinder = cls._start(cls.PORT, cls.DATA_DIR, [])
+        cls.protected = cls._start(
+            cls.PROTECTED_PORT, cls.PROTECTED_DATA_DIR,
+            ["--requirepass", "s3cret"])
+
+    @classmethod
+    def _stop(cls, proc, port, data_dir):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", port), timeout=2) as sock:
+                # SHUTDOWN is NOAUTH-gated on the protected
+                # server; authenticate first (harmless nopass).
+                sock.sendall(
+                    b"*3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n"
+                    b"$6\r\ns3cret\r\n"
+                    b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._stop(cls.cinder, cls.PORT, cls.DATA_DIR)
+        cls._stop(cls.protected, cls.PROTECTED_PORT,
+                  cls.PROTECTED_DATA_DIR)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+        self.protected_server = MCPServer(
+            RespClient("127.0.0.1", self.PROTECTED_PORT))
+        self.authed = MCPServer(RespClient(
+            "127.0.0.1", self.PROTECTED_PORT, password="s3cret"))
+
+    def _call(self, server, name, arguments, msg_id=1):
+        return server.handle_message({
+            "jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+
+    def _tool(self, server, name, arguments, msg_id=1):
+        reply = self._call(server, name, arguments, msg_id)
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_client_family(self):
+        self.assertIsInstance(
+            self._tool(self.server, "kv_client_id", {}), int)
+        info = self._tool(self.server, "kv_client_info", {}, 2)
+        self.assertIsInstance(info["id"], int)
+        self.assertEqual(info["name"], "")
+        self.assertEqual(info["flags"], "N")
+        self.assertEqual(info["db"], 0)
+        self.assertEqual(info["multi"], -1)
+        self.assertEqual(info["cmd"], "client")
+        self.assertEqual(info["user"], "default")
+        self.assertEqual(info["resp"], 2)
+        # A held-open named connection shows in LIST with its
+        # labels; the TYPE and ID filters combine.
+        raw = _RawResp(self.PORT)
+        try:
+            self.assertEqual(
+                raw.cmd("CLIENT", "SETNAME", "held-open"), "OK")
+            self.assertEqual(
+                raw.cmd("CLIENT", "SETINFO", "lib-name",
+                        "probe"), "OK")
+            listed = self._tool(
+                self.server, "kv_client_list", {}, 3)
+            by_name = {c["name"]: c for c in listed}
+            self.assertIn("held-open", by_name)
+            self.assertEqual(
+                by_name["held-open"]["lib-name"], "probe")
+            held_id = by_name["held-open"]["id"]
+            self.assertEqual(
+                [c["id"] for c in self._tool(
+                    self.server, "kv_client_list",
+                    {"type": "normal", "ids": [held_id]}, 4)],
+                [held_id])
+            self.assertEqual(
+                self._tool(self.server, "kv_client_list",
+                           {"type": "pubsub"}, 5), [])
+            self.assertEqual(
+                self._tool(self.server, "kv_client_list",
+                           {"ids": [999999]}, 6), [])
+        finally:
+            raw.close()
+        # Labels die with their short-lived connection...
+        self.assertEqual(
+            self._tool(self.server, "kv_client_setname",
+                       {"name": "agent-1"}, 7), "OK")
+        self.assertIsNone(
+            self._tool(self.server, "kv_client_getname", {}, 8))
+        # ...so they read back inside one atomic batch, where
+        # HELLO SETNAME names the same connection too.
+        atomic = self._tool(self.server, "kv_batch", {
+            "atomic": True, "ops": [
+                {"op": "kv_client_setname", "name": "atomic-1"},
+                {"op": "kv_client_setinfo",
+                 "attribute": "lib-ver", "value": "0.135.0"},
+                {"op": "kv_client_getname"},
+                {"op": "kv_client_info"},
+                {"op": "kv_client_id"},
+                {"op": "kv_hello", "setname": "hello-1"},
+                {"op": "kv_client_getname"},
+            ]}, 9)
+        self.assertEqual(atomic["ok"], 7)
+        results = [r["result"] for r in atomic["results"]]
+        self.assertEqual(results[2], "atomic-1")
+        self.assertEqual(results[3]["name"], "atomic-1")
+        self.assertEqual(results[3]["lib-ver"], "0.135.0")
+        self.assertEqual(results[3]["id"], results[4])
+        self.assertEqual(results[5]["version"], "0.133.0")
+        self.assertEqual(results[5]["id"], results[4])
+        self.assertEqual(results[6], "hello-1")
+        # Cinder's label validation and HELP's honest tail.
+        reply = self._call(self.server, "kv_client_setname",
+                           {"name": "has space"}, 10)
+        self.assertIn("cannot contain spaces",
+                      reply["error"]["message"])
+        help_lines = self._tool(
+            self.server, "kv_client_help", {}, 11)
+        self.assertTrue(any("not implemented yet" in line
+                            for line in help_lines))
+
+    def test_protected_server(self):
+        reply = self._call(
+            self.protected_server, "kv_client_id", {})
+        self.assertIn("NOAUTH", reply["error"]["message"])
+        self.assertIsInstance(
+            self._tool(self.authed, "kv_client_id", {}, 2), int)
 
 
 
