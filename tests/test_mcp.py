@@ -362,6 +362,18 @@ class FakeCinder(threading.Thread):
         # answer NOAUTH to everything but AUTH, HELLO, QUIT,
         # and RESET.
         self.requirepass = None
+        # CONFIG state (cinder 0.139.0): the runtime-settable
+        # parameters besides requirepass (which lives above,
+        # so CONFIG SET requirepass and a test setting
+        # self.requirepass stay in step). appendfsync starts
+        # always, max-entries unlimited, masterauth empty,
+        # as a fresh cinder's do. The fake stores the values
+        # and validates like cinder; it does not model
+        # max-entries eviction or fsync timing — the live
+        # test proves the real effects it can.
+        self.config_appendfsync = "always"
+        self.config_masterauth = ""
+        self.config_max_entries = 0
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -1078,6 +1090,12 @@ class FakeCinder(threading.Thread):
                     str(arg).upper() in (
                         "EX", "PX", "EXAT", "PXAT", "PERSIST")
                     for arg in cmd[2:])
+            if name == "CONFIG":
+                # CONFIG GET / HELP are reads and answer
+                # during a WRITE pause; CONFIG SET is held
+                # like other writes (cinder 0.139.0).
+                return not (len(cmd) > 1 and str(cmd[1]).upper()
+                            in ("GET", "HELP"))
             if name in self._WRITE_PAUSE_READONLY:
                 return False
         return True
@@ -1393,7 +1411,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.138.0")),
+                     ("version", self._bulk("0.139.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -3450,6 +3468,163 @@ class FakeCinder(threading.Thread):
                         "'memory' command\r\n")
             return ("-ERR Unknown subcommand or wrong number "
                     "of arguments for 'memory'. Try MEMORY "
+                    "HELP.\r\n")
+        elif name == "CONFIG":
+            # CONFIG GET pattern ... / SET parameter value ...
+            # / HELP (cinder 0.139.0): only the parameters
+            # cinder has, glob-matched case-insensitively
+            # (`*`/`?`), each once however patterns overlap;
+            # SET moves appendfsync / requirepass /
+            # masterauth / max-entries with every pair
+            # validated before any is applied, the startup-
+            # fixed parameters and unknown ones answering
+            # cinder's errors. RESETSTAT / REWRITE are the
+            # honest not-supported errors. NOAUTH-gated by
+            # _handle like everything but AUTH / HELLO /
+            # QUIT / RESET, queued inside MULTI and run here
+            # at EXEC.
+            if len(args) == 1 and args[0].upper() == "HELP":
+                help_lines = [
+                    "CONFIG <subcommand> [<arg> [value] [opt] "
+                    "...]. Subcommands are:",
+                    "GET <pattern> [<pattern> ...]",
+                    "    Return the parameters matching the "
+                    "glob pattern(s), as",
+                    "    name/value pairs. Only parameters "
+                    "cinder has are listed.",
+                    "SET <parameter> <value> [<parameter> "
+                    "<value> ...]",
+                    "    Set parameters at runtime: "
+                    "appendfsync, requirepass,",
+                    "    masterauth and max-entries. port, "
+                    "dir, databases,",
+                    "    appendonly, repl-backlog-size and "
+                    "threads are fixed at",
+                    "    startup and answer an error naming "
+                    "the startup flag.",
+                    "    Every pair is validated before any "
+                    "is applied.",
+                    "RESETSTAT",
+                    "    Not supported: cinder's counters "
+                    "have no single reset.",
+                    "REWRITE",
+                    "    Not supported: cinder has no config "
+                    "file to rewrite.",
+                    "HELP",
+                    "    Return this help.",
+                ]
+                return "*%d\r\n" % len(help_lines) + "".join(
+                    self._bulk(line) for line in help_lines)
+            if args and args[0].upper() == "GET":
+                if len(args) < 2:
+                    return ("-ERR wrong number of arguments "
+                            "for 'config|get' command\r\n")
+                params = [
+                    ("port", str(self.port)),
+                    ("dir", "/fake-cinder-data"),
+                    ("databases", "1"),
+                    ("appendonly", "yes"),
+                    ("appendfsync", self.config_appendfsync),
+                    ("requirepass", self.requirepass or ""),
+                    ("masterauth", self.config_masterauth),
+                    ("max-entries",
+                     str(self.config_max_entries)),
+                    ("repl-backlog-size", "1048576"),
+                    ("threads", "1"),
+                ]
+                matched = [
+                    (param, value) for param, value in params
+                    if any(_glob_match(pattern.lower(), param)
+                           for pattern in args[1:])]
+                return "*%d\r\n" % (2 * len(matched)) + "".join(
+                    self._bulk(param) + self._bulk(value)
+                    for param, value in matched)
+            if args and args[0].upper() == "SET":
+                if len(args) < 3 or len(args) % 2 == 0:
+                    return ("-ERR wrong number of arguments "
+                            "for 'config|set' command\r\n")
+                pairs = [(args[i], args[i + 1])
+                         for i in range(1, len(args), 2)]
+                fixed = {
+                    "port": ("the listener is already bound; "
+                             "restart with --port"),
+                    "dir": ("the AOF and snapshot paths are "
+                            "already open; restart with "
+                            "--data-dir"),
+                    "databases": "cinder has one database",
+                    "appendonly": ("the AOF is always on in "
+                                   "cinder"),
+                    "repl-backlog-size": (
+                        "the backlog ring is allocated at "
+                        "startup; restart with "
+                        "--repl-backlog-size"),
+                    "threads": ("the worker pool is created "
+                                "at startup; restart with "
+                                "--threads"),
+                }
+                # Validate every pair before applying any,
+                # as cinder does: one bad pair changes
+                # nothing.
+                for param, value in pairs:
+                    lowered = param.lower()
+                    if lowered in fixed:
+                        return ("-ERR CONFIG SET %s is not "
+                                "supported: %s\r\n"
+                                % (lowered, fixed[lowered]))
+                    if lowered == "appendfsync":
+                        if value.lower() not in ("always",
+                                                 "everysec"):
+                            return (
+                                "-ERR Invalid argument '%s' "
+                                "for CONFIG SET "
+                                "'appendfsync': cinder "
+                                "supports always and "
+                                "everysec, not no\r\n" % value)
+                    elif lowered == "max-entries":
+                        digits = (value[1:] if value.startswith(
+                            "+") else value)
+                        if not digits.isdigit() or \
+                                int(digits) > \
+                                9223372036854775807:
+                            return (
+                                "-ERR Invalid argument '%s' "
+                                "for CONFIG SET "
+                                "'max-entries': want a "
+                                "non-negative integer (0 = "
+                                "unlimited)\r\n" % value)
+                    elif lowered not in ("requirepass",
+                                         "masterauth"):
+                        return ("-ERR Unknown option or "
+                                "number of arguments for "
+                                "CONFIG SET - '%s'\r\n"
+                                % param)
+                for param, value in pairs:
+                    lowered = param.lower()
+                    if lowered == "appendfsync":
+                        self.config_appendfsync = value.lower()
+                    elif lowered == "max-entries":
+                        self.config_max_entries = int(value)
+                    elif lowered == "requirepass":
+                        self.requirepass = value or None
+                    else:
+                        self.config_masterauth = value
+                return "+OK\r\n"
+            if len(args) == 1 and args[0].upper() == \
+                    "RESETSTAT":
+                return ("-ERR CONFIG RESETSTAT is not "
+                        "supported: cinder's counters are "
+                        "kept per subsystem with no single "
+                        "reset\r\n")
+            if len(args) == 1 and args[0].upper() == "REWRITE":
+                return ("-ERR CONFIG REWRITE is not "
+                        "supported: cinder has no config "
+                        "file; settings come from the "
+                        "command line\r\n")
+            if not args:
+                return ("-ERR wrong number of arguments for "
+                        "'config' command\r\n")
+            return ("-ERR Unknown subcommand or wrong number "
+                    "of arguments for 'config'. Try CONFIG "
                     "HELP.\r\n")
         elif name == "OBJECT":
             # OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ key, or OBJECT
@@ -7923,6 +8098,8 @@ class McpTests(unittest.TestCase):
                     "kv_client_reply", "kv_client_unblock",
                     "kv_client_help",
                     "kv_memory_usage", "kv_memory_help",
+                    "kv_config_get", "kv_config_set",
+                    "kv_config_help",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
@@ -27098,7 +27275,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.138.0")
+        self.assertEqual(hello["version"], "0.139.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -28664,6 +28841,370 @@ class McpTests(unittest.TestCase):
                       "not a write", text)
         self.assertIn("op 1: kv_memory_help is a read, "
                       "not a write", text)
+
+    def test_tools_call_config_get_set_help(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Default patterns ["*"]: every parameter cinder
+        # has, as an object of strings, one native CONFIG.
+        self.fake.commands.clear()
+        everything = tool("kv_config_get", {})
+        self.assertEqual(self.fake.commands, ["CONFIG"])
+        self.assertEqual(
+            list(everything),
+            ["port", "dir", "databases", "appendonly",
+             "appendfsync", "requirepass", "masterauth",
+             "max-entries", "repl-backlog-size", "threads"])
+        self.assertEqual(everything["databases"], "1")
+        self.assertEqual(everything["appendonly"], "yes")
+        self.assertEqual(everything["appendfsync"], "always")
+        self.assertEqual(everything["requirepass"], "")
+        self.assertEqual(everything["max-entries"], "0")
+        self.assertNotIn("maxmemory", everything)
+        # Patterns are glob, case-insensitive, each
+        # parameter once however they overlap; no match is
+        # an empty object, and [..] is not glob here.
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["PORT", "append*", "port"]}, 2),
+            {"port": everything["port"],
+             "appendonly": "yes", "appendfsync": "always"})
+        self.assertEqual(
+            tool("kv_config_get", {"patterns": ["p?rt"]}, 3),
+            {"port": everything["port"]})
+        self.assertEqual(
+            tool("kv_config_get", {"patterns": ["nope*"]}, 4),
+            {})
+        self.assertEqual(
+            tool("kv_config_get", {"patterns": ["[p]ort"]}, 5),
+            {})
+        # SET moves the runtime parameters; values read
+        # back normalized (appendfsync lowercased,
+        # max-entries as a plain integer, an integer value
+        # accepted for it).
+        self.assertEqual(
+            tool("kv_config_set",
+                 {"parameters": {"appendfsync": "EverySec",
+                                 "max-entries": 100}}, 6),
+            "OK")
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["appendfsync",
+                               "max-entries"]}, 7),
+            {"appendfsync": "everysec", "max-entries": "100"})
+        self.assertEqual(
+            tool("kv_config_set",
+                 {"parameters": {"APPENDFSYNC": "ALWAYS",
+                                 "max-entries": "+7"}}, 8),
+            "OK")
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["appendfsync",
+                               "max-entries"]}, 9),
+            {"appendfsync": "always", "max-entries": "7"})
+        # masterauth round-trips and clears with "".
+        # requirepass is answered in plain text, as cinder
+        # (and Redis) answer it — set and cleared here
+        # through the fake's own state so the bridge's
+        # unauthenticated connections keep working between
+        # calls; the protected test below covers the gate.
+        self.assertEqual(
+            tool("kv_config_set",
+                 {"parameters": {"masterauth": "m-secret"}},
+                 10), "OK")
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["masterauth"]}, 11),
+            {"masterauth": "m-secret"})
+        self.assertEqual(
+            tool("kv_config_set",
+                 {"parameters": {"masterauth": ""}}, 12),
+            "OK")
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["masterauth"]}, 13),
+            {"masterauth": ""})
+        # HELP lists GET/SET and the not-supported tail.
+        help_lines = tool("kv_config_help", {}, 14)
+        self.assertEqual(
+            help_lines[1], "GET <pattern> [<pattern> ...]")
+        self.assertIn("RESETSTAT", help_lines)
+        self.assertIn("REWRITE", help_lines)
+        self.assertEqual(help_lines[-1],
+                         "    Return this help.")
+        # Cinder's own refusals stay cinder's: fixed at
+        # startup, unknown, and bad values — and one bad
+        # pair changes nothing (validate-all-then-apply).
+        for msg_id, parameters, fragment in (
+                (15, {"port": "6380"},
+                 "CONFIG SET port is not supported"),
+                (16, {"threads": 4},
+                 "restart with --threads"),
+                (17, {"maxmemory": "100"},
+                 "Unknown option"),
+                (18, {"appendfsync": "no"},
+                 "supports always and everysec, not no"),
+                (19, {"max-entries": -1},
+                 "want a non-negative integer"),
+                (20, {"appendfsync": "everysec",
+                      "max-entries": "-5"},
+                 "want a non-negative integer")):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_config_set",
+                "arguments": {"parameters": parameters}})
+            self.assertIn(fragment,
+                          reply["error"]["message"],
+                          parameters)
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["appendfsync",
+                               "max-entries"]}, 21),
+            {"appendfsync": "always", "max-entries": "7"})
+        # Malformed shapes fail as invalid params and send
+        # nothing; a parameters value is never echoed.
+        self.fake.commands.clear()
+        for msg_id, name, arguments in (
+                (22, "kv_config_get", {"patterns": []}),
+                (23, "kv_config_get", {"patterns": "port"}),
+                (24, "kv_config_get", {"patterns": [1]}),
+                (25, "kv_config_get",
+                 {"patterns": ["*"] * 1001}),
+                (26, "kv_config_set", {}),
+                (27, "kv_config_set", {"parameters": {}}),
+                (28, "kv_config_set",
+                 {"parameters": ["appendfsync"]}),
+                (29, "kv_config_set",
+                 {"parameters": {"requirepass": True}}),
+                (30, "kv_config_set",
+                 {"parameters": {"requirepass": 1.5}}),
+                (31, "kv_config_set",
+                 {"parameters": {"": "x"}})):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             (name, arguments))
+            self.assertNotIn("True",
+                             reply["error"]["message"])
+        self.assertEqual(self.fake.commands, [])
+
+    def test_tools_call_config_protected(self):
+        # CONFIG is NOAUTH-gated like CLIENT and MEMORY; a
+        # credentialed client works, and CONFIG GET answers
+        # requirepass in plain text to it.
+        self.fake.requirepass = "s3cret"
+        for msg_id, name, arguments in (
+                (1, "kv_config_get", {}),
+                (2, "kv_config_set",
+                 {"parameters": {"max-entries": 5}}),
+                (3, "kv_config_help", {})):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertIn("NOAUTH", reply["error"]["message"],
+                          (name, arguments))
+        authed = MCPServer(RespClient(
+            "127.0.0.1", self.fake.port, password="s3cret"))
+        reply = authed.handle_message({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "kv_config_get",
+                       "arguments": {
+                           "patterns": ["requirepass"]}}})
+        self.assertNotIn("error", reply)
+        self.assertEqual(json.loads(
+            reply["result"]["content"][0]["text"]),
+            {"requirepass": "s3cret"})
+        # Clearing requirepass through CONFIG SET drops the
+        # gate for new connections at once.
+        reply = authed.handle_message({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "kv_config_set",
+                       "arguments": {"parameters": {
+                           "requirepass": ""}}}})
+        self.assertNotIn("error", reply)
+        reply = self._call("tools/call", 6, {
+            "name": "kv_config_get",
+            "arguments": {"patterns": ["requirepass"]}})
+        self.assertNotIn("error", reply)
+        self.assertEqual(json.loads(
+            reply["result"]["content"][0]["text"]),
+            {"requirepass": ""})
+
+    def test_tools_call_config_in_batches(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_config_set",
+             "parameters": {"appendfsync": "everysec"}},
+            {"op": "kv_config_get",
+             "patterns": ["appendfsync"]},
+            {"op": "kv_config_help"},
+        ]})
+        self.assertEqual(plain["ok"], 3)
+        results = [r["result"] for r in plain["results"]]
+        self.assertEqual(results[0], "OK")
+        self.assertEqual(results[1],
+                         {"appendfsync": "everysec"})
+        self.assertIn("GET <pattern> [<pattern> ...]",
+                      results[2])
+        # Atomic: queued SET/GET/HELP answer as EXEC
+        # elements, the GET shaped into an object and
+        # seeing the SET queued before it.
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_config_set",
+             "parameters": {"appendfsync": "always",
+                            "max-entries": 42}},
+            {"op": "kv_config_get",
+             "patterns": ["appendfsync", "max-entries"]},
+            {"op": "kv_config_help"},
+        ]}, 2)
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(atomic["results"][0]["result"],
+                         "OK")
+        self.assertEqual(atomic["results"][1]["result"],
+                         {"appendfsync": "always",
+                          "max-entries": "42"})
+        self.assertIn("GET <pattern> [<pattern> ...]",
+                      atomic["results"][2]["result"])
+        # A bad shape in an atomic batch fails the whole
+        # call before anything runs.
+        reply = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_config_set",
+                 "parameters": {"max-entries": 1}},
+                {"op": "kv_config_set", "parameters": {}},
+            ]}})
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["max-entries"]}, 4),
+            {"max-entries": "42"})
+        # A cinder refusal inside an atomic batch is
+        # recorded in place; the rest still run, and the
+        # refused SET changed nothing.
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_config_set",
+             "parameters": {"port": "6380"}},
+            {"op": "kv_config_get",
+             "patterns": ["max-entries"]},
+        ]}, 5)
+        self.assertEqual(atomic["ok"], 1)
+        self.assertFalse(atomic["results"][0]["ok"])
+        self.assertIn("CONFIG SET port is not supported",
+                      atomic["results"][0]["error"])
+        self.assertEqual(atomic["results"][1]["result"],
+                         {"max-entries": "42"})
+
+    def test_prompts_get_write_safety_config(self):
+        # kv_config_get / kv_config_help are reads, skipped
+        # as not-a-write; kv_config_set is audited against
+        # the live configuration, never printing a password
+        # value, and the audit itself changes nothing.
+        for key in ("cfg:a", "cfg:b", "cfg:c"):
+            self._call("tools/call", 1, {
+                "name": "kv_set",
+                "arguments": {"key": key, "value": "v"}})
+        plan = [
+            {"op": "kv_config_get"},
+            {"op": "kv_config_help"},
+            {"op": "kv_config_set",
+             "parameters": {"appendfsync": "everysec"}},
+            {"op": "kv_config_set",
+             "parameters": {"appendfsync": "always"}},
+            {"op": "kv_config_set",
+             "parameters": {"appendfsync": "no"}},
+            {"op": "kv_config_set",
+             "parameters": {"port": "6380"}},
+            {"op": "kv_config_set",
+             "parameters": {"maxmemory": "100"}},
+            {"op": "kv_config_set",
+             "parameters": {"max-entries": 2}},
+            {"op": "kv_config_set",
+             "parameters": {"max-entries": 100}},
+            {"op": "kv_config_set",
+             "parameters": {"max-entries": 0}},
+            {"op": "kv_config_set",
+             "parameters": {"requirepass": "audit-secret"}},
+            {"op": "kv_config_set",
+             "parameters": {"masterauth": "audit-secret2"}},
+            {"op": "kv_config_set", "parameters": {}},
+            {"op": "kv_config_set",
+             "parameters": {"requirepass": "audit-secret",
+                            "max-entries": "-1"}},
+        ]
+        text = self._call("prompts/get", 2, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 14 op(s), 12 audited, "
+                      "2 not audited.", text)
+        self.assertIn("op 0: kv_config_get is a read, "
+                      "not a write", text)
+        self.assertIn("op 1: kv_config_help is a read, "
+                      "not a write", text)
+        # Caution: weakening fsync, lowering a limit that
+        # still covers the keyspace, moving masterauth.
+        self.assertIn("op 2: kv_config_set — appendfsync "
+                      "always -> everysec weakens", text)
+        self.assertIn("op 8: kv_config_set — max-entries "
+                      "unlimited -> 100 lowers", text)
+        self.assertIn("op 11: kv_config_set — masterauth "
+                      "set:", text)
+        # Safe: already holding the value.
+        self.assertIn("op 3: kv_config_set — appendfsync "
+                      "already always, no-op", text)
+        self.assertIn("op 9: kv_config_set — max-entries "
+                      "already 0, no-op", text)
+        # Risky: refused values, fixed and unknown
+        # parameters, a limit below the live key count,
+        # setting requirepass, a malformed op, and a
+        # multi-pair SET with one bad pair.
+        self.assertIn("op 4: kv_config_set — appendfsync "
+                      "'no' is refused", text)
+        self.assertIn("op 5: kv_config_set — port is fixed "
+                      "at startup", text)
+        self.assertIn("op 6: kv_config_set — maxmemory is "
+                      "not a parameter cinder has", text)
+        self.assertIn("op 7: kv_config_set — max-entries "
+                      "unlimited -> 2 is below the 3 keys",
+                      text)
+        self.assertIn("op 10: kv_config_set — requirepass "
+                      "set:", text)
+        self.assertIn("op 12: kv_config_set — would fail:",
+                      text)
+        self.assertIn("op 13: kv_config_set — requirepass "
+                      "set:", text)
+        self.assertIn("validates every pair before "
+                      "applying any", text)
+        self.assertIn("Risky (7)", text)
+        self.assertIn("Caution (3)", text)
+        self.assertIn("Safe (2)", text)
+        # No password value, proposed or current, is ever
+        # printed, and the audit changed nothing.
+        self.assertNotIn("audit-secret", text)
+        reply = self._call("tools/call", 3, {
+            "name": "kv_config_get", "arguments": {}})
+        config = json.loads(
+            reply["result"]["content"][0]["text"])
+        self.assertEqual(config["appendfsync"], "always")
+        self.assertEqual(config["max-entries"], "0")
+        self.assertEqual(config["requirepass"], "")
+        self.assertEqual(config["masterauth"], "")
 
     def test_tools_call_sort(self):
         def tool(name, arguments, msg_id=1):
@@ -48925,6 +49466,279 @@ class LiveCinderMemoryTests(unittest.TestCase):
             self.authed, "kv_memory_usage", {"key": "k"}, 4), 0)
         self.assertIn("USAGE <key> [SAMPLES <count>]", self._tool(
             self.authed, "kv_memory_help", {}, 5))
+
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderConfigTests(unittest.TestCase):
+    """The kv_config_* tools against real cinder 0.139.0
+    instances, one --requirepass-protected and one not.
+
+    The fake server above proves the tool wiring; this proves
+    the commands themselves: CONFIG GET answering only the
+    parameters cinder has (glob patterns, each once, no
+    maxmemory), CONFIG SET moving the four runtime
+    parameters with every pair validated before any is
+    applied (fixed-at-startup and unknown parameters and
+    bad values answering cinder's errors), CONFIG HELP's
+    lines, the honest not-supported errors for RESETSTAT /
+    REWRITE, a requirepass set at runtime gating new
+    connections at once, atomic composition, and the NOAUTH
+    gate. Runs on scratch ports 7814 (nopass) and 7815
+    (protected) with throwaway data dirs under ~/tmp.
+    """
+
+    PORT = 7814
+    PROTECTED_PORT = 7815
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-config-data")
+    PROTECTED_DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-config-protected-data")
+
+    @classmethod
+    def _start(cls, port, data_dir, extra):
+        shutil.rmtree(data_dir, ignore_errors=True)
+        proc = subprocess.Popen(
+            [CINDER_BIN, "--port", str(port),
+             "--data-dir", data_dir] + extra,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", port), timeout=0.5):
+                    return proc
+            except OSError:
+                time.sleep(0.1)
+        proc.terminate()
+        raise RuntimeError("cinder did not start on port %d"
+                           % port)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cinder = cls._start(cls.PORT, cls.DATA_DIR, [])
+        cls.protected = cls._start(
+            cls.PROTECTED_PORT, cls.PROTECTED_DATA_DIR,
+            ["--requirepass", "s3cret"])
+
+    @classmethod
+    def _stop(cls, proc, port, data_dir):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", port), timeout=2) as sock:
+                sock.sendall(
+                    b"*3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n"
+                    b"$6\r\ns3cret\r\n"
+                    b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._stop(cls.cinder, cls.PORT, cls.DATA_DIR)
+        cls._stop(cls.protected, cls.PROTECTED_PORT,
+                  cls.PROTECTED_DATA_DIR)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+        self.protected_server = MCPServer(
+            RespClient("127.0.0.1", self.PROTECTED_PORT))
+        self.authed = MCPServer(RespClient(
+            "127.0.0.1", self.PROTECTED_PORT, password="s3cret"))
+
+    def _call(self, server, name, arguments, msg_id=1):
+        return server.handle_message({
+            "jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+
+    def _tool(self, server, name, arguments, msg_id=1):
+        reply = self._call(server, name, arguments, msg_id)
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_config_family(self):
+        everything = self._tool(self.server, "kv_config_get", {})
+        self.assertEqual(
+            list(everything),
+            ["port", "dir", "databases", "appendonly",
+             "appendfsync", "requirepass", "masterauth",
+             "max-entries", "repl-backlog-size", "threads"])
+        self.assertEqual(everything["port"], str(self.PORT))
+        self.assertEqual(everything["databases"], "1")
+        self.assertEqual(everything["appendonly"], "yes")
+        self.assertEqual(everything["appendfsync"], "always")
+        self.assertEqual(everything["requirepass"], "")
+        self.assertEqual(everything["max-entries"], "0")
+        self.assertNotIn("maxmemory", everything)
+        self.assertEqual(
+            self._tool(self.server, "kv_config_get",
+                       {"patterns": ["PORT", "append*",
+                                     "port"]}, 2),
+            {"port": str(self.PORT), "appendonly": "yes",
+             "appendfsync": "always"})
+        self.assertEqual(
+            self._tool(self.server, "kv_config_get",
+                       {"patterns": ["nope*"]}, 3), {})
+        # Multi-pair SET, values normalized on read-back.
+        self.assertEqual(
+            self._tool(self.server, "kv_config_set",
+                       {"parameters": {
+                           "appendfsync": "EverySec",
+                           "max-entries": 100,
+                           "masterauth": "m-secret"}}, 4),
+            "OK")
+        self.assertEqual(
+            self._tool(self.server, "kv_config_get",
+                       {"patterns": ["appendfsync",
+                                     "max-entries",
+                                     "masterauth"]}, 5),
+            {"appendfsync": "everysec",
+             "max-entries": "100",
+             "masterauth": "m-secret"})
+        # One bad pair changes nothing.
+        reply = self._call(
+            self.server, "kv_config_set",
+            {"parameters": {"appendfsync": "always",
+                            "max-entries": -5}}, 6)
+        self.assertIn("want a non-negative integer",
+                      reply["error"]["message"])
+        self.assertEqual(
+            self._tool(self.server, "kv_config_get",
+                       {"patterns": ["appendfsync"]}, 7),
+            {"appendfsync": "everysec"})
+        # Fixed, unknown, and refused values are cinder's
+        # errors, verbatim in substance.
+        for msg_id, parameters, fragment in (
+                (8, {"port": "6380"},
+                 "CONFIG SET port is not supported"),
+                (9, {"maxmemory": "100"}, "Unknown option"),
+                (10, {"appendfsync": "no"},
+                 "supports always and everysec, not no")):
+            reply = self._call(
+                self.server, "kv_config_set",
+                {"parameters": parameters}, msg_id)
+            self.assertIn(fragment,
+                          reply["error"]["message"],
+                          parameters)
+        help_lines = self._tool(
+            self.server, "kv_config_help", {}, 11)
+        self.assertEqual(
+            help_lines[0],
+            "CONFIG <subcommand> [<arg> [value] [opt] ...]. "
+            "Subcommands are:")
+        self.assertEqual(
+            help_lines[1], "GET <pattern> [<pattern> ...]")
+        self.assertIn("RESETSTAT", help_lines)
+        self.assertIn("REWRITE", help_lines)
+        # The unsupported subcommands are honest errors in
+        # cinder itself, not pretend successes.
+        raw = _RawResp(self.PORT)
+        try:
+            for subcommand in ("RESETSTAT", "REWRITE"):
+                kind, message = raw.cmd("CONFIG", subcommand)
+                self.assertEqual(kind, "ERR")
+                self.assertIn("is not supported", message)
+        finally:
+            raw.close()
+        # Atomic composition: queued SET/GET/HELP answer as
+        # EXEC elements, the GET seeing the queued SET.
+        atomic = self._tool(self.server, "kv_batch", {
+            "atomic": True, "ops": [
+                {"op": "kv_config_set",
+                 "parameters": {"appendfsync": "always",
+                                "max-entries": 0,
+                                "masterauth": ""}},
+                {"op": "kv_config_get",
+                 "patterns": ["appendfsync", "max-entries",
+                              "masterauth"]},
+                {"op": "kv_config_help"},
+            ]}, 12)
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(atomic["results"][1]["result"],
+                         {"appendfsync": "always",
+                          "max-entries": "0",
+                          "masterauth": ""})
+        self.assertEqual(atomic["results"][2]["result"],
+                         help_lines)
+
+    def test_requirepass_set_at_runtime_gates_new_connections(
+            self):
+        # Setting requirepass at runtime gates new
+        # connections at once: this bridge's next call is
+        # NOAUTH, a credentialed bridge works and reads the
+        # password back in plain text, and clearing it
+        # through that bridge drops the gate again.
+        self.assertEqual(
+            self._tool(self.server, "kv_config_set",
+                       {"parameters": {
+                           "requirepass": "runtime-pw"}}),
+            "OK")
+        try:
+            reply = self._call(self.server, "kv_config_get",
+                               {}, 2)
+            self.assertIn("NOAUTH",
+                          reply["error"]["message"])
+            authed = MCPServer(RespClient(
+                "127.0.0.1", self.PORT,
+                password="runtime-pw"))
+            self.assertEqual(
+                self._tool(authed, "kv_config_get",
+                           {"patterns": ["requirepass"]}, 3),
+                {"requirepass": "runtime-pw"})
+            self.assertEqual(
+                self._tool(authed, "kv_config_set",
+                           {"parameters": {
+                               "requirepass": ""}}, 4),
+                "OK")
+        finally:
+            # Never leave the shared instance gated, even
+            # if an assertion above failed.
+            try:
+                authed = MCPServer(RespClient(
+                    "127.0.0.1", self.PORT,
+                    password="runtime-pw"))
+                self._tool(authed, "kv_config_set",
+                           {"parameters": {
+                               "requirepass": ""}}, 5)
+            except Exception:
+                pass
+        self.assertEqual(
+            self._tool(self.server, "kv_config_get",
+                       {"patterns": ["requirepass"]}, 6),
+            {"requirepass": ""})
+
+    def test_protected_server(self):
+        for msg_id, name, arguments in (
+                (1, "kv_config_get", {}),
+                (2, "kv_config_set",
+                 {"parameters": {"max-entries": 5}}),
+                (3, "kv_config_help", {})):
+            reply = self._call(
+                self.protected_server, name, arguments, msg_id)
+            self.assertIn("NOAUTH",
+                          reply["error"]["message"],
+                          (name, arguments))
+        self.assertEqual(
+            self._tool(self.authed, "kv_config_get",
+                       {"patterns": ["requirepass"]}, 4),
+            {"requirepass": "s3cret"})
+        self.assertIn(
+            "GET <pattern> [<pattern> ...]",
+            self._tool(self.authed, "kv_config_help", {}, 5))
+
 
 if __name__ == "__main__":
     unittest.main()

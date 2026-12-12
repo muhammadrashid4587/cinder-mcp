@@ -69,7 +69,8 @@ from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_SORT_ELEMENTS,
                     _client_enabled_args, _client_kill_args,
                     _client_list_result, _client_pause_args,
                     _client_reply_args, _client_tracking_args,
-                    _client_unblock_args,
+                    _client_unblock_args, _config_result,
+                    _config_set_args,
                     _del_exists_keys_args, _flush_mode, _xack_args,
                     _xadd_args,
                     _xautoclaim_args, _xclaim_args, _xdel_args,
@@ -175,7 +176,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_client_pause", "kv_client_unpause",
     "kv_client_tracking", "kv_client_caching",
     "kv_client_no_evict", "kv_client_no_touch",
-    "kv_client_reply", "kv_client_unblock",
+    "kv_client_reply", "kv_client_unblock", "kv_config_set",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
@@ -196,6 +197,7 @@ WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
                          "kv_client_trackinginfo",
                          "kv_client_getredir", "kv_client_help",
                          "kv_memory_usage", "kv_memory_help",
+                         "kv_config_get", "kv_config_help",
                          "kv_sort_ro", "kv_dump",
                          "kv_ttl", "kv_pttl",
                          "kv_exists", "kv_type",
@@ -6016,6 +6018,181 @@ def _audit_client_unblock(client, op):
            else "as its own timeout would"))
 
 
+# The parameters cinder 0.139.0 knows, split by whether
+# CONFIG SET can move them at runtime. The audit judges a
+# kv_config_set against these and the live values, mirroring
+# cinder's own validation, without ever sending the SET.
+_CONFIG_SETTABLE = ("appendfsync", "requirepass", "masterauth",
+                    "max-entries")
+_CONFIG_FIXED = ("port", "dir", "databases", "appendonly",
+                 "repl-backlog-size", "threads")
+
+
+def _audit_config_set(client, op):
+    """Audit one kv_config_set op: it moves server-wide admin
+    state, so the live configuration is probed with a
+    read-only CONFIG GET * (and DBSIZE when max-entries is
+    in play) — the audit never sends the SET it judges, and
+    never prints a requirepass / masterauth value, current
+    or proposed. Each pair is judged on its own and the op
+    takes the worst verdict: a parameter fixed at startup,
+    an unknown parameter, or a value cinder refuses is
+    risky would-fail, and because cinder validates every
+    pair before applying any, one such pair means the whole
+    SET changes nothing. Setting requirepass (gating new
+    connections, this bridge's later calls included unless
+    its CINDER_PASSWORD matches), changing it, or clearing
+    it (removing the password gate) is risky; a max-entries
+    lowered below the live key count is risky — eviction
+    starts at the next write. Weakening appendfsync from
+    always to everysec, moving masterauth, or lowering
+    max-entries while it still covers the keyspace is
+    caution. Raising a limit, removing it, strengthening
+    appendfsync, or setting a parameter to the value it
+    already holds is safe. The probe is a snapshot: the
+    configuration and the key count can move between the
+    audit and the run."""
+    try:
+        pairs = _config_set_args(op)
+    except ValueError as exc:
+        return "risky", (
+            "kv_config_set — would fail: %s (changes "
+            "nothing)" % exc)
+    current = _config_result(client.command("CONFIG", "GET", "*"))
+    dbsize = None
+    if any(param.lower() == "max-entries"
+           for param, _value in pairs):
+        dbsize = client.command("DBSIZE")
+    rank = {"safe": 0, "caution": 1, "risky": 2}
+    verdict = "safe"
+    fragments = []
+    would_fail = False
+    for param, value in pairs:
+        name = param.lower()
+        now = current.get(name, "")
+        if name in _CONFIG_FIXED:
+            verdict = "risky"
+            would_fail = True
+            fragments.append(
+                "%s is fixed at startup, cinder refuses to "
+                "set it at runtime" % name)
+            continue
+        if name not in _CONFIG_SETTABLE:
+            verdict = "risky"
+            would_fail = True
+            fragments.append(
+                "%s is not a parameter cinder has" % name)
+            continue
+        if name == "appendfsync":
+            wanted = value.lower()
+            if wanted not in ("always", "everysec"):
+                verdict = "risky"
+                would_fail = True
+                fragments.append(
+                    "appendfsync %r is refused: cinder "
+                    "supports always and everysec, not no"
+                    % value)
+            elif wanted == now:
+                fragments.append(
+                    "appendfsync already %s, no-op" % now)
+            elif wanted == "everysec":
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "appendfsync always -> everysec weakens "
+                    "AOF durability: up to a second of "
+                    "writes can be lost in a crash")
+            else:
+                fragments.append(
+                    "appendfsync everysec -> always "
+                    "strengthens AOF durability")
+            continue
+        if name == "max-entries":
+            digits = value[1:] if value.startswith("+") \
+                else value
+            if not digits.isdigit() or int(digits) > \
+                    9223372036854775807:
+                verdict = "risky"
+                would_fail = True
+                fragments.append(
+                    "max-entries %r is refused: want a "
+                    "non-negative integer (0 = unlimited)"
+                    % value)
+                continue
+            wanted = int(digits)
+            held = int(now) if now.isdigit() else 0
+            if wanted == held:
+                fragments.append(
+                    "max-entries already %d, no-op" % held)
+            elif wanted == 0:
+                fragments.append(
+                    "max-entries %d -> 0 removes the "
+                    "key-count limit" % held)
+            elif held and wanted > held:
+                fragments.append(
+                    "max-entries %d -> %d raises the "
+                    "key-count limit" % (held, wanted))
+            elif dbsize is not None and wanted < dbsize:
+                verdict = "risky"
+                fragments.append(
+                    "max-entries %s -> %d is below the "
+                    "%d keys held now: eviction starts at "
+                    "the next write"
+                    % (held or "unlimited", wanted, dbsize))
+            else:
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "max-entries %s -> %d lowers the "
+                    "key-count limit (the %d keys held now "
+                    "still fit; writes past the limit evict)"
+                    % (held or "unlimited", wanted, dbsize))
+            continue
+        # requirepass / masterauth: judge the move, never
+        # print either value.
+        if value == now:
+            fragments.append(
+                "%s already holds that value, no-op" % name)
+        elif name == "requirepass":
+            verdict = "risky"
+            if not value:
+                fragments.append(
+                    "requirepass cleared: the password gate "
+                    "comes off and new connections need no "
+                    "AUTH")
+            elif not now:
+                fragments.append(
+                    "requirepass set: new connections (and "
+                    "RESET) are gated at once, so later "
+                    "tool calls through this bridge fail "
+                    "NOAUTH unless its CINDER_PASSWORD "
+                    "matches the new password")
+            else:
+                fragments.append(
+                    "requirepass changed: new connections "
+                    "must AUTH with the new password, so "
+                    "later tool calls through this bridge "
+                    "fail NOAUTH unless its CINDER_PASSWORD "
+                    "is updated to match")
+        else:
+            if rank[verdict] < rank["caution"]:
+                verdict = "caution"
+            fragments.append(
+                "masterauth %s: it is the password this "
+                "node presents to its primary, so a wrong "
+                "or cleared value breaks replication sync "
+                "from a protected primary at the next "
+                "reconnect"
+                % ("cleared" if not value else
+                   "set" if not now else "changed"))
+    line = "kv_config_set — " + "; ".join(fragments)
+    if would_fail and len(pairs) > 1:
+        line += ("; cinder validates every pair before "
+                 "applying any, so the whole SET changes "
+                 "nothing")
+    return verdict, line
+
+
 def _audit_write_op(client, op):
     """Audit one write op from a write plan against the live
     keyspace. Returns (verdict, line) where verdict is "safe",
@@ -6196,6 +6373,11 @@ def _audit_write_op(client, op):
         # CLIENT UNBLOCK ends another connection's blocking
         # command, audited against the live connection list.
         return _audit_client_unblock(client, op)
+    if name == "kv_config_set":
+        # CONFIG SET moves server-wide admin state, audited
+        # against the live configuration (never printing a
+        # password value).
+        return _audit_config_set(client, op)
     if name == "kv_mset":
         # MSET writes several keys at once and has no single key.
         return _audit_mset(client, op)
