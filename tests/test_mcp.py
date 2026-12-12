@@ -1,7 +1,7 @@
 """Tests for cinder-mcp, against a fake RESP server on a socket.
 
 The fake server implements just enough of cinder's surface (PING, SET,
-GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, SORT, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
+GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, SORT, SORT_RO, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HRANDFIELD, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
@@ -4779,10 +4779,11 @@ class FakeCinder(threading.Thread):
             if index != 0:
                 return "-ERR DB index is out of range\r\n"
             return "+OK\r\n"
-        elif name == "SORT":
-            # SORT key [BY pattern] [LIMIT offset count]
+        elif name in ("SORT", "SORT_RO"):
+            # SORT / SORT_RO key [BY pattern] [LIMIT offset count]
             # [GET pattern ...] [ASC | DESC] [ALPHA]
-            # [STORE destination] (cinder 0.128.0): the elements
+            # [STORE destination] (SORT cinder 0.128.0; SORT_RO,
+            # the read-only variant, cinder 0.129.0): the elements
             # of a list, set, or sorted set (by member, not
             # score) in sorted order — numeric ascending by
             # default, every element (or, with BY, every
@@ -4860,6 +4861,12 @@ class FakeCinder(threading.Thread):
                 else:
                     return "-ERR syntax error\r\n"
                 i += 1
+            if name == "SORT_RO" and store is not None:
+                # Refused only once the options have parsed, so a
+                # STORE with no destination is the syntax error
+                # above first, as in cinder 0.129.0.
+                return ("-ERR STORE is not compatible with the "
+                        "read-only variant\r\n")
             value = self._get(args[0])
             if value is None:
                 members, kind = [], "none"
@@ -6628,7 +6635,7 @@ class McpTests(unittest.TestCase):
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
                     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb",
                     "kv_flushall", "kv_randomkey", "kv_select", "kv_reset",
-                    "kv_sort",
+                    "kv_sort", "kv_sort_ro",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
                     "kv_expire", "kv_pexpire", "kv_expireat",
                     "kv_pexpireat", "kv_persist",
@@ -26257,6 +26264,95 @@ class McpTests(unittest.TestCase):
         self.assertIn("would fail", text)
         self.assertIn("can't be converted", text)
 
+
+    def test_tools_call_sort_ro(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        tool("kv_rpush", {"key": "nums",
+                          "elements": ["10", "2", "-3", "2.5", "2"]})
+        # The same sort as kv_sort, one native SORT_RO sent.
+        self.fake.commands.clear()
+        self.assertEqual(tool("kv_sort_ro", {"key": "nums"}),
+                         ["-3", "2", "2", "2.5", "10"])
+        self.assertEqual(self.fake.commands, ["SORT_RO"])
+        self.assertEqual(
+            tool("kv_sort_ro", {"key": "nums", "sort": "desc",
+                                "offset": 1, "count": 2}),
+            ["2.5", "2"])
+        self.assertEqual(
+            tool("kv_sort_ro", {"key": "nums", "alpha": True}),
+            ["-3", "10", "2", "2", "2.5"])
+        # BY / GET patterns work the same read-only.
+        tool("kv_sadd", {"key": "ids", "members": ["1", "2", "3"]})
+        tool("kv_set", {"key": "w:1", "value": "30"})
+        tool("kv_set", {"key": "w:2", "value": "10"})
+        tool("kv_set", {"key": "w:3", "value": "20"})
+        self.assertEqual(
+            tool("kv_sort_ro", {"key": "ids", "by": "w:*",
+                                "get": ["#", "w:*"]}),
+            ["2", "10", "3", "20", "1", "30"])
+        self.assertEqual(tool("kv_sort_ro", {"key": "missing"}), [])
+        # A read: the list itself is untouched, nothing created.
+        self.assertEqual(tool("kv_lrange", {"key": "nums"}),
+                         ["10", "2", "-3", "2.5", "2"])
+        # Non-numeric elements and a string key fail as kv_sort.
+        tool("kv_sadd", {"key": "words", "members": ["banana"]})
+        reply = self._call("tools/call", 2, {
+            "name": "kv_sort_ro", "arguments": {"key": "words"}})
+        self.assertIn("can't be converted",
+                      reply["error"]["message"])
+        tool("kv_set", {"key": "str", "value": "x"})
+        reply = self._call("tools/call", 3, {
+            "name": "kv_sort_ro", "arguments": {"key": "str"}})
+        self.assertIn("WRONGTYPE", reply["error"]["message"])
+        # store is rejected as invalid params before anything is
+        # sent — cinder refuses STORE on SORT_RO — and so are
+        # the other bad arguments, under the tool's own name.
+        self.fake.commands.clear()
+        for arguments in (
+                {"key": "nums", "store": "out"},
+                {}, {"key": 1}, {"key": "nums", "sort": "up"},
+                {"key": "nums", "count": 1001},
+                {"key": "nums", "get": []}):
+            reply = self._call("tools/call", 4, {
+                "name": "kv_sort_ro", "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             arguments)
+        self.assertEqual(self.fake.commands, [])
+        reply = self._call("tools/call", 5, {
+            "name": "kv_sort_ro",
+            "arguments": {"key": "nums", "store": "out"}})
+        self.assertIn("STORE is not compatible",
+                      reply["error"]["message"])
+        self.assertEqual(tool("kv_exists", {"key": "out"}), 0)
+        # Batchable, plain and atomic, queueing native SORT_RO.
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_sort_ro", "key": "nums"}]})
+        self.assertEqual(plain["results"][0]["result"],
+                         ["-3", "2", "2", "2.5", "10"])
+        self.fake.commands.clear()
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sort_ro", "key": "nums", "sort": "desc"}]})
+        self.assertEqual(atomic["results"][0]["result"],
+                         ["10", "2.5", "2", "2", "-3"])
+        self.assertEqual(self.fake.commands,
+                         ["MULTI", "SORT_RO", "EXEC"])
+        # The write-safety audit reports it as a read.
+        text = self._call("prompts/get", 6, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps([
+                {"op": "kv_sort_ro", "key": "nums"}])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("kv_sort_ro is a read, not a write", text)
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -44063,10 +44159,10 @@ class LiveCinderSelectResetTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderSortTests(unittest.TestCase):
-    """kv_sort against a real cinder instance.
+    """kv_sort / kv_sort_ro against a real cinder instance.
 
     The fake server above proves the tool wiring; this proves
-    the command itself on cinder 0.128.0: numeric ascending by
+    the command itself on cinder 0.129.0: numeric ascending by
     default with every element required to parse as a double
     (checked before LIMIT applies), ALPHA bytewise, DESC the
     exact reverse, LIMIT paging with a clamped negative offset
@@ -44299,6 +44395,31 @@ class LiveCinderSortTests(unittest.TestCase):
                       text)
         self.assertIn("creates a new list with no expiry", text)
         self.assertIn("no-op: the destination already holds", text)
+        # kv_sort_ro (cinder 0.129.0 SORT_RO): the same sort,
+        # read-only — store is rejected before anything is sent.
+        self._tool("kv_rpush", {"key": "s:ro",
+                                "elements": ["3", "1", "2"]})
+        self.assertEqual(self._tool("kv_sort_ro", {"key": "s:ro"}),
+                         ["1", "2", "3"])
+        self.assertEqual(
+            self._tool("kv_sort_ro", {"key": "s:ro",
+                                      "sort": "desc",
+                                      "offset": 1, "count": 1}),
+            ["2"])
+        self.assertEqual(
+            self._tool("kv_sort_ro", {"key": "s:missing"}), [])
+        bad = self._call("tools/call", 7, {
+            "name": "kv_sort_ro",
+            "arguments": {"key": "s:ro", "store": "s:roout"}})
+        self.assertEqual(bad["error"]["code"], -32602)
+        self.assertIn("STORE is not compatible",
+                      bad["error"]["message"])
+        self.assertEqual(self._tool("kv_exists",
+                                    {"key": "s:roout"}), 0)
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sort_ro", "key": "s:ro", "sort": "desc"}]})
+        self.assertEqual(atomic["results"][0]["result"],
+                         ["3", "2", "1"])
 
 
 

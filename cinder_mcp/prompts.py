@@ -180,7 +180,7 @@ WRITE_SAFETY_WRITE_OPS = (
 )
 WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
                          "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_randomkey",
-                         "kv_select", "kv_reset",
+                         "kv_select", "kv_reset", "kv_sort_ro",
                          "kv_ttl", "kv_pttl",
                          "kv_exists", "kv_type",
                          "kv_strlen", "kv_getrange", "kv_getbit",
