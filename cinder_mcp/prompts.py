@@ -67,6 +67,7 @@ from .scan import DEFAULT_SCAN_BATCH_SIZE, iter_keys
 from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_SORT_ELEMENTS,
                     MAX_XPENDING_ENTRIES,
                     _client_kill_args, _client_list_result,
+                    _client_pause_args,
                     _del_exists_keys_args, _flush_mode, _xack_args,
                     _xadd_args,
                     _xautoclaim_args, _xclaim_args, _xdel_args,
@@ -169,6 +170,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_sinterstore", "kv_sunionstore", "kv_smove",
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
     "kv_sort", "kv_restore", "kv_migrate", "kv_client_kill",
+    "kv_client_pause", "kv_client_unpause",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
@@ -5708,6 +5710,79 @@ def _audit_client_kill(client, op):
         % (selector, matched, self_note))
 
 
+def _audit_client_pause(client, op):
+    """Audit one kv_client_pause op: it suspends command
+    execution server-wide, so the live connection list is
+    probed (CLIENT is exempt from a pause, so the probe
+    itself always gets through — and this audit never sends
+    the PAUSE it is judging). A timeout of 0 changes nothing
+    either way — it neither pauses an unpaused server nor
+    shortens a pause already running — so it is a safe
+    no-op. Any longer pause is risky: every normal client's
+    commands (ALL, the default) or writes (WRITE) stop
+    executing for that long, this bridge's own later
+    non-CLIENT calls included, and held commands then run
+    as if they had arrived at the end; a second pause never
+    shortens one already running and WRITE never downgrades
+    ALL, and no command reports a pause already in effect,
+    so the line states the requested hold, not a measured
+    one. Bad arguments would fail and pause nothing,
+    reported as risky would-fail like other bad
+    arguments."""
+    try:
+        timeout_ms, mode = _client_pause_args(op)
+    except ValueError as exc:
+        return "risky", (
+            "kv_client_pause — would fail: %s (pauses "
+            "nothing)" % exc)
+    label = "timeout_ms %d" % timeout_ms
+    if mode is not None:
+        label += ", mode %s" % mode.lower()
+    if timeout_ms == 0:
+        return "safe", (
+            "kv_client_pause %s — no-op, a 0ms pause "
+            "neither pauses nor shortens a pause already "
+            "running" % label)
+    try:
+        connections = _client_list_result(
+            client.command("CLIENT", "LIST"))
+    except ValueError:
+        connections = None
+    if connections is None:
+        count = "more than 1000 connections are open"
+    else:
+        normal = sum(
+            1 for conn in connections
+            if "M" not in (conn.get("flags") or "")
+            and "S" not in (conn.get("flags") or ""))
+        count = ("%d normal connection(s) currently open, "
+                 "this audit's probe included" % normal)
+    held = ("every command" if mode != "WRITE"
+            else "write commands only, reads keep answering")
+    return "risky", (
+        "kv_client_pause %s — holds %s from normal clients "
+        "unexecuted for %dms server-wide (%s); held "
+        "commands run as if they had arrived when it ends, "
+        "CLIENT / AUTH / HELLO / QUIT / RESET and the "
+        "replication link are exempt, and it never "
+        "shortens a pause already running"
+        % (label, held, timeout_ms, count))
+
+
+def _audit_client_unpause(client, op):
+    """Audit one kv_client_unpause op: it only resumes
+    commands a pause is holding — commands their clients
+    already sent — and is still OK when nothing is paused,
+    so it is safe; the line says what resumes. It takes no
+    arguments, so there is nothing to would-fail on. No
+    command reports whether a pause is in effect, so the
+    audit does not probe for one."""
+    return "safe", (
+        "kv_client_unpause — resumes any commands a "
+        "CLIENT PAUSE is holding, in the order each client "
+        "sent them; a no-op when nothing is paused")
+
+
 def _audit_write_op(client, op):
     """Audit one write op from a write plan against the live
     keyspace. Returns (verdict, line) where verdict is "safe",
@@ -5859,6 +5934,15 @@ def _audit_write_op(client, op):
         # connections — so it is audited on its own, against
         # the live connection list.
         return _audit_client_kill(client, op)
+    if name == "kv_client_pause":
+        # CLIENT PAUSE has no key either — it suspends
+        # command execution server-wide — so it is audited
+        # on its own, against the live connection list.
+        return _audit_client_pause(client, op)
+    if name == "kv_client_unpause":
+        # CLIENT UNPAUSE likewise: it only resumes held
+        # commands, audited on its own.
+        return _audit_client_unpause(client, op)
     if name == "kv_mset":
         # MSET writes several keys at once and has no single key.
         return _audit_mset(client, op)

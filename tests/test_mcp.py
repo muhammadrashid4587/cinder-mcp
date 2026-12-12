@@ -368,6 +368,12 @@ class FakeCinder(threading.Thread):
         # id -> the state dict that connection's thread keeps
         # current (name, lib labels, last command, MULTI).
         self._clients = {}
+        # CLIENT PAUSE state (cinder 0.135.0): epoch seconds
+        # the pause runs until (0 = none) and whether it
+        # holds writes only. _handle holds a normal client's
+        # command unexecuted while it is active.
+        self._pause_until = 0
+        self._pause_write_only = False
         # Wall-clock time of each key's last read or write, for
         # OBJECT IDLETIME: stamped by _get on a successful lookup
         # and by the string-write branches that create a key
@@ -791,6 +797,20 @@ class FakeCinder(threading.Thread):
                     self._reply(conn, "-ERR empty command\r\n")
                     continue
                 name = cmd[0].upper()
+                # CLIENT PAUSE (0.135.0): a held command is
+                # not consumed or counted — it waits here,
+                # unreplied, until the pause ends by timeout
+                # or UNPAUSE, then runs as if it had just
+                # arrived. CLIENT / AUTH / HELLO / QUIT /
+                # RESET are exempt; under WRITE, reads (and
+                # EXEC's opposite: EXEC itself is held) run.
+                # A PAUSE queued in MULTI starts at EXEC via
+                # _dispatch, so the rest of that transaction
+                # still runs, as in real cinder.
+                while self._pause_held(cmd):
+                    if state["dead"]:
+                        return
+                    time.sleep(0.005)
                 self.commands.append(name)
                 state["cmd"] = name.lower()
                 state["last"] = time.time()
@@ -912,6 +932,59 @@ class FakeCinder(threading.Thread):
         finally:
             self._clients.pop(state["id"], None)
             conn.close()
+
+    # Commands that run during a WRITE pause, cinder's
+    # readonly list (0.135.0); SORT / GEORADIUS read unless
+    # they STORE, GETEX unless it sets a TTL. Everything
+    # else, EXEC and unknown commands included, is held.
+    _WRITE_PAUSE_READONLY = frozenset((
+        "PING", "ECHO", "QUIT", "SHUTDOWN", "GET", "MGET",
+        "STRLEN", "GETRANGE", "GETBIT", "BITCOUNT", "EXISTS",
+        "TYPE", "DUMP", "OBJECT", "TTL", "PTTL", "LLEN",
+        "LRANGE", "LINDEX", "LPOS", "SMEMBERS", "SSCAN",
+        "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SCARD",
+        "SDIFF", "SINTER", "SINTERCARD", "SUNION", "PFCOUNT",
+        "GEODIST", "GEOPOS", "GEOHASH", "GEOSEARCH",
+        "GEORADIUS_RO", "GEORADIUSBYMEMBER_RO", "HGET",
+        "HEXISTS", "HLEN", "HSTRLEN", "HGETALL", "HMGET",
+        "HKEYS", "HVALS", "HRANDFIELD", "HSCAN", "HTTL",
+        "HPTTL", "XRANGE", "XREVRANGE", "XLEN", "XREAD",
+        "XPENDING", "XINFO", "ZSCORE", "ZMSCORE", "ZDIFF",
+        "ZUNION", "ZINTER", "ZINTERCARD", "ZCARD", "ZRANGE",
+        "ZREVRANGE", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE",
+        "ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZLEXCOUNT",
+        "ZCOUNT", "ZRANK", "ZREVRANK", "ZRANDMEMBER",
+        "ZSCAN", "KEYS", "SCAN", "RANDOMKEY", "SORT_RO",
+        "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
+        "LASTSAVE", "MULTI", "DISCARD", "WATCH", "UNWATCH",
+        "SELECT", "RESET", "AUTH", "HELLO", "CLIENT",
+        "SYNC", "PSYNC", "REPLICAOF"))
+
+    def _pause_held(self, cmd):
+        if not self._pause_until:
+            return False
+        if time.time() >= self._pause_until:
+            self._pause_until = 0
+            self._pause_write_only = False
+            return False
+        name = cmd[0].upper()
+        if name in ("CLIENT", "AUTH", "HELLO", "QUIT",
+                    "RESET"):
+            return False
+        if self._pause_write_only:
+            if name in ("SORT", "GEORADIUS",
+                        "GEORADIUSBYMEMBER"):
+                return any(
+                    str(arg).upper() in ("STORE", "STOREDIST")
+                    for arg in cmd[1:])
+            if name == "GETEX":
+                return any(
+                    str(arg).upper() in (
+                        "EX", "PX", "EXAT", "PXAT", "PERSIST")
+                    for arg in cmd[2:])
+            if name in self._WRITE_PAUSE_READONLY:
+                return False
+        return True
 
     def _client_line(self, state):
         """One CLIENT INFO/LIST line for a connection state, in
@@ -1206,7 +1279,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.134.0")),
+                     ("version", self._bulk("0.135.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -1217,11 +1290,12 @@ class FakeCinder(threading.Thread):
                 self._bulk(k) + v for k, v in pairs)
         elif name == "CLIENT":
             # CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|KILL|
-            # HELP (cinder 0.133.0, KILL 0.134.0):
+            # PAUSE|UNPAUSE|HELP (cinder 0.133.0, KILL
+            # 0.134.0, PAUSE/UNPAUSE 0.135.0):
             # per-connection state, NOAUTH-gated by _handle
             # like everything but AUTH / HELLO / QUIT / RESET,
             # queued inside MULTI by _handle and run here at
-            # EXEC. PAUSE / TRACKING and friends are the
+            # EXEC. TRACKING and friends are the
             # unknown-subcommand error.
             state = self._local.client
             state["cmd"] = "client"
@@ -1267,11 +1341,19 @@ class FakeCinder(threading.Thread):
                     "filter given and return",
                     "    how many were killed (SKIPME "
                     "defaults to yes).",
+                    "PAUSE <timeout> [WRITE|ALL]",
+                    "    Suspend commands from clients for "
+                    "<timeout> ms",
+                    "    (WRITE suspends only write "
+                    "commands).",
+                    "UNPAUSE",
+                    "    Resume commands suspended by "
+                    "CLIENT PAUSE.",
                     "HELP",
                     "    Return this help.",
-                    "PAUSE, UNPAUSE, TRACKING and the other "
-                    "Redis CLIENT",
-                    "    subcommands are not implemented yet.",
+                    "TRACKING and the other Redis CLIENT "
+                    "subcommands are",
+                    "    not implemented yet.",
                 ]
                 return "*%d\r\n" % len(help_lines) + "".join(
                     self._bulk(line) for line in help_lines)
@@ -1418,6 +1500,42 @@ class FakeCinder(threading.Thread):
                         except OSError:
                             pass
                 return ":%d\r\n" % len(victims)
+            if sub == "PAUSE" and len(args) in (2, 3):
+                # CLIENT PAUSE timeout [WRITE|ALL] (0.135.0):
+                # never shortens a pause already running and
+                # WRITE never downgrades ALL, so PAUSE 0 does
+                # not unpause.
+                try:
+                    timeout_ms = int(args[1])
+                    if str(timeout_ms) != args[1].lstrip("+") \
+                            and args[1].lstrip("+").lstrip("0") \
+                            not in ("", str(timeout_ms)):
+                        raise ValueError
+                except ValueError:
+                    return ("-ERR value is not an integer or "
+                            "out of range\r\n")
+                if timeout_ms < 0:
+                    return "-ERR timeout is negative\r\n"
+                write_only = False
+                if len(args) == 3:
+                    if args[2].upper() == "WRITE":
+                        write_only = True
+                    elif args[2].upper() != "ALL":
+                        return "-ERR syntax error\r\n"
+                now = time.time()
+                until = now + timeout_ms / 1000.0
+                was_active = self._pause_until > now
+                if not was_active or until > self._pause_until:
+                    self._pause_until = until
+                if not was_active or not write_only \
+                        or self._pause_write_only:
+                    self._pause_write_only = write_only
+                return "+OK\r\n"
+            if sub == "UNPAUSE" and len(args) == 1:
+                # Still OK when nothing is paused.
+                self._pause_until = 0
+                self._pause_write_only = False
+                return "+OK\r\n"
             if sub == "LIST":
                 client_type = None
                 ids = []
@@ -7372,7 +7490,8 @@ class McpTests(unittest.TestCase):
                     "kv_client_id", "kv_client_info",
                     "kv_client_list", "kv_client_setname",
                     "kv_client_getname", "kv_client_setinfo",
-                    "kv_client_kill", "kv_client_help",
+                    "kv_client_kill", "kv_client_pause",
+                    "kv_client_unpause", "kv_client_help",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
@@ -26548,7 +26667,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.134.0")
+        self.assertEqual(hello["version"], "0.135.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -26823,7 +26942,9 @@ class McpTests(unittest.TestCase):
                 (2, "kv_client_info", {}),
                 (3, "kv_client_list", {}),
                 (4, "kv_client_help", {}),
-                (5, "kv_client_kill", {"id": 999999})):
+                (5, "kv_client_kill", {"id": 999999}),
+                (6, "kv_client_pause", {"timeout_ms": 100}),
+                (7, "kv_client_unpause", {})):
             reply = self._call("tools/call", msg_id, {
                 "name": name, "arguments": arguments})
             self.assertIn("NOAUTH", reply["error"]["message"])
@@ -26840,6 +26961,17 @@ class McpTests(unittest.TestCase):
         self.assertNotIn("error", reply)
         self.assertEqual(
             json.loads(reply["result"]["content"][0]["text"]), 0)
+        for msg_id, name, arguments in (
+                (7, "kv_client_pause", {"timeout_ms": 0}),
+                (8, "kv_client_unpause", {})):
+            reply = authed.handle_message({
+                "jsonrpc": "2.0", "id": msg_id,
+                "method": "tools/call",
+                "params": {"name": name,
+                           "arguments": arguments}})
+            self.assertNotIn("error", reply)
+            self.assertEqual(
+                reply["result"]["content"][0]["text"], "OK")
 
     def test_tools_call_client_family_in_batches(self):
         # Plain batch: each op on its own connection, so a
@@ -27128,6 +27260,214 @@ class McpTests(unittest.TestCase):
                 "op 3: kv_client_kill type normal — "
                 "terminates", text)
             # The audit only probes: the victim still lives.
+            self.assertEqual(raw.cmd("PING"), "PONG")
+        finally:
+            raw.close()
+
+    def test_tools_call_client_pause_unpause(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        def held_call(raw, *args):
+            # Run one raw command in a thread so the test can
+            # prove it is held, then release it.
+            outcome = []
+            thread = threading.Thread(
+                target=lambda: outcome.append(raw.cmd(*args)),
+                daemon=True)
+            thread.start()
+            thread.join(0.4)
+            self.assertTrue(thread.is_alive(),
+                            "command was not held: %r" % (args,))
+            return thread, outcome
+
+        raw = _RawResp(self.fake.port)
+        try:
+            self.assertEqual(raw.cmd("SET", "pk", "v1"), "OK")
+            # ALL (the default) holds reads too; CLIENT is
+            # exempt, so LIST and UNPAUSE get through, and
+            # the held GET then answers as if it had just
+            # arrived. UNPAUSE idle is still OK.
+            self.assertEqual(
+                tool("kv_client_pause", {"timeout_ms": 10000}),
+                "OK")
+            thread, outcome = held_call(raw, "GET", "pk")
+            self.assertIsInstance(
+                tool("kv_client_list", {}, 2), list)
+            self.assertEqual(tool("kv_client_unpause", {}, 3),
+                             "OK")
+            thread.join(5)
+            self.assertEqual(outcome, ["v1"])
+            self.assertEqual(tool("kv_client_unpause", {}, 4),
+                             "OK")
+            # WRITE holds writes only: reads keep answering.
+            self.assertEqual(tool(
+                "kv_client_pause",
+                {"timeout_ms": 10000, "mode": "write"}, 5), "OK")
+            self.assertEqual(tool("kv_get", {"key": "pk"}, 6),
+                             "v1")
+            thread, outcome = held_call(raw, "SET", "pk", "v2")
+            self.assertEqual(tool("kv_client_unpause", {}, 7),
+                             "OK")
+            thread.join(5)
+            self.assertEqual(outcome, ["OK"])
+            self.assertEqual(raw.cmd("GET", "pk"), "v2")
+            # PAUSE 0 neither pauses nor unpauses.
+            self.assertEqual(
+                tool("kv_client_pause", {"timeout_ms": 0}, 8),
+                "OK")
+            self.assertEqual(raw.cmd("PING"), "PONG")
+            self.assertEqual(
+                tool("kv_client_pause", {"timeout_ms": 10000},
+                     9), "OK")
+            self.assertEqual(
+                tool("kv_client_pause", {"timeout_ms": 0}, 10),
+                "OK")
+            thread, outcome = held_call(raw, "PING")
+            self.assertEqual(tool("kv_client_unpause", {}, 11),
+                             "OK")
+            thread.join(5)
+            self.assertEqual(outcome, ["PONG"])
+            # A second pause never shortens one already
+            # running, and WRITE never downgrades ALL.
+            self.assertEqual(tool(
+                "kv_client_pause",
+                {"timeout_ms": 10000, "mode": "ALL"}, 12), "OK")
+            self.assertEqual(tool(
+                "kv_client_pause",
+                {"timeout_ms": 100, "mode": "WRITE"}, 13), "OK")
+            time.sleep(0.25)
+            thread, outcome = held_call(raw, "GET", "pk")
+            self.assertEqual(tool("kv_client_unpause", {}, 14),
+                             "OK")
+            thread.join(5)
+            self.assertEqual(outcome, ["v2"])
+            # A pause ends by timeout on its own: the held
+            # call waits it out and then answers.
+            self.assertEqual(
+                tool("kv_client_pause", {"timeout_ms": 400},
+                     15), "OK")
+            started = time.time()
+            self.assertEqual(tool("kv_get", {"key": "pk"}, 16),
+                             "v2")
+            self.assertGreaterEqual(time.time() - started, 0.3)
+            # HELP lists PAUSE/UNPAUSE now; the honest tail
+            # is TRACKING and friends.
+            help_lines = tool("kv_client_help", {}, 17)
+            self.assertIn("PAUSE <timeout> [WRITE|ALL]",
+                          help_lines)
+            self.assertIn("UNPAUSE", help_lines)
+            self.assertTrue(any(
+                line.startswith("TRACKING")
+                for line in help_lines))
+            # Bad arguments fail as invalid params, send
+            # nothing, and pause nothing.
+            self.fake.commands.clear()
+            for msg_id, arguments in enumerate((
+                    {}, {"timeout_ms": -1},
+                    {"timeout_ms": "100"},
+                    {"timeout_ms": True},
+                    {"timeout_ms": 1.5},
+                    {"timeout_ms": 9223372036854775808},
+                    {"timeout_ms": 100, "mode": "bogus"},
+                    {"timeout_ms": 100, "mode": 1},
+                    {"timeout_ms": 100, "mode": ""}), start=18):
+                reply = self._call("tools/call", msg_id, {
+                    "name": "kv_client_pause",
+                    "arguments": arguments})
+                self.assertEqual(reply["error"]["code"], -32602,
+                                 arguments)
+            self.assertEqual(self.fake.commands, [])
+            self.assertEqual(raw.cmd("PING"), "PONG")
+        finally:
+            # Never leave the fake paused for the next test.
+            try:
+                raw.cmd("CLIENT", "UNPAUSE")
+            except (EOFError, OSError):
+                pass
+            raw.close()
+
+    def test_tools_call_client_pause_in_batches(self):
+        # Plain batch: PAUSE then UNPAUSE (CLIENT is exempt,
+        # so it gets through) then ordinary ops.
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_client_pause", "timeout_ms": 10000},
+                {"op": "kv_client_unpause"},
+                {"op": "kv_set", "key": "pause-plain",
+                 "value": "1"},
+                {"op": "kv_get", "key": "pause-plain"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(
+            [r["result"] for r in summary["results"]],
+            ["OK", "OK", "OK", "1"])
+        # Atomic batch: a PAUSE queued in MULTI starts at
+        # EXEC and the rest of the transaction still runs,
+        # so the SET after it lands; the pause is then live
+        # until UNPAUSE (exempt) clears it.
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "pause-atomic",
+                 "value": "before"},
+                {"op": "kv_client_pause", "timeout_ms": 10000},
+                {"op": "kv_set", "key": "pause-atomic",
+                 "value": "after"},
+            ]},
+        })
+        summary = json.loads(
+            atomic["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        reply = self._call("tools/call", 3, {
+            "name": "kv_client_unpause", "arguments": {}})
+        self.assertNotIn("error", reply)
+        reply = self._call("tools/call", 4, {
+            "name": "kv_get",
+            "arguments": {"key": "pause-atomic"}})
+        self.assertEqual(
+            reply["result"]["content"][0]["text"], "after")
+
+    def test_prompts_get_write_safety_client_pause(self):
+        plan = [
+            {"op": "kv_client_pause", "timeout_ms": 5000},
+            {"op": "kv_client_pause", "timeout_ms": 250,
+             "mode": "write"},
+            {"op": "kv_client_pause", "timeout_ms": 0},
+            {"op": "kv_client_pause", "timeout_ms": -1},
+            {"op": "kv_client_unpause"},
+        ]
+        text = self._call("prompts/get", 1, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 5 op(s), 5 audited, 0 not audited.",
+                      text)
+        self.assertIn(
+            "op 0: kv_client_pause timeout_ms 5000 — holds "
+            "every command", text)
+        self.assertIn(
+            "op 1: kv_client_pause timeout_ms 250, mode "
+            "write — holds write commands only", text)
+        self.assertIn(
+            "op 2: kv_client_pause timeout_ms 0 — no-op", text)
+        self.assertIn(
+            "op 3: kv_client_pause — would fail", text)
+        self.assertIn(
+            "op 4: kv_client_unpause — resumes", text)
+        # The audit only probes: nothing was paused.
+        raw = _RawResp(self.fake.port)
+        try:
             self.assertEqual(raw.cmd("PING"), "PONG")
         finally:
             raw.close()
@@ -46542,12 +46882,13 @@ class LiveCinderAuthHelloTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderClientTests(unittest.TestCase):
-    """The kv_client_* family against real cinder 0.134.0
+    """The kv_client_* family against real cinder 0.135.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
     the commands themselves: CLIENT ID/INFO/LIST/SETNAME/
-    GETNAME/SETINFO/KILL/HELP, HELLO SETNAME landing where
+    GETNAME/SETINFO/KILL/PAUSE/UNPAUSE/HELP, HELLO SETNAME
+    landing where
     GETNAME reads it, the TYPE/ID filters, label validation,
     labels living only as long as their connection (so they
     read back inside one atomic batch), and the NOAUTH gate.
@@ -46787,6 +47128,108 @@ class LiveCinderClientTests(unittest.TestCase):
             self.server, "kv_get",
             {"key": "live-kill-after"}, 10), "landed")
 
+    def test_client_pause_unpause(self):
+        def held_call(raw, *args):
+            outcome = []
+            thread = threading.Thread(
+                target=lambda: outcome.append(raw.cmd(*args)),
+                daemon=True)
+            thread.start()
+            thread.join(0.4)
+            self.assertTrue(thread.is_alive(),
+                            "command was not held: %r" % (args,))
+            return thread, outcome
+
+        raw = _RawResp(self.PORT)
+        try:
+            self.assertEqual(
+                raw.cmd("SET", "live-pause", "v1"), "OK")
+            # ALL holds reads; CLIENT LIST / UNPAUSE are
+            # exempt and the held GET then answers.
+            self.assertEqual(self._tool(
+                self.server, "kv_client_pause",
+                {"timeout_ms": 10000}, 1), "OK")
+            thread, outcome = held_call(
+                raw, "GET", "live-pause")
+            self.assertIsInstance(self._tool(
+                self.server, "kv_client_list", {}, 2), list)
+            self.assertEqual(self._tool(
+                self.server, "kv_client_unpause", {}, 3), "OK")
+            thread.join(5)
+            self.assertEqual(outcome, ["v1"])
+            # WRITE holds writes only.
+            self.assertEqual(self._tool(
+                self.server, "kv_client_pause",
+                {"timeout_ms": 10000, "mode": "write"}, 4),
+                "OK")
+            self.assertEqual(self._tool(
+                self.server, "kv_get",
+                {"key": "live-pause"}, 5), "v1")
+            thread, outcome = held_call(
+                raw, "SET", "live-pause", "v2")
+            self.assertEqual(self._tool(
+                self.server, "kv_client_unpause", {}, 6), "OK")
+            thread.join(5)
+            self.assertEqual(outcome, ["OK"])
+            # PAUSE 0 does not unpause; a shorter WRITE pause
+            # neither shortens nor downgrades an ALL pause.
+            self.assertEqual(self._tool(
+                self.server, "kv_client_pause",
+                {"timeout_ms": 10000}, 7), "OK")
+            self.assertEqual(self._tool(
+                self.server, "kv_client_pause",
+                {"timeout_ms": 0}, 8), "OK")
+            self.assertEqual(self._tool(
+                self.server, "kv_client_pause",
+                {"timeout_ms": 100, "mode": "WRITE"}, 9), "OK")
+            time.sleep(0.25)
+            thread, outcome = held_call(raw, "PING")
+            self.assertEqual(self._tool(
+                self.server, "kv_client_unpause", {}, 10),
+                "OK")
+            thread.join(5)
+            self.assertEqual(outcome, ["PONG"])
+            # Timeout expiry releases on its own; UNPAUSE
+            # idle is still OK; HELP lists the pair.
+            self.assertEqual(self._tool(
+                self.server, "kv_client_pause",
+                {"timeout_ms": 400}, 11), "OK")
+            started = time.time()
+            self.assertEqual(self._tool(
+                self.server, "kv_get",
+                {"key": "live-pause"}, 12), "v2")
+            self.assertGreaterEqual(time.time() - started, 0.3)
+            self.assertEqual(self._tool(
+                self.server, "kv_client_unpause", {}, 13),
+                "OK")
+            help_lines = self._tool(
+                self.server, "kv_client_help", {}, 14)
+            self.assertIn("PAUSE <timeout> [WRITE|ALL]",
+                          help_lines)
+            self.assertIn("UNPAUSE", help_lines)
+            # An atomic batch's queued PAUSE starts at EXEC
+            # and the SET after it still lands.
+            atomic = self._tool(self.server, "kv_batch", {
+                "atomic": True, "ops": [
+                    {"op": "kv_client_pause",
+                     "timeout_ms": 10000},
+                    {"op": "kv_set", "key": "live-pause",
+                     "value": "after"},
+                ]}, 15)
+            self.assertEqual(atomic["ok"], 2)
+            self.assertEqual(self._tool(
+                self.server, "kv_client_unpause", {}, 16),
+                "OK")
+            self.assertEqual(self._tool(
+                self.server, "kv_get",
+                {"key": "live-pause"}, 17), "after")
+        finally:
+            try:
+                raw.cmd("CLIENT", "UNPAUSE")
+            except (EOFError, OSError):
+                pass
+            raw.close()
+
     def test_protected_server(self):
         reply = self._call(
             self.protected_server, "kv_client_id", {})
@@ -46800,6 +47243,17 @@ class LiveCinderClientTests(unittest.TestCase):
         self.assertEqual(self._tool(
             self.authed, "kv_client_kill",
             {"id": 999999}, 4), 0)
+        for msg_id, name, arguments in (
+                (5, "kv_client_pause", {"timeout_ms": 100}),
+                (6, "kv_client_unpause", {})):
+            reply = self._call(
+                self.protected_server, name, arguments, msg_id)
+            self.assertIn("NOAUTH", reply["error"]["message"])
+        self.assertEqual(self._tool(
+            self.authed, "kv_client_pause",
+            {"timeout_ms": 0}, 7), "OK")
+        self.assertEqual(self._tool(
+            self.authed, "kv_client_unpause", {}, 8), "OK")
 
 
 
