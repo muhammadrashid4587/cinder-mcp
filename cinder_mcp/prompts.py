@@ -29,8 +29,9 @@ HINCRBYs that would fail
 on a non-integer field or a container, HINCRBYFLOATs that would fail
 on a non-float field or a container, HEXPIREs that would delete
 fields at once or fail on a bad timeout, condition, or container,
-HPERSISTs that would strip a field's expiry, and PERSISTs that
-would strip a key's expiry so it never expires, XADDs that would
+HPERSISTs that would strip a field's expiry, PERSISTs that
+would strip a key's expiry so it never expires, and FLUSHDBs /
+FLUSHALLs that would delete every key in the database, XADDs that would
 fail on a container or trim entries off a stream, GEORADIUSes and
 GEORADIUSBYMEMBERs that would store their hits at a destination —
 a plain GEORADIUS is a read, and GEOSEARCH is a read too — and
@@ -64,7 +65,8 @@ import time
 from .resp import RespError
 from .scan import DEFAULT_SCAN_BATCH_SIZE, iter_keys
 from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_XPENDING_ENTRIES,
-                    _del_exists_keys_args, _xack_args, _xadd_args,
+                    _del_exists_keys_args, _flush_mode, _xack_args,
+                    _xadd_args,
                     _xautoclaim_args, _xclaim_args, _xdel_args,
                     _xgroup_create_args, _xgroup_createconsumer_args,
                     _xgroup_delconsumer_args,
@@ -143,7 +145,8 @@ MAX_MIGRATION_FLAGGED_LISTED = 10
 # to flag about them. kv_keys_scan is a read too, but it is not a
 # kv_batch op at all, so it lands in the unparseable list instead.
 WRITE_SAFETY_WRITE_OPS = (
-    "kv_set", "kv_del", "kv_incr", "kv_expire",
+    "kv_set", "kv_del", "kv_flushdb", "kv_flushall",
+    "kv_incr", "kv_expire",
     "kv_pexpire", "kv_expireat", "kv_pexpireat", "kv_persist",
     "kv_mset", "kv_setnx", "kv_setex", "kv_getset", "kv_getdel",
     "kv_append", "kv_decr", "kv_decrby", "kv_getex", "kv_setrange",
@@ -5248,6 +5251,38 @@ def _xtrim_ref_note(ref):
     return ""
 
 
+def _audit_flush(client, op, name):
+    """Audit a kv_flushdb / kv_flushall op: it deletes every key
+    in the database (cinder has only one, so the twins wipe the
+    same keyspace), so a non-empty database is risky with the
+    live key count. An empty database deletes nothing, but the
+    flush still counts as a mutation in cinder — it invalidates
+    every WATCH, even on a key that never existed — so it is a
+    caution, not a safe no-op. A bad mode would fail with a
+    syntax error and flush nothing, which the audit reports as
+    risky would-fail, like other bad arguments."""
+    try:
+        mode = _flush_mode(op, name)
+    except ValueError:
+        return "risky", (
+            "%s — would fail: mode must be one of async, sync: %r "
+            "(flushes nothing)" % (name, op.get("mode"))
+        )
+    count = client.command("DBSIZE")
+    mode_text = " %s" % mode if mode is not None else ""
+    if count == 0:
+        return "caution", (
+            "%s%s — the database is already empty, so it deletes "
+            "nothing, but a flush still invalidates every WATCH"
+            % (name, mode_text)
+        )
+    return "risky", (
+        "%s%s — deletes every key in the database (%d key%s), "
+        "with no undo"
+        % (name, mode_text, count, "" if count == 1 else "s")
+    )
+
+
 def _audit_write_op(client, op):
     """Audit one write op from a write plan against the live
     keyspace. Returns (verdict, line) where verdict is "safe",
@@ -5258,8 +5293,11 @@ def _audit_write_op(client, op):
     The op's value is never printed: values can be large or hold
     secrets, and the audit is about the key, not its new value.
     Verdicts: "risky" destroys data that is hard to get back or
-    would fail outright — overwriting or deleting a key that never
-    expires, overwriting or deleting a large key, a SET, MSET,
+    would fail outright — a FLUSHDB or FLUSHALL on a non-empty
+    database (it deletes every key; cinder has only one
+    database, so the twins are the same wipe), or one with a bad
+    mode, which would fail and flush nothing, overwriting or
+    deleting a key that never expires, overwriting or deleting a large key, a SET, MSET,
     SETEX or GETSET that would replace a list, set, or hash with a
     string, a GETDEL on a container, an INCR or DECR on
     a non-integer or a container, a HINCRBY on a non-integer field
@@ -5387,6 +5425,10 @@ def _audit_write_op(client, op):
     name = op.get("op")
     if name not in WRITE_SAFETY_WRITE_OPS:
         raise ValueError("not a write op: %s" % name)
+    if name in ("kv_flushdb", "kv_flushall"):
+        # A flush has no key at all — it deletes every key in
+        # the (only) database — so it is audited on its own.
+        return _audit_flush(client, op, name)
     if name == "kv_mset":
         # MSET writes several keys at once and has no single key.
         return _audit_mset(client, op)

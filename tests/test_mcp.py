@@ -1,7 +1,7 @@
 """Tests for cinder-mcp, against a fake RESP server on a socket.
 
 The fake server implements just enough of cinder's surface (PING, SET,
-GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
+GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HRANDFIELD, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
@@ -337,6 +337,12 @@ class FakeCinder(threading.Thread):
         self._key_versions = {}
         self._tombstones = {}
         self._version = 0
+        # Flush sequence for WATCH: a FLUSHDB / FLUSHALL bumps
+        # it, so every watch recorded before the flush reads as
+        # changed afterwards — even a watch on a key that never
+        # existed, and even when the database was already empty,
+        # as in real cinder.
+        self._flush_seq = 0
         # Every command name the fake receives, in order — tests
         # assert on it when the number of commands a tool sends
         # matters (a tool that used to send two commands and now
@@ -465,8 +471,9 @@ class FakeCinder(threading.Thread):
         version when the key exists, the tombstone when it was
         deleted, 0 when it never existed."""
         if key in self.store:
-            return self._key_versions.get(key, 0)
-        return self._tombstones.get(key, 0)
+            return (self._flush_seq,
+                    self._key_versions.get(key, 0))
+        return (self._flush_seq, self._tombstones.get(key, 0))
 
     def _dispatch_tracked(self, cmd):
         """Dispatch one command and record what it changed, so
@@ -4742,6 +4749,24 @@ class FakeCinder(threading.Thread):
         elif name == "BGSAVE":
             self.last_save = int(time.time())
             return "+Background saving started\r\n"
+        elif name in ("FLUSHDB", "FLUSHALL"):
+            # FLUSHDB / FLUSHALL [ASYNC | SYNC] — cinder has one
+            # database, so the twins do the same thing: delete
+            # every key and answer +OK, empty database included.
+            # The optional token is validated as Redis validates
+            # it (anything else, or any further argument, is a
+            # syntax error and flushes nothing), but the flush is
+            # always synchronous. A flush counts as a mutation
+            # even on an empty dataset: it bumps the flush
+            # sequence, invalidating every WATCH.
+            if len(args) > 1 or (args and args[0].upper()
+                                 not in ("ASYNC", "SYNC")):
+                return "-ERR syntax error\r\n"
+            self.store.clear()
+            self.hexpires.clear()
+            self.last_access.clear()
+            self._flush_seq += 1
+            return "+OK\r\n"
         elif name == "DEL":
             # Cinder counts each distinct key once: DEL k k on an
             # existing key answers 1, not 2.
@@ -6339,8 +6364,8 @@ class McpTests(unittest.TestCase):
         names = [t["name"] for t in listed["result"]["tools"]]
         self.assertEqual(
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
-                    "kv_dbsize", "kv_lastsave", "kv_bgsave",
-                    "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
+                    "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb",
+                    "kv_flushall", "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
                     "kv_expire", "kv_pexpire", "kv_expireat",
                     "kv_pexpireat", "kv_persist",
                     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx",
@@ -25070,6 +25095,196 @@ class McpTests(unittest.TestCase):
         self.assertGreater(
             int(ttl["result"]["content"][0]["text"]), 0)
 
+    def test_tools_call_flushdb_and_flushall(self):
+        # FLUSHDB wipes every key whatever type it holds and
+        # answers OK; one native FLUSHDB is sent, nothing else.
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "a", "value": "1"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_hset",
+            "arguments": {"key": "h", "fields": {"f": "v"}},
+        })
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 3, {
+            "name": "kv_flushdb", "arguments": {},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "OK")
+        self.assertEqual(self.fake.commands, ["FLUSHDB"])
+        size = self._call("tools/call", 4, {
+            "name": "kv_dbsize", "arguments": {},
+        })
+        self.assertEqual(size["result"]["content"][0]["text"], "0")
+        # Empty database: still OK, mode in either case.
+        for msg_id, mode in ((5, "async"), (6, "SYNC")):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_flushdb", "arguments": {"mode": mode},
+            })
+            self.assertEqual(
+                reply["result"]["content"][0]["text"], "OK")
+        # FLUSHALL is the same wipe: cinder has one database.
+        self._call("tools/call", 7, {
+            "name": "kv_set",
+            "arguments": {"key": "b", "value": "2"},
+        })
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 8, {
+            "name": "kv_flushall", "arguments": {"mode": "sync"},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "OK")
+        self.assertEqual(self.fake.commands, ["FLUSHALL"])
+        got = self._call("tools/call", 9, {
+            "name": "kv_get", "arguments": {"key": "b"},
+        })
+        self.assertEqual(got["result"]["content"][0]["text"], "null")
+
+    def test_tools_call_flush_rejects_bad_mode(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "a", "value": "1"},
+        })
+        for msg_id, name, mode in (
+                (2, "kv_flushdb", "bogus"),
+                (3, "kv_flushall", "async sync"),
+                (4, "kv_flushdb", 1),
+                (5, "kv_flushall", True)):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": {"mode": mode},
+            })
+            self.assertIn("error", reply, (name, mode))
+            self.assertEqual(reply["error"]["code"], -32602)
+        # Nothing was flushed.
+        got = self._call("tools/call", 6, {
+            "name": "kv_get", "arguments": {"key": "a"},
+        })
+        self.assertEqual(got["result"]["content"][0]["text"], "1")
+
+    def test_tools_call_flush_in_plain_and_atomic_batch(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "a", "value": "1"},
+        })
+        plain = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_flushdb", "mode": "async"},
+                {"op": "kv_dbsize"},
+                {"op": "kv_set", "key": "b", "value": "2"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], "OK")
+        self.assertEqual(summary["results"][1]["result"], 0)
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_flushall"},
+                {"op": "kv_set", "key": "c", "value": "3"},
+                {"op": "kv_dbsize"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], "OK")
+        self.assertEqual(summary["results"][2]["result"], 1)
+        # The FLUSHALL queued inside the one transaction.
+        self.assertEqual(
+            self.fake.commands,
+            ["MULTI", "FLUSHALL", "SET", "DBSIZE", "EXEC"])
+        # A bad mode fails an atomic batch up front, before
+        # anything runs, so the surviving key is untouched.
+        reply = self._call("tools/call", 4, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_flushdb", "mode": "bogus"},
+            ]},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32602)
+        got = self._call("tools/call", 5, {
+            "name": "kv_get", "arguments": {"key": "c"},
+        })
+        self.assertEqual(got["result"]["content"][0]["text"], "3")
+
+    def test_prompts_get_write_safety_flush(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "a", "value": "1"},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set",
+            "arguments": {"key": "b", "value": "2"},
+        })
+        plan = [
+            {"op": "kv_flushdb"},
+            {"op": "kv_flushall", "mode": "async"},
+            {"op": "kv_flushdb", "mode": "bogus"},
+        ]
+        text = self._call("prompts/get", 3, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn(
+            "op 0: kv_flushdb — deletes every key in the "
+            "database (2 keys), with no undo", text)
+        self.assertIn(
+            "op 1: kv_flushall ASYNC — deletes every key in the "
+            "database (2 keys), with no undo", text)
+        self.assertIn(
+            "op 2: kv_flushdb — would fail: mode must be one of "
+            "async, sync: 'bogus' (flushes nothing)", text)
+        self.assertIn("Risky (3)", text)
+        # The audit changed nothing.
+        size = self._call("tools/call", 4, {
+            "name": "kv_dbsize", "arguments": {},
+        })
+        self.assertEqual(size["result"]["content"][0]["text"], "2")
+        # On an empty database a flush deletes nothing but still
+        # invalidates every WATCH: caution, not safe.
+        self._call("tools/call", 5, {
+            "name": "kv_flushdb", "arguments": {},
+        })
+        text = self._call("prompts/get", 6, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(
+                [{"op": "kv_flushall"}])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn(
+            "op 0: kv_flushall — the database is already empty, "
+            "so it deletes nothing, but a flush still "
+            "invalidates every WATCH", text)
+        self.assertIn("Caution (1)", text)
+
+    def test_batch_watch_aborts_when_flushed(self):
+        # A flush between WATCH and EXEC aborts the transaction,
+        # even when the watched key never existed and the
+        # database was empty: a flush is always a mutation.
+        other = RespClient("127.0.0.1", self.fake.port)
+        restore = _watch_interference(
+            self.server.client,
+            lambda: other.command("FLUSHDB"))
+        try:
+            reply = self._call("tools/call", 1, {
+                "name": "kv_batch",
+                "arguments": {
+                    "atomic": True, "watch": ["ghost"],
+                    "ops": [{"op": "kv_set", "key": "q",
+                             "value": "1"}],
+                },
+            })
+        finally:
+            restore()
+        summary = json.loads(reply["result"]["content"][0]["text"])
+        self.assertTrue(summary["aborted"])
+        got = self._call("tools/call", 2, {
+            "name": "kv_get", "arguments": {"key": "q"},
+        })
+        self.assertEqual(got["result"]["content"][0]["text"], "null")
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -42469,6 +42684,147 @@ class LiveCinderPersistTests(unittest.TestCase):
         self.assertEqual(atomic["ok"], 2)
         self.assertEqual(atomic["results"][0]["result"], 1)
         self.assertEqual(atomic["results"][1]["result"], -1)
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderFlushTests(unittest.TestCase):
+    """kv_flushdb / kv_flushall against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the commands themselves on cinder 0.124.0: FLUSHDB and
+    FLUSHALL delete every key and answer OK (cinder has one
+    database, so the twins agree), the ASYNC/SYNC token is
+    validated and a bogus mode flushes nothing, an empty flush
+    still answers OK, and both queue inside MULTI/EXEC. Runs
+    on scratch port 7801 with a throwaway data dir under
+    ~/tmp.
+    """
+
+    PORT = 7801
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-flush-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_flushdb_and_flushall(self):
+        self.assertEqual(
+            self._tool("kv_set", {"key": "f:a", "value": "1"}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_hset", {"key": "f:h",
+                                   "fields": {"x": "1"}}), 1)
+        self.assertEqual(self._tool("kv_dbsize", {}), 2)
+        # A bogus mode fails as invalid params and flushes
+        # nothing, for both twins.
+        for msg_id, name in ((2, "kv_flushdb"),
+                             (3, "kv_flushall")):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": {"mode": "bogus"}})
+            self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(self._tool("kv_dbsize", {}), 2)
+        # FLUSHDB wipes both keys and answers OK.
+        self.assertEqual(
+            self._tool("kv_flushdb", {"mode": "async"}), "OK")
+        self.assertEqual(self._tool("kv_dbsize", {}), 0)
+        self.assertIsNone(self._tool("kv_get", {"key": "f:a"}))
+        # Empty database: still OK, either twin, either mode.
+        self.assertEqual(self._tool("kv_flushdb", {}), "OK")
+        self.assertEqual(
+            self._tool("kv_flushall", {"mode": "SYNC"}), "OK")
+        # FLUSHALL is the same wipe.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "f:b", "value": "2"}),
+            "OK")
+        self.assertEqual(self._tool("kv_flushall", {}), "OK")
+        self.assertEqual(self._tool("kv_dbsize", {}), 0)
+        # Batches carry them, plain and atomic.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "f:c", "value": "3"}),
+            "OK")
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_flushdb"},
+            {"op": "kv_dbsize"},
+        ]})
+        self.assertEqual(plain["ok"], 2)
+        self.assertEqual(plain["results"][0]["result"], "OK")
+        self.assertEqual(plain["results"][1]["result"], 0)
+        self.assertEqual(
+            self._tool("kv_set", {"key": "f:d", "value": "4"}),
+            "OK")
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_flushall", "mode": "sync"},
+            {"op": "kv_set", "key": "f:e", "value": "5"},
+            {"op": "kv_dbsize"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 3)
+        self.assertEqual(atomic["results"][0]["result"], "OK")
+        self.assertEqual(atomic["results"][2]["result"], 1)
+        # The write-safety audit flags the wipe with the live
+        # key count and changes nothing.
+        text = self._call("prompts/get", 4, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(
+                [{"op": "kv_flushdb"}])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn(
+            "op 0: kv_flushdb — deletes every key in the "
+            "database (1 key), with no undo", text)
+        self.assertEqual(self._tool("kv_dbsize", {}), 1)
 
 
 if __name__ == "__main__":
