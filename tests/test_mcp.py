@@ -2532,7 +2532,8 @@ class FakeCinder(threading.Thread):
             return ("-ERR OBJECT FREQ is not supported: cinder evicts "
                     "by LRU, not LFU, so it tracks no access "
                     "frequency\r\n")
-        elif name == "HSET" and len(args) >= 3 and len(args) % 2 == 1:
+        elif name in ("HSET", "HMSET") and len(args) >= 3 \
+                and len(args) % 2 == 1:
             value = self._get(args[0])
             if value is not None and not isinstance(value, dict):
                 return ("-WRONGTYPE Operation against a key holding the "
@@ -2545,7 +2546,13 @@ class FakeCinder(threading.Thread):
                 if args[i] not in value:
                     added += 1
                 value[args[i]] = args[i + 1]
+            # HMSET is the deprecated spelling: same write, but
+            # it answers OK where HSET counts the new fields.
+            if name == "HMSET":
+                return "+OK\r\n"
             return ":%d\r\n" % added
+        elif name == "HMSET" and len(args) >= 2 and len(args) % 2 == 0:
+            return "-ERR syntax error\r\n"
         elif name == "HGET" and len(args) == 2:
             value = self._get(args[0])
             if value is None:
@@ -6326,7 +6333,7 @@ class McpTests(unittest.TestCase):
                     "kv_getrange", "kv_setrange",
                     "kv_setbit", "kv_getbit", "kv_bitcount", "kv_bitop",
                     "kv_bitfield",
-                    "kv_hset", "kv_hget", "kv_hgetall",
+                    "kv_hset", "kv_hmset", "kv_hget", "kv_hgetall",
                     "kv_hdel", "kv_hexists", "kv_hlen",
                     "kv_hstrlen", "kv_hrandfield",
                     "kv_hmget", "kv_hsetnx", "kv_hincrby",
@@ -24772,6 +24779,148 @@ class McpTests(unittest.TestCase):
             "op 0: kv_hrandfield is a read, not a write", text)
 
 
+
+    def test_tools_call_hmset(self):
+        # HMSET writes like HSET but answers OK, not a count;
+        # one native HMSET is sent, nothing else.
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 1, {
+            "name": "kv_hmset",
+            "arguments": {"key": "h",
+                          "fields": {"b": "2", "a": "1"}},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "OK")
+        self.assertEqual(self.fake.commands, ["HMSET"])
+        got = self._call("tools/call", 2, {
+            "name": "kv_hgetall", "arguments": {"key": "h"},
+        })
+        self.assertEqual(
+            json.loads(got["result"]["content"][0]["text"]),
+            {"a": "1", "b": "2"})
+        # Updating an existing field still answers OK (kv_hset
+        # would answer 0), and the TTL survives the write.
+        self._call("tools/call", 3, {
+            "name": "kv_expire",
+            "arguments": {"key": "h", "seconds": 100},
+        })
+        reply = self._call("tools/call", 4, {
+            "name": "kv_hmset",
+            "arguments": {"key": "h", "fields": {"a": "9"}},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "OK")
+        ttl = self._call("tools/call", 5, {
+            "name": "kv_ttl", "arguments": {"key": "h"},
+        })
+        self.assertGreater(
+            int(ttl["result"]["content"][0]["text"]), 0)
+
+    def test_tools_call_hmset_rejects_bad_arguments(self):
+        cases = [
+            {"name": "kv_hmset", "arguments": {}},
+            {"name": "kv_hmset", "arguments": {"key": "h"}},
+            {"name": "kv_hmset",
+             "arguments": {"key": "h", "fields": {}}},
+            {"name": "kv_hmset",
+             "arguments": {"key": "h", "fields": ["a"]}},
+            {"name": "kv_hmset",
+             "arguments": {"key": "h", "fields": {"a": 1}}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+        # Nothing was written by the rejected calls.
+        exists = self._call("tools/call", 99, {
+            "name": "kv_exists", "arguments": {"key": "h"},
+        })
+        self.assertEqual(exists["result"]["content"][0]["text"], "0")
+
+    def test_tools_call_hmset_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        reply = self._call("tools/call", 2, {
+            "name": "kv_hmset",
+            "arguments": {"key": "plain", "fields": {"a": "1"}},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32000)
+        got = self._call("tools/call", 3, {
+            "name": "kv_get", "arguments": {"key": "plain"},
+        })
+        self.assertEqual(got["result"]["content"][0]["text"], "v")
+
+    def test_tools_call_hmset_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_hmset", "key": "h",
+                 "fields": {"a": "1", "b": "2"}},
+                {"op": "kv_hmset", "key": "h",
+                 "fields": {"a": "9", "c": "3"}},
+                {"op": "kv_hlen", "key": "h"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], "OK")
+        self.assertEqual(summary["results"][1]["result"], "OK")
+        self.assertEqual(summary["results"][2]["result"], 3)
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_hmset", "key": "h2",
+                 "fields": {"a": "1"}},
+                {"op": "kv_hget", "key": "h2", "field": "a"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][0]["result"], "OK")
+        self.assertEqual(summary["results"][1]["result"], "1")
+        # The HMSET queued inside the one transaction.
+        self.assertEqual(
+            self.fake.commands,
+            ["MULTI", "HMSET", "HGET", "EXEC"])
+
+    def test_prompts_get_write_safety_hmset(self):
+        self._call("tools/call", 1, {
+            "name": "kv_hset",
+            "arguments": {"key": "forever",
+                          "fields": {"a": "1", "b": "2"}},
+        })
+        self._call("tools/call", 2, {
+            "name": "kv_set",
+            "arguments": {"key": "plain", "value": "v"},
+        })
+        plan = [
+            {"op": "kv_hmset", "key": "forever",
+             "fields": {"a": "9", "c": "3"}},
+            {"op": "kv_hmset", "key": "ghost",
+             "fields": {"a": "1"}},
+            {"op": "kv_hmset", "key": "plain",
+             "fields": {"a": "1"}},
+            {"op": "kv_hmset", "key": "forever", "fields": {}},
+        ]
+        text = self._call("prompts/get", 3, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn(
+            "op 0: kv_hmset 'forever' — adds 1 new field(s) and "
+            "updates 1 field(s) in a hash that never expires", text)
+        self.assertIn(
+            "op 1: kv_hmset 'ghost' — creates a new hash with no "
+            "expiry", text)
+        self.assertIn(
+            "op 2: kv_hmset 'plain' — would fail with WRONGTYPE",
+            text)
+        self.assertIn("kv_hmset fields must be a non-empty object",
+                      text)
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -33245,7 +33394,7 @@ class BudgetTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _budgets_from_env()
 
-CINDER_BIN = os.path.join(
+CINDER_BIN = os.environ.get("CINDER_BIN") or os.path.join(
     os.path.expanduser("~/workspace/projects/cinder"), "cinder")
 
 
@@ -41910,6 +42059,143 @@ class LiveCinderHrandfieldTests(unittest.TestCase):
         self.assertIn(atomic["results"][0]["result"],
                       ["a", "b", "c"])
         self.assertEqual(len(atomic["results"][1]["result"]), 2)
+
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderHmsetTests(unittest.TestCase):
+    """kv_hmset against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the command itself on cinder 0.122.0: HMSET writes several
+    fields and answers OK (where HSET counts new fields),
+    updating an existing field still answers OK, the TTL
+    survives, WRONGTYPE on a string key leaves it untouched,
+    and HMSET queues inside MULTI/EXEC. Runs on scratch port
+    7799 with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7799
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-hmset-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_hmset(self):
+        self.assertEqual(
+            self._tool("kv_hmset", {"key": "hm:h",
+                                    "fields": {"a": "1",
+                                               "b": "2"}}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_hgetall", {"key": "hm:h"}),
+            {"a": "1", "b": "2"})
+        # Updating an existing field still answers OK.
+        self.assertEqual(
+            self._tool("kv_hmset", {"key": "hm:h",
+                                    "fields": {"a": "9"}}),
+            "OK")
+        self.assertEqual(
+            self._tool("kv_hget", {"key": "hm:h", "field": "a"}), 9)
+        # The TTL survives the write.
+        self.assertEqual(
+            self._tool("kv_expire", {"key": "hm:h",
+                                     "seconds": 100}), 1)
+        self.assertEqual(
+            self._tool("kv_hmset", {"key": "hm:h",
+                                    "fields": {"c": "3"}}),
+            "OK")
+        self.assertGreater(
+            self._tool("kv_ttl", {"key": "hm:h"}), 0)
+        # WRONGTYPE on a string key, left untouched.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "hm:plain",
+                                  "value": "v"}), "OK")
+        reply = self._call("tools/call", 2, {
+            "name": "kv_hmset",
+            "arguments": {"key": "hm:plain",
+                          "fields": {"a": "1"}}})
+        self.assertIn("error", reply)
+        self.assertEqual(
+            self._tool("kv_get", {"key": "hm:plain"}), "v")
+        # Bad fields fail as invalid params, writing nothing.
+        reply = self._call("tools/call", 3, {
+            "name": "kv_hmset",
+            "arguments": {"key": "hm:ghost", "fields": {}}})
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(
+            self._tool("kv_exists", {"key": "hm:ghost"}), 0)
+        # Batches carry it, plain and atomic.
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_hmset", "key": "hm:b",
+             "fields": {"x": "1"}},
+            {"op": "kv_hlen", "key": "hm:b"},
+        ]})
+        self.assertEqual(plain["ok"], 2)
+        self.assertEqual(plain["results"][0]["result"], "OK")
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_hmset", "key": "hm:b",
+             "fields": {"y": "2"}},
+            {"op": "kv_hget", "key": "hm:b", "field": "y"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 2)
+        self.assertEqual(atomic["results"][0]["result"], "OK")
+        self.assertEqual(atomic["results"][1]["result"], "2")
 
 
 if __name__ == "__main__":

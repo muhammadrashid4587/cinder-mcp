@@ -150,7 +150,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_hsetnx", "kv_hincrby", "kv_hincrbyfloat",
     "kv_hexpire", "kv_hpexpire", "kv_hexpireat", "kv_hpexpireat",
     "kv_hpersist",
-    "kv_hset", "kv_hdel",
+    "kv_hset", "kv_hmset", "kv_hdel",
     "kv_zpopmin", "kv_zpopmax", "kv_zmpop", "kv_bzmpop",
     "kv_bzpopmin", "kv_bzpopmax",
     "kv_zadd", "kv_zrem", "kv_zincrby",
@@ -1362,22 +1362,23 @@ def _srem_audit_members(op):
     return members
 
 
-def _hset_audit_fields(op):
-    """The fields for a kv_hset op in a write plan, validated
-    like the tool's own argument: a non-empty object of string
-    field names to string values. Anything else raises
+def _hset_audit_fields(op, name="kv_hset"):
+    """The fields for a kv_hset/kv_hmset op in a write plan,
+    validated like the tool's own argument: a non-empty object
+    of string field names to string values. Anything else raises
     ValueError, so the caller reports the op as not audited
     instead of guessing. Returns the fields object."""
     fields = op.get("fields")
     if not isinstance(fields, dict) or not fields:
         raise ValueError(
-            "kv_hset fields must be a non-empty object: %r" % (fields,)
+            "%s fields must be a non-empty object: %r"
+            % (name, fields)
         )
     for field, value in fields.items():
         if not isinstance(field, str) or not isinstance(value, str):
             raise ValueError(
-                "kv_hset fields must map string field names to string "
-                "values: %r" % (fields,)
+                "%s fields must map string field names to string "
+                "values: %r" % (name, fields)
             )
     return fields
 
@@ -5554,10 +5555,11 @@ def _audit_write_op(client, op):
             return "caution", (
                 "kv_sadd %r — creates a new set with no expiry" % key
             )
-        if name == "kv_hset":
-            _hset_audit_fields(op)
+        if name in ("kv_hset", "kv_hmset"):
+            _hset_audit_fields(op, name)
             return "caution", (
-                "kv_hset %r — creates a new hash with no expiry" % key
+                "%s %r — creates a new hash with no expiry"
+                % (name, key)
             )
         if name == "kv_zadd":
             _zadd_audit_members(op)
@@ -6165,17 +6167,17 @@ def _audit_write_op(client, op):
             "kv_srem %r — removes %d of %d members"
             % (key, removed, size_value)
         )
-    if name == "kv_hset":
-        # HSET adds new fields and overwrites the ones already
+    if name in ("kv_hset", "kv_hmset"):
+        # HSET/HMSET add new fields and overwrite the ones already
         # there: new fields only grow the hash, while an
         # overwritten field loses its old value — bounded damage,
         # since the hash itself survives. An HMGET probe,
         # chunked at 1000, tells which fields are new.
-        fields = _hset_audit_fields(op)
+        fields = _hset_audit_fields(op, name)
         if kind != "hash":
             return "risky", (
-                "kv_hset %r — would fail with WRONGTYPE: the key is "
-                "a %s of %s" % (key, kind, size)
+                "%s %r — would fail with WRONGTYPE: the key is "
+                "a %s of %s" % (name, key, kind, size)
             )
         names = list(fields)
         current = []
@@ -6186,12 +6188,12 @@ def _audit_write_op(client, op):
         if new == 0:
             if ttl == -1:
                 return "caution", (
-                    "kv_hset %r — updates %d field(s) of a hash that "
-                    "never expires" % (key, updated)
+                    "%s %r — updates %d field(s) of a hash that "
+                    "never expires" % (name, key, updated)
                 )
             return "safe", (
-                "kv_hset %r — updates %d field(s) of a hash of %s "
-                "that %s" % (key, updated, size, ttl_text)
+                "%s %r — updates %d field(s) of a hash of %s "
+                "that %s" % (name, key, updated, size, ttl_text)
             )
         if updated:
             what = ("adds %d new field(s) and updates %d field(s)"
@@ -6200,12 +6202,12 @@ def _audit_write_op(client, op):
             what = "adds %d new field(s)" % new
         if ttl == -1:
             return "caution", (
-                "kv_hset %r — %s in a hash that never expires"
-                % (key, what)
+                "%s %r — %s in a hash that never expires"
+                % (name, key, what)
             )
         return "safe", (
-            "kv_hset %r — %s in a hash of %s that %s"
-            % (key, what, size, ttl_text)
+            "%s %r — %s in a hash of %s that %s"
+            % (name, key, what, size, ttl_text)
         )
     if name == "kv_hdel":
         # HDEL only shrinks a hash: fields not in it change
