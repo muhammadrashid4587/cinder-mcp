@@ -148,6 +148,22 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_sort",
+        "description": "Sort the elements of a list, set, or sorted set: SORT key [LIMIT offset count] [ASC | DESC] [ALPHA] [STORE destination] (cinder 0.127.0). Numeric ascending by default — every element must parse as a number, checked over the whole key before any limit applies, or the call fails with cinder's \"One or more scores can't be converted into double\" — with `alpha=true` for bytewise order instead, and `sort` \"asc\" (the default) or \"desc\" for the exact reverse. A sorted set sorts by its members, not their scores. `offset` / `count` page through the ordered result (offset defaults to 0 and a negative offset is clamped to 0; count defaults to all the rest and a negative count means the same); at most 1000 elements are returned, so narrow the count for a larger key. A missing key answers an empty list; a string, hash, or stream key fails with WRONGTYPE. Cinder has no BY or GET patterns yet. With `store`, the ordered slice is written to that destination as a list instead of being returned, and the call answers the slice length: it overwrites whatever the destination held and clears its TTL, an empty slice deletes the destination instead, and the destination may be the source key itself. Without `store` it is a read and changes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "sort": {"type": "string"},
+                "alpha": {"type": "boolean"},
+                "offset": {"type": "integer"},
+                "count": {"type": "integer"},
+                "store": {"type": "string"},
+            },
+            "required": ["key"],
+        },
+    },
+    {
         "name": "kv_incr",
         "description": "Increment the integer stored at a key by a given amount (default 1).",
         "inputSchema": {
@@ -2239,7 +2255,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_sort, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2365,7 +2381,7 @@ def call_tool(client, name, args):
 BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
-    "kv_randomkey", "kv_select", "kv_reset",
+    "kv_randomkey", "kv_select", "kv_reset", "kv_sort",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
     "kv_expireat", "kv_pexpireat", "kv_persist",
     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx", "kv_setex", "kv_getset",
@@ -2507,7 +2523,7 @@ def _call_batch(client, args):
 ATOMIC_BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
-    "kv_randomkey", "kv_select",
+    "kv_randomkey", "kv_select", "kv_sort",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
     "kv_expireat", "kv_pexpireat", "kv_persist",
     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx", "kv_setex", "kv_getset",
@@ -2656,6 +2672,19 @@ def _call_batch_atomic(client, ops, watch=None):
             value = sscan_result(
                 reply, op.get("batch_size", DEFAULT_SCAN_BATCH_SIZE)
             )
+        elif op_name == "kv_sort":
+            # SORT came back as a flat list inside the transaction
+            # (or the stored slice length, with store); a slice
+            # wider than the cap is recorded as this op's error,
+            # in place, like an EXEC-time failure — the rest
+            # still run.
+            if isinstance(reply, list) and len(reply) > MAX_SORT_ELEMENTS:
+                results.append(
+                    {"op": op_name, "ok": False,
+                     "error": "kv_sort returns at most %d elements; "
+                              "narrow the count" % MAX_SORT_ELEMENTS})
+                continue
+            value = list(reply) if isinstance(reply, list) else reply
         elif op_name in ("kv_hkeys", "kv_hvals"):
             # HKEYS/HVALS came back as a flat list inside the
             # transaction; a hash wider than the cap is recorded as
@@ -3272,6 +3301,22 @@ def _op_argv(name, args):
         # rejects kv_reset up front, since RESET inside MULTI
         # would discard the transaction.
         return ["RESET"]
+    if name == "kv_sort":
+        # SORT key [LIMIT offset count] [ASC|DESC] [ALPHA]
+        # [STORE destination] — one native command; the options
+        # are validated by _sort_args so a bad one fails as
+        # invalid params instead of as a server syntax error.
+        key, desc, alpha, offset, count, store = _sort_args(args)
+        cmd = ["SORT", key]
+        if offset is not None or count is not None:
+            cmd += ["LIMIT", 0 if offset is None else offset,
+                    -1 if count is None else count]
+        cmd.append("DESC" if desc else "ASC")
+        if alpha:
+            cmd.append("ALPHA")
+        if store is not None:
+            cmd += ["STORE", store]
+        return cmd
     if name == "kv_type":
         # TYPE key — one native command (cinder 0.98.0); the
         # key is validated here so a non-string fails as
@@ -4692,6 +4737,69 @@ def _flush_mode(args, name):
             "%s mode must be one of async, sync: %r" % (name, mode)
         )
     return mode.upper()
+
+
+# The most elements one kv_sort call returns; a wider slice fails
+# instead of dumping a huge container into one tool result. A
+# storing kv_sort answers only the slice length, so the cap does
+# not apply to it.
+MAX_SORT_ELEMENTS = 1000
+
+
+def _sort_args(args):
+    """Validate a kv_sort call: (key, desc, alpha, offset, count,
+    store). `sort` is "asc" (the default) or "desc", `alpha` a
+    boolean, `offset` / `count` integers or None when not given
+    (a negative offset is clamped to 0 by cinder and a negative
+    count means all the rest, as in Redis, so both are sent as
+    given), and `store` the destination key name or None. A
+    returning call may ask for at most MAX_SORT_ELEMENTS elements
+    explicitly; an unbounded one is checked against the reply
+    instead. Anything else fails as invalid params and sends
+    nothing."""
+    key = _require(args, "key")
+    if not isinstance(key, str):
+        raise ValueError("kv_sort key must be a string")
+    sort = args.get("sort", "asc")
+    if not isinstance(sort, str) or sort.lower() not in ("asc", "desc"):
+        raise ValueError(
+            'kv_sort sort must be "asc" or "desc", got %r' % (sort,))
+    alpha = args.get("alpha", False)
+    if not isinstance(alpha, bool):
+        raise ValueError("kv_sort alpha must be true or false")
+    offset = args.get("offset")
+    if offset is not None and (isinstance(offset, bool)
+                               or not isinstance(offset, int)):
+        raise ValueError("kv_sort offset must be an integer")
+    count = args.get("count")
+    if count is not None and (isinstance(count, bool)
+                              or not isinstance(count, int)):
+        raise ValueError("kv_sort count must be an integer")
+    store = args.get("store")
+    if store is not None and not isinstance(store, str):
+        raise ValueError("kv_sort store must be a string")
+    if store is None and count is not None \
+            and count > MAX_SORT_ELEMENTS:
+        raise ValueError(
+            "kv_sort returns at most %d elements; narrow the count"
+            % MAX_SORT_ELEMENTS)
+    return key, sort.lower() == "desc", alpha, offset, count, store
+
+
+def _call_sort(client, args):
+    """kv_sort: the ordered slice as a list, or — with `store` —
+    the number of elements stored at the destination. A returning
+    slice wider than the cap fails instead of answering, like
+    kv_smembers; the check runs on the reply, so an atomic batch
+    checks its reply length instead (see _call_batch_atomic)."""
+    reply = client.command(*_op_argv("kv_sort", args))
+    if isinstance(reply, list):
+        if len(reply) > MAX_SORT_ELEMENTS:
+            raise ValueError(
+                "kv_sort returns at most %d elements; narrow the "
+                "count" % MAX_SORT_ELEMENTS)
+        return list(reply)
+    return reply
 
 
 def _hexpire_time_args(args, name, time_field, absolute, is_ms):
@@ -8560,6 +8668,8 @@ def _call_single(client, name, args):
         return _call_xinfo_groups(client, args)
     if name == "kv_xinfo_consumers":
         return _call_xinfo_consumers(client, args)
+    if name == "kv_sort":
+        return _call_sort(client, args)
     if name == "kv_smembers":
         return _call_smembers(client, args)
     if name == "kv_hgetall":

@@ -1,7 +1,7 @@
 """Tests for cinder-mcp, against a fake RESP server on a socket.
 
 The fake server implements just enough of cinder's surface (PING, SET,
-GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
+GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, SORT, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HRANDFIELD, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
@@ -4779,6 +4779,109 @@ class FakeCinder(threading.Thread):
             if index != 0:
                 return "-ERR DB index is out of range\r\n"
             return "+OK\r\n"
+        elif name == "SORT":
+            # SORT key [LIMIT offset count] [ASC | DESC] [ALPHA]
+            # [STORE destination] (cinder 0.127.0): the elements
+            # of a list, set, or sorted set (by member, not
+            # score) in sorted order — numeric ascending by
+            # default, every element required to parse as a
+            # double over the whole key before LIMIT applies,
+            # ALPHA bytewise, DESC the exact reverse, equal
+            # numeric scores breaking ties by member name. LIMIT
+            # skips offset (negative clamped to 0) and returns at
+            # most count (negative means all the rest). A missing
+            # key answers an empty array; a string, hash, or
+            # stream key is WRONGTYPE. Options may come in any
+            # order and the last of a repeated option wins; BY /
+            # GET are a syntax error. STORE writes the slice to
+            # the destination as a list — overwriting it,
+            # clearing its TTL, deleting it when the slice is
+            # empty — and answers the slice length; only a real
+            # change is written, so a slice the destination
+            # already holds as a list with no TTL to clear, or an
+            # empty slice to a missing destination, leaves the
+            # keyspace (and any WATCH) alone.
+            if not args:
+                return ("-ERR wrong number of arguments for "
+                        "'sort' command\r\n")
+            offset, count, desc, alpha, store = 0, -1, False, False, None
+            i = 1
+            while i < len(args):
+                token = args[i].upper()
+                if token == "ASC":
+                    desc = False
+                elif token == "DESC":
+                    desc = True
+                elif token == "ALPHA":
+                    alpha = True
+                elif token == "LIMIT":
+                    if i + 2 >= len(args):
+                        return "-ERR syntax error\r\n"
+                    try:
+                        offset, count = int(args[i + 1]), int(args[i + 2])
+                    except ValueError:
+                        return ("-ERR value is not an integer or out "
+                                "of range\r\n")
+                    i += 2
+                elif token == "STORE":
+                    if i + 1 >= len(args):
+                        return "-ERR syntax error\r\n"
+                    store = args[i + 1]
+                    i += 1
+                else:
+                    return "-ERR syntax error\r\n"
+                i += 1
+            value = self._get(args[0])
+            if value is None:
+                members = []
+            elif isinstance(value, list):
+                members = list(value)
+            elif isinstance(value, set):
+                members = list(value)
+            elif isinstance(value, ZSet):
+                members = list(value.members)
+            else:
+                return ("-WRONGTYPE Operation against a key holding "
+                        "the wrong kind of value\r\n")
+            if alpha:
+                ordered = sorted(members)
+            else:
+                def numeric(member):
+                    # Cinder's parse_double is strtod with NaN
+                    # rejected; Python's float also accepts
+                    # underscores and surrounding whitespace, which
+                    # strtod does not.
+                    if member != member.strip() or "_" in member:
+                        raise ValueError(member)
+                    value = float(member)
+                    if math.isnan(value):
+                        raise ValueError(member)
+                    return (value, member)
+
+                try:
+                    ordered = sorted(members, key=numeric)
+                except ValueError:
+                    return ("-ERR One or more scores can't be "
+                            "converted into double\r\n")
+            if desc:
+                ordered.reverse()
+            start = max(offset, 0)
+            sliced = ordered[start:]
+            if count >= 0:
+                sliced = sliced[:count]
+            if store is None:
+                return "*%d\r\n" % len(sliced) + "".join(
+                    self._bulk(m) for m in sliced)
+            current = self._get(store)
+            if not sliced and current is None:
+                return ":0\r\n"
+            if isinstance(current, list) and current == sliced \
+                    and self.store[store][1] is None:
+                return ":%d\r\n" % len(sliced)
+            self.store.pop(store, None)
+            if sliced:
+                self.store[store] = (list(sliced), None)
+            return ":%d\r\n" % len(sliced)
         elif name == "TYPE":
             # TYPE key answers the value's type as a simple
             # string: a HyperLogLog reads as "string" and a geo
@@ -6435,6 +6538,7 @@ class McpTests(unittest.TestCase):
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
                     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb",
                     "kv_flushall", "kv_randomkey", "kv_select", "kv_reset",
+                    "kv_sort",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
                     "kv_expire", "kv_pexpire", "kv_expireat",
                     "kv_pexpireat", "kv_persist",
@@ -25563,6 +25667,278 @@ class McpTests(unittest.TestCase):
         self.assertIn(
             "op 1: kv_reset is a read, not a write", text)
 
+    def test_tools_call_sort(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        tool("kv_rpush", {"key": "nums",
+                          "elements": ["10", "2", "-3", "2.5", "2"]})
+        # Numeric ascending by default, one native SORT sent.
+        self.fake.commands.clear()
+        self.assertEqual(tool("kv_sort", {"key": "nums"}),
+                         ["-3", "2", "2", "2.5", "10"])
+        self.assertEqual(self.fake.commands, ["SORT"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "nums", "sort": "desc"}),
+            ["10", "2.5", "2", "2", "-3"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "nums", "alpha": True}),
+            ["-3", "10", "2", "2", "2.5"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "nums", "alpha": True,
+                             "sort": "DESC"}),
+            ["2.5", "2", "2", "10", "-3"])
+        # LIMIT paging: offset/count, a negative offset clamped
+        # to 0, a negative count meaning all the rest.
+        self.assertEqual(
+            tool("kv_sort", {"key": "nums", "offset": 1, "count": 2}),
+            ["2", "2"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "nums", "offset": -5,
+                             "count": -1}),
+            ["-3", "2", "2", "2.5", "10"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "nums", "count": 0}), [])
+        self.assertEqual(
+            tool("kv_sort", {"key": "nums", "offset": 99}), [])
+        # A plain sort is a read: the list itself is untouched.
+        self.assertEqual(tool("kv_lrange", {"key": "nums"}),
+                         ["10", "2", "-3", "2.5", "2"])
+        # Sets and sorted sets sort by member, not score.
+        tool("kv_sadd", {"key": "words",
+                         "members": ["banana", "Apple", "cherry"]})
+        self.assertEqual(
+            tool("kv_sort", {"key": "words", "alpha": True}),
+            ["Apple", "banana", "cherry"])
+        tool("kv_zadd", {"key": "z",
+                         "members": {"b": 5, "a": 1, "10": 9}})
+        self.assertEqual(
+            tool("kv_sort", {"key": "z", "alpha": True}),
+            ["10", "a", "b"])
+        # A missing key answers an empty list.
+        self.assertEqual(tool("kv_sort", {"key": "missing"}), [])
+        # Non-numeric elements fail without alpha — checked over
+        # the whole key, before LIMIT applies — and a string or
+        # hash key is WRONGTYPE.
+        for arguments, message in (
+                ({"key": "words"}, "can't be converted"),
+                ({"key": "z"}, "can't be converted")):
+            reply = self._call("tools/call", 2, {
+                "name": "kv_sort", "arguments": arguments})
+            self.assertIn(message, reply["error"]["message"])
+        tool("kv_rpush", {"key": "bad", "elements": ["1", "x", "2"]})
+        reply = self._call("tools/call", 3, {
+            "name": "kv_sort",
+            "arguments": {"key": "bad", "count": 1}})
+        self.assertIn("can't be converted",
+                      reply["error"]["message"])
+        tool("kv_set", {"key": "str", "value": "x"})
+        tool("kv_hset", {"key": "h", "fields": {"f": "1"}})
+        for key in ("str", "h"):
+            reply = self._call("tools/call", 4, {
+                "name": "kv_sort", "arguments": {"key": key}})
+            self.assertIn("WRONGTYPE", reply["error"]["message"])
+        # Bad arguments fail as invalid params and send nothing.
+        self.fake.commands.clear()
+        for arguments in (
+                {}, {"key": 1}, {"key": "nums", "sort": "up"},
+                {"key": "nums", "sort": 1},
+                {"key": "nums", "alpha": "yes"},
+                {"key": "nums", "offset": 1.5},
+                {"key": "nums", "count": True},
+                {"key": "nums", "count": 1001},
+                {"key": "nums", "store": 1}):
+            reply = self._call("tools/call", 5, {
+                "name": "kv_sort", "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             arguments)
+        self.assertEqual(self.fake.commands, [])
+
+    def test_tools_call_sort_store(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        tool("kv_rpush", {"key": "nums",
+                          "elements": ["10", "2", "-3", "2.5"]})
+        # STORE answers the slice length and writes it as a list.
+        self.assertEqual(
+            tool("kv_sort", {"key": "nums", "sort": "desc",
+                             "count": 2, "store": "out"}), 2)
+        self.assertEqual(tool("kv_lrange", {"key": "out"}),
+                         ["10", "2.5"])
+        self.assertEqual(tool("kv_type", {"key": "out"}), "list")
+        self.assertEqual(tool("kv_ttl", {"key": "out"}), -1)
+        # It overwrites whatever the destination held, clearing
+        # its TTL.
+        tool("kv_set", {"key": "out2", "value": "old", "ex": 1000})
+        tool("kv_sadd", {"key": "words",
+                         "members": ["banana", "Apple"]})
+        self.assertEqual(
+            tool("kv_sort", {"key": "words", "alpha": True,
+                             "store": "out2"}), 2)
+        self.assertEqual(tool("kv_lrange", {"key": "out2"}),
+                         ["Apple", "banana"])
+        self.assertEqual(tool("kv_ttl", {"key": "out2"}), -1)
+        # An empty slice deletes the destination; storing one to
+        # a missing destination creates nothing.
+        self.assertEqual(
+            tool("kv_sort", {"key": "missing", "store": "out2"}), 0)
+        self.assertEqual(tool("kv_exists", {"key": "out2"}), 0)
+        self.assertEqual(
+            tool("kv_sort", {"key": "missing", "store": "never"}), 0)
+        self.assertEqual(tool("kv_exists", {"key": "never"}), 0)
+        # The destination may be the source key itself.
+        self.assertEqual(
+            tool("kv_sort", {"key": "nums", "store": "nums"}), 4)
+        self.assertEqual(tool("kv_lrange", {"key": "nums"}),
+                         ["-3", "2", "2.5", "10"])
+        # A storing call may slice past the return cap: it
+        # answers only the length.
+        tool("kv_rpush", {"key": "big",
+                          "elements": [str(i) for i in range(1001)]})
+        reply = self._call("tools/call", 2, {
+            "name": "kv_sort", "arguments": {"key": "big"}})
+        self.assertIn("at most 1000", reply["error"]["message"])
+        self.assertEqual(
+            tool("kv_sort", {"key": "big", "store": "bigout"}), 1001)
+        self.assertEqual(tool("kv_llen", {"key": "bigout"}), 1001)
+
+    def test_tools_call_sort_in_batches(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        tool("kv_rpush", {"key": "r", "elements": ["3", "1", "2"]})
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_sort", "key": "r"},
+            {"op": "kv_sort", "key": "r", "store": "rout"},
+            {"op": "kv_lrange", "key": "rout"},
+        ]})
+        self.assertEqual(plain["ok"], 3)
+        self.assertEqual(plain["results"][0]["result"],
+                         ["1", "2", "3"])
+        self.assertEqual(plain["results"][1]["result"], 3)
+        self.assertEqual(plain["results"][2]["result"],
+                         ["1", "2", "3"])
+        # Atomic: both forms queue as single native SORTs.
+        self.fake.commands.clear()
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sort", "key": "r", "sort": "desc"},
+            {"op": "kv_sort", "key": "r", "sort": "desc",
+             "store": "rout"},
+        ]})
+        self.assertEqual(atomic["ok"], 2)
+        self.assertEqual(atomic["results"][0]["result"],
+                         ["3", "2", "1"])
+        self.assertEqual(atomic["results"][1]["result"], 3)
+        self.assertEqual(self.fake.commands,
+                         ["MULTI", "SORT", "SORT", "EXEC"])
+        self.assertEqual(tool("kv_lrange", {"key": "rout"}),
+                         ["3", "2", "1"])
+
+    def test_prompts_get_write_safety_sort(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        def audit(plan):
+            return self._call("prompts/get", 1, {
+                "name": "write-safety",
+                "arguments": {"plan": json.dumps(plan)},
+            })["result"]["messages"][0]["content"]["text"]
+
+        tool("kv_rpush", {"key": "nums",
+                          "elements": ["10", "2", "-3"]})
+        # A plain sort is a read, audited as a safe no-write.
+        text = audit([{"op": "kv_sort", "key": "nums"}])
+        self.assertIn("kv_sort 'nums' — read-only: no store", text)
+        # Storing to a missing destination creates a new list.
+        text = audit([{"op": "kv_sort", "key": "nums",
+                       "store": "out"}])
+        self.assertIn(
+            "kv_sort 'out' — creates a new list with no expiry "
+            "holding 3 element(s)", text)
+        # Storing over a never-expiring key is risky; over an
+        # expiring one, caution.
+        tool("kv_set", {"key": "keep", "value": "old"})
+        text = audit([{"op": "kv_sort", "key": "nums",
+                       "store": "keep"}])
+        self.assertIn("would discard the destination 'keep'", text)
+        self.assertIn("risky", text)
+        tool("kv_set", {"key": "soon", "value": "old", "ex": 1000})
+        text = audit([{"op": "kv_sort", "key": "nums",
+                       "store": "soon"}])
+        self.assertIn("replaces the destination 'soon'", text)
+        # A store reproducing the destination list exactly, with
+        # no TTL to clear, is a safe no-op; with a TTL it only
+        # clears the expiry.
+        tool("kv_rpush", {"key": "sorted",
+                          "elements": ["-3", "2", "10"]})
+        text = audit([{"op": "kv_sort", "key": "nums",
+                       "store": "sorted"}])
+        self.assertIn("no-op: the destination already holds", text)
+        tool("kv_expire", {"key": "sorted", "seconds": 1000})
+        text = audit([{"op": "kv_sort", "key": "nums",
+                       "store": "sorted"}])
+        self.assertIn("its expiry", text)
+        self.assertIn("is cleared", text)
+        # Reordering the same elements loses nothing.
+        tool("kv_rpush", {"key": "shuffled",
+                          "elements": ["2", "10", "-3"]})
+        text = audit([{"op": "kv_sort", "key": "nums",
+                       "store": "shuffled"}])
+        self.assertIn("only reorders the 3 element(s)", text)
+        # An empty slice stored over an existing key deletes it;
+        # to a missing destination it is a no-op.
+        text = audit([{"op": "kv_sort", "key": "missing",
+                       "store": "keep"}])
+        self.assertIn("stores nothing and deletes", text)
+        text = audit([{"op": "kv_sort", "key": "missing",
+                       "store": "never"}])
+        self.assertIn("no-op: the result is empty", text)
+        # A store that would fail — wrong type, or non-numeric
+        # elements without alpha — is risky.
+        tool("kv_sadd", {"key": "words", "members": ["banana"]})
+        text = audit([{"op": "kv_sort", "key": "words",
+                       "store": "out"}])
+        self.assertIn("would fail", text)
+        self.assertIn("can't be converted", text)
+        text = audit([{"op": "kv_sort", "key": "keep",
+                       "store": "out"}])
+        self.assertIn("would fail", text)
+        self.assertIn("WRONGTYPE", text)
+        # Sorting a key into itself names the self-store.
+        text = audit([{"op": "kv_sort", "key": "nums",
+                       "store": "nums"}])
+        self.assertIn("only reorders", text)
+        self.assertIn("destination is the source key itself", text)
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -43364,6 +43740,189 @@ class LiveCinderSelectResetTests(unittest.TestCase):
             "op 0: kv_select is a read, not a write", text)
         self.assertIn(
             "op 1: kv_reset is a read, not a write", text)
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderSortTests(unittest.TestCase):
+    """kv_sort against a real cinder instance.
+
+    The fake server above proves the tool wiring; this proves
+    the command itself on cinder 0.127.0: numeric ascending by
+    default with every element required to parse as a double
+    (checked before LIMIT applies), ALPHA bytewise, DESC the
+    exact reverse, LIMIT paging with a clamped negative offset
+    and a negative count meaning all the rest, sets and sorted
+    sets sorting by member, a missing key answering empty,
+    WRONGTYPE on a string, STORE writing the slice as a list
+    (overwriting and clearing the TTL, deleting on an empty
+    slice, the destination allowed to be the source), both
+    forms queueing in an atomic batch, and the write-safety
+    audit's read / create / discard / no-op verdicts. Runs on
+    scratch port 7805 with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7805
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-sort-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_sort(self):
+        self.assertEqual(self._tool("kv_flushdb", {}), "OK")
+        self._tool("kv_rpush", {"key": "s:nums", "elements":
+                                ["10", "2", "-3", "2.5", "2"]})
+        self.assertEqual(self._tool("kv_sort", {"key": "s:nums"}),
+                         ["-3", "2", "2", "2.5", "10"])
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:nums",
+                                   "sort": "desc"}),
+            ["10", "2.5", "2", "2", "-3"])
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:nums", "alpha": True}),
+            ["-3", "10", "2", "2", "2.5"])
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:nums", "offset": 1,
+                                   "count": 2}),
+            ["2", "2"])
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:nums", "offset": -5,
+                                   "count": -1}),
+            ["-3", "2", "2", "2.5", "10"])
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:missing"}), [])
+        # Sets and sorted sets sort by member, not score, and
+        # non-numeric members fail without alpha.
+        self._tool("kv_sadd", {"key": "s:words", "members":
+                               ["banana", "Apple", "cherry"]})
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:words",
+                                   "alpha": True}),
+            ["Apple", "banana", "cherry"])
+        bad = self._call("tools/call", 2, {
+            "name": "kv_sort", "arguments": {"key": "s:words"}})
+        self.assertIn("can't be converted",
+                      bad["error"]["message"])
+        self._tool("kv_zadd", {"key": "s:z", "members":
+                               {"b": 5, "a": 1, "10": 9}})
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:z", "alpha": True}),
+            ["10", "a", "b"])
+        self._tool("kv_set", {"key": "s:str", "value": "x"})
+        bad = self._call("tools/call", 3, {
+            "name": "kv_sort", "arguments": {"key": "s:str"}})
+        self.assertIn("WRONGTYPE", bad["error"]["message"])
+        # STORE writes the slice as a list, overwriting the
+        # destination and clearing its TTL.
+        self._tool("kv_set", {"key": "s:out", "value": "old",
+                              "ex": 1000})
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:nums", "sort": "desc",
+                                   "count": 2, "store": "s:out"}),
+            2)
+        self.assertEqual(self._tool("kv_lrange", {"key": "s:out"}),
+                         ["10", "2.5"])
+        self.assertEqual(self._tool("kv_ttl", {"key": "s:out"}), -1)
+        # An empty slice deletes the destination.
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:missing",
+                                   "store": "s:out"}), 0)
+        self.assertEqual(self._tool("kv_exists", {"key": "s:out"}),
+                         0)
+        # The destination may be the source key itself.
+        self.assertEqual(
+            self._tool("kv_sort", {"key": "s:nums",
+                                   "store": "s:nums"}), 5)
+        self.assertEqual(
+            self._tool("kv_lrange", {"key": "s:nums"}),
+            ["-3", "2", "2", "2.5", "10"])
+        # Plain and atomic batches carry both forms.
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_sort", "key": "s:nums"},
+            {"op": "kv_sort", "key": "s:nums", "store": "s:rout"},
+        ]})
+        self.assertEqual(plain["ok"], 2)
+        self.assertEqual(plain["results"][1]["result"], 5)
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_sort", "key": "s:nums", "sort": "desc"},
+            {"op": "kv_sort", "key": "s:nums", "sort": "desc",
+             "store": "s:rout"},
+        ]})
+        self.assertEqual(atomic["ok"], 2)
+        self.assertEqual(atomic["results"][0]["result"],
+                         ["10", "2.5", "2", "2", "-3"])
+        self.assertEqual(self._tool("kv_lrange", {"key": "s:rout"}),
+                         ["10", "2.5", "2", "2", "-3"])
+        # The write-safety audit: a plain sort is a read, a
+        # storing one is judged by its destination.
+        text = self._call("prompts/get", 4, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps([
+                {"op": "kv_sort", "key": "s:nums"},
+                {"op": "kv_sort", "key": "s:nums",
+                 "store": "s:new"},
+                {"op": "kv_sort", "key": "s:nums",
+                 "store": "s:nums"},
+            ])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("kv_sort 's:nums' — read-only: no store",
+                      text)
+        self.assertIn("creates a new list with no expiry", text)
+        self.assertIn("no-op: the destination already holds", text)
+
 
 
 if __name__ == "__main__":

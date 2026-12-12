@@ -64,7 +64,8 @@ import time
 
 from .resp import RespError
 from .scan import DEFAULT_SCAN_BATCH_SIZE, iter_keys
-from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_XPENDING_ENTRIES,
+from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_SORT_ELEMENTS,
+                    MAX_XPENDING_ENTRIES,
                     _del_exists_keys_args, _flush_mode, _xack_args,
                     _xadd_args,
                     _xautoclaim_args, _xclaim_args, _xdel_args,
@@ -72,7 +73,7 @@ from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_XPENDING_ENTRIES,
                     _xgroup_delconsumer_args,
                     _xgroup_destroy_args, _xgroup_setid_args,
                     _xinfo_groups_result,
-                    _xreadgroup_args, _xtrim_args)
+                    _sort_args, _xreadgroup_args, _xtrim_args)
 
 # Keys per batch when ttl-audit and cleanup-plan scan the keyspace.
 # The prompts process one batch at a time and keep only bounded
@@ -165,6 +166,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_sadd", "kv_srem", "kv_spop", "kv_sdiffstore",
     "kv_sinterstore", "kv_sunionstore", "kv_smove",
     "kv_georadius", "kv_georadiusbymember", "kv_geosearchstore",
+    "kv_sort",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
@@ -4590,6 +4592,127 @@ def _audit_setstore(client, op):
     )
 
 
+def _sort_slice_text(hits, exact):
+    """The slice size of a storing kv_sort for an audit line: the
+    exact count, or "at least 1001 elements" when the probe hit
+    its bound."""
+    if exact:
+        return "%d element(s)" % hits
+    return "at least %d elements" % (MAX_SORT_ELEMENTS + 1)
+
+
+def _audit_sort(client, op):
+    """Audit one kv_sort op: a plain sort writes nothing, so it
+    is safe. A storing sort is probed live — the same SORT
+    without STORE, bounded one past the tool's return cap, gives
+    the slice it would write (cinder checks every element parses
+    as a number before LIMIT applies, so the bounded probe fails
+    exactly when the store would) — and the destination is
+    judged: the slice overwrites it whatever it held and clears
+    its TTL, an empty slice deletes it instead, and the
+    destination may be the source key itself. A store that
+    reproduces the destination list exactly, with no TTL to
+    clear, is a safe no-op — cinder writes nothing then — and
+    one that only reorders the same elements loses nothing but
+    the TTL. Returns (verdict, line)."""
+    key, desc, alpha, offset, count, store = _sort_args(op)
+    if store is None:
+        return "safe", (
+            "kv_sort %r — read-only: no store, nothing is written"
+            % key
+        )
+    bound = MAX_SORT_ELEMENTS + 1
+    if count is not None and 0 <= count < bound:
+        bound = count
+    probe = ["SORT", key, "LIMIT",
+             0 if offset is None else offset, bound,
+             "DESC" if desc else "ASC"]
+    if alpha:
+        probe.append("ALPHA")
+    try:
+        expected = list(client.command(*probe) or [])
+    except RespError as exc:
+        return "risky", (
+            "kv_sort %r — would fail: %s" % (key, exc))
+    exact = len(expected) <= MAX_SORT_ELEMENTS
+    if not expected:
+        return _audit_zstore_empty(client, "kv_sort", store)
+    self_text = ""
+    if store == key:
+        self_text = (" (the destination is the source key itself, "
+                     "so the slice was computed from the pre-store "
+                     "elements)")
+    if client.command("EXISTS", store) == 0:
+        return "caution", (
+            "kv_sort %r — creates a new list with no expiry "
+            "holding %s" % (store, _sort_slice_text(len(expected),
+                                                    exact))
+        )
+    dest_ttl = client.command("TTL", store)
+    if dest_ttl == -2:
+        return "caution", (
+            "kv_sort %r — creates a new list with no expiry "
+            "holding %s" % (store, _sort_slice_text(len(expected),
+                                                    exact))
+        )
+    try:
+        dkind, dsize_value, dsize, _ds = _inspect_key(client, store)
+    except ValueError:
+        return "caution", (
+            "kv_sort %r — creates a new list with no expiry "
+            "holding %s" % (store, _sort_slice_text(len(expected),
+                                                    exact))
+        )
+    if exact and dkind == "list" and dsize_value == len(expected):
+        current = list(client.command("LRANGE", store, 0, -1)
+                       or [])
+        if current == expected:
+            if dest_ttl == -1:
+                return "safe", (
+                    "kv_sort %r — no-op: the destination already "
+                    "holds the same %d element(s) in order%s"
+                    % (store, len(expected), self_text)
+                )
+            return "caution", (
+                "kv_sort %r — stores the same %d element(s) the "
+                "destination already holds, but its expiry "
+                "(currently %s) is cleared%s"
+                % (store, len(expected), _format_ttl(dest_ttl),
+                   self_text)
+            )
+        if sorted(current) == sorted(expected):
+            # The same elements in a new order: nothing is lost,
+            # only the TTL is cleared by the rewrite.
+            if dest_ttl == -1:
+                return "caution", (
+                    "kv_sort %r — only reorders the %d element(s) "
+                    "the destination already holds%s"
+                    % (store, len(expected), self_text)
+                )
+            return "caution", (
+                "kv_sort %r — only reorders the %d element(s) "
+                "the destination already holds, but its expiry "
+                "(currently %s) is cleared%s"
+                % (store, len(expected), _format_ttl(dest_ttl),
+                   self_text)
+            )
+    if dest_ttl == -1:
+        return "risky", (
+            "kv_sort %r — would discard the destination %r, a %s "
+            "of %s that never expires, replacing it with a list "
+            "of %s%s"
+            % (key, store, dkind, dsize,
+               _sort_slice_text(len(expected), exact), self_text)
+        )
+    return "caution", (
+        "kv_sort %r — replaces the destination %r, a %s of %s "
+        "that %s, with a list of %s; its expiry is cleared too%s"
+        % (key, store, dkind, dsize,
+           "expires in %s" % _format_ttl(dest_ttl),
+           _sort_slice_text(len(expected), exact), self_text)
+    )
+
+
 def _geo_audit_coordinate(value, axis, tool):
     """One GEORADIUS centre coordinate in a write plan: a finite
     number in the GEOADD range, not a boolean."""
@@ -5486,6 +5609,11 @@ def _audit_write_op(client, op):
         # it is audited on its own — a plain search with no STORE
         # / STOREDIST is a read, and _audit_georadius says so.
         return _audit_georadius(client, op)
+    if name == "kv_sort":
+        # SORT writes a destination only with STORE, so it is
+        # audited on its own — a plain sort is a read, and
+        # _audit_sort says so.
+        return _audit_sort(client, op)
     if name == "kv_geosearchstore":
         # GEOSEARCHSTORE always stores its hits at a destination,
         # so it is audited on its own too.
