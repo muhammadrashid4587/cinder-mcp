@@ -13,11 +13,12 @@ consumer group's pending entries as JSON; cinder://group/<key>/<group>
 exposes one consumer group at a glance — its XINFO GROUPS summary,
 its consumers from XINFO CONSUMERS, and its pending entries — as JSON.
 
-Cinder has no TYPE command, so the key resource works out the type by
-probing: GET succeeds for strings, otherwise LLEN / SCARD / HLEN /
-ZCARD / XLEN are tried in turn and the first one that does not answer
-WRONGTYPE names the type. A missing key is a not-found error, not an
-empty resource.
+The key resource works out the type by probing — GET succeeds for
+strings, otherwise LLEN / SCARD / HLEN / ZCARD / XLEN are tried in
+turn and the first one that does not answer WRONGTYPE names the
+type — because it needs the value or length anyway, not just the
+type name cinder's TYPE (since 0.98.0) would give. A missing key is
+a not-found error, not an empty resource.
 """
 
 import json

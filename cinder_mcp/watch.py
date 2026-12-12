@@ -9,9 +9,9 @@ every current key is reported as added and the returned checkpoint
 is the one to poll with next.
 
 A fingerprint is the value's SHA-256 for strings, or the SHA-256
-of the container's contents for lists, sets and hashes (cinder has
-no TYPE command, so the type is probed the same way
-`cinder://key/<key>` probes it). A key whose TTL changed but whose
+of the container's contents for lists, sets and hashes (the type
+is probed the same way `cinder://key/<key>` probes it, since the
+fingerprint needs the contents anyway). A key whose TTL changed but whose
 value did not is not reported as changed, and a key that expired
 between the KEYS listing and its fingerprint read is treated as
 gone.

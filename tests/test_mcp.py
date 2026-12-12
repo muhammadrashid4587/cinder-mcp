@@ -1,7 +1,7 @@
 """Tests for cinder-mcp, against a fake RESP server on a socket.
 
 The fake server implements just enough of cinder's surface (PING, SET,
-GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
+GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HRANDFIELD, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
@@ -4736,6 +4736,45 @@ class FakeCinder(threading.Thread):
                         continue
                 count += 1
             return ":%d\r\n" % count
+        elif name == "RANDOMKEY":
+            # RANDOMKEY takes no arguments; it answers the name
+            # of one live key chosen uniformly at random, or nil
+            # when the database is empty — expired keys are not
+            # live and never answer, as in real cinder.
+            if args:
+                return ("-ERR wrong number of arguments for "
+                        "'randomkey' command\r\n")
+            keys = [k for k in list(self.store)
+                    if self._get(k, touch=False) is not None]
+            if not keys:
+                return "$-1\r\n"
+            return self._bulk(random.choice(keys))
+        elif name == "TYPE":
+            # TYPE key answers the value's type as a simple
+            # string: a HyperLogLog reads as "string" and a geo
+            # key (a ZSet here) as "zset", as in real cinder; a
+            # missing or expired key answers "none".
+            if len(args) != 1:
+                return ("-ERR wrong number of arguments for "
+                        "'type' command\r\n")
+            value = self._get(args[0])
+            if value is None:
+                kind = "none"
+            elif isinstance(value, (str, HLL)):
+                kind = "string"
+            elif isinstance(value, list):
+                kind = "list"
+            elif isinstance(value, set):
+                kind = "set"
+            elif isinstance(value, dict):
+                kind = "hash"
+            elif isinstance(value, ZSet):
+                kind = "zset"
+            elif isinstance(value, Stream):
+                kind = "stream"
+            else:
+                kind = "none"
+            return "+%s\r\n" % kind
         elif name == "DBSIZE":
             # Cinder ignores extra arguments; count the live keys,
             # expiring any whose TTL has passed first.
@@ -6365,7 +6404,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
                     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb",
-                    "kv_flushall", "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
+                    "kv_flushall", "kv_randomkey", "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
                     "kv_expire", "kv_pexpire", "kv_expireat",
                     "kv_pexpireat", "kv_persist",
                     "kv_mget", "kv_mset", "kv_getdel", "kv_setnx",
@@ -7491,6 +7530,15 @@ class McpTests(unittest.TestCase):
             self.assertEqual(
                 reply["result"]["content"][0]["text"], kind, key)
 
+        # One native TYPE is sent, nothing else — no probing.
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 99, {
+            "name": "kv_type", "arguments": {"key": "t:hash"},
+        })
+        self.assertEqual(
+            reply["result"]["content"][0]["text"], "hash")
+        self.assertEqual(self.fake.commands, ["TYPE"])
+
     def test_tools_call_type_rejects_bad_arguments(self):
         for i, call in enumerate([
             {"name": "kv_type", "arguments": {}},
@@ -7518,8 +7566,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(summary["results"][1]["result"], "string")
         self.assertEqual(summary["results"][2]["result"], "none")
         self.assertFalse(summary["results"][3]["ok"])
-        # An atomic batch queues all seven probe commands and
-        # combines the seven EXEC replies with the same probe.
+        # An atomic batch queues one native TYPE per kv_type op.
         atomic = self._call("tools/call", 2, {
             "name": "kv_batch",
             "arguments": {"atomic": True, "ops": [
@@ -25285,6 +25332,92 @@ class McpTests(unittest.TestCase):
         })
         self.assertEqual(got["result"]["content"][0]["text"], "null")
 
+    def test_tools_call_randomkey(self):
+        # Empty database: null, and one native RANDOMKEY sent.
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 1, {
+            "name": "kv_randomkey", "arguments": {},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "null")
+        self.assertEqual(self.fake.commands, ["RANDOMKEY"])
+        # One key, whatever it holds: that key, every time.
+        self._call("tools/call", 2, {
+            "name": "kv_hset",
+            "arguments": {"key": "only", "fields": {"f": "v"}},
+        })
+        for msg_id in (3, 4):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_randomkey", "arguments": {},
+            })
+            self.assertEqual(
+                reply["result"]["content"][0]["text"], "only")
+        # Several keys: always one of them, and nothing changes.
+        self._call("tools/call", 5, {
+            "name": "kv_set", "arguments": {"key": "a", "value": "1"},
+        })
+        self._call("tools/call", 6, {
+            "name": "kv_lpush",
+            "arguments": {"key": "l", "elements": ["x"]},
+        })
+        for msg_id in range(7, 27):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_randomkey", "arguments": {},
+            })
+            self.assertIn(reply["result"]["content"][0]["text"],
+                          ("only", "a", "l"))
+        size = self._call("tools/call", 27, {
+            "name": "kv_dbsize", "arguments": {},
+        })
+        self.assertEqual(size["result"]["content"][0]["text"], "3")
+
+    def test_tools_call_randomkey_in_plain_and_atomic_batch(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "a", "value": "1"},
+        })
+        plain = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_randomkey"},
+                {"op": "kv_flushdb"},
+                {"op": "kv_randomkey"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], "a")
+        self.assertIsNone(summary["results"][2]["result"])
+        self._call("tools/call", 3, {
+            "name": "kv_set", "arguments": {"key": "b", "value": "2"},
+        })
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 4, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_randomkey"},
+                {"op": "kv_type", "key": "b"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["results"][0]["result"], "b")
+        self.assertEqual(summary["results"][1]["result"], "string")
+        # Both queued as single native commands in the one
+        # transaction.
+        self.assertEqual(
+            self.fake.commands,
+            ["MULTI", "RANDOMKEY", "TYPE", "EXEC"])
+
+    def test_prompts_get_write_safety_randomkey_is_a_read(self):
+        plan = [{"op": "kv_randomkey"}]
+        text = self._call("prompts/get", 1, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 1 op(s), 0 audited, 1 not audited.", text)
+        self.assertIn(
+            "op 0: kv_randomkey is a read, not a write", text)
+
     def test_tools_call_object_encoding(self):
         self._call("tools/call", 1, {
             "name": "kv_set",
@@ -42825,6 +42958,132 @@ class LiveCinderFlushTests(unittest.TestCase):
             "op 0: kv_flushdb — deletes every key in the "
             "database (1 key), with no undo", text)
         self.assertEqual(self._tool("kv_dbsize", {}), 1)
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderRandomkeyTests(unittest.TestCase):
+    """kv_randomkey (and native kv_type) against a real cinder.
+
+    The fake server above proves the tool wiring; this proves
+    the commands themselves on cinder 0.125.0: RANDOMKEY answers
+    nil on an empty database, the only key when there is one,
+    and always a live key among several whatever type they
+    hold, and it queues inside MULTI/EXEC; TYPE answers each
+    type name directly, "none" for a missing key. Runs on
+    scratch port 7802 with a throwaway data dir under ~/tmp.
+    """
+
+    PORT = 7802
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-randomkey-data")
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+        cls.cinder = subprocess.Popen(
+            [CINDER_BIN, "--port", str(cls.PORT),
+             "--data-dir", cls.DATA_DIR],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", cls.PORT), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("cinder did not start on port %d"
+                               % cls.PORT)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", cls.PORT), timeout=2) as sock:
+                sock.sendall(b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            cls.cinder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.cinder.terminate()
+            cls.cinder.wait(timeout=5)
+        shutil.rmtree(cls.DATA_DIR, ignore_errors=True)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+
+    def _call(self, method, msg_id=1, params=None):
+        return self.server.handle_message(
+            {"jsonrpc": "2.0", "id": msg_id, "method": method,
+             "params": params or {}}
+        )
+
+    def _tool(self, name, arguments, msg_id=1):
+        reply = self._call("tools/call", msg_id, {
+            "name": name, "arguments": arguments})
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_live_randomkey_and_type(self):
+        self.assertEqual(self._tool("kv_flushdb", {}), "OK")
+        self.assertIsNone(self._tool("kv_randomkey", {}))
+        self.assertEqual(
+            self._tool("kv_hset", {"key": "r:h",
+                                   "fields": {"x": "1"}}), 1)
+        self.assertEqual(self._tool("kv_randomkey", {}), "r:h")
+        self.assertEqual(
+            self._tool("kv_set", {"key": "r:a", "value": "1"}), "OK")
+        self.assertEqual(
+            self._tool("kv_lpush", {"key": "r:l",
+                                    "elements": ["x"]}), 1)
+        for _ in range(30):
+            self.assertIn(self._tool("kv_randomkey", {}),
+                          ("r:h", "r:a", "r:l"))
+        self.assertEqual(self._tool("kv_dbsize", {}), 3)
+        # Native TYPE names each type, "none" when missing.
+        self.assertEqual(
+            self._tool("kv_type", {"key": "r:h"}), "hash")
+        self.assertEqual(
+            self._tool("kv_type", {"key": "r:a"}), "string")
+        self.assertEqual(
+            self._tool("kv_type", {"key": "r:l"}), "list")
+        self.assertEqual(
+            self._tool("kv_type", {"key": "r:ghost"}), "none")
+        # Batches carry it, plain and atomic.
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_randomkey"},
+            {"op": "kv_type", "key": "r:h"},
+        ]})
+        self.assertEqual(plain["ok"], 2)
+        self.assertIn(plain["results"][0]["result"],
+                      ("r:h", "r:a", "r:l"))
+        self.assertEqual(plain["results"][1]["result"], "hash")
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_randomkey"},
+            {"op": "kv_dbsize"},
+        ]})
+        self.assertTrue(atomic["atomic"])
+        self.assertEqual(atomic["ok"], 2)
+        self.assertIn(atomic["results"][0]["result"],
+                      ("r:h", "r:a", "r:l"))
+        self.assertEqual(atomic["results"][1]["result"], 3)
+        # The write-safety audit treats it as a read.
+        text = self._call("prompts/get", 2, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(
+                [{"op": "kv_randomkey"}])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn(
+            "op 0: kv_randomkey is a read, not a write", text)
 
 
 if __name__ == "__main__":
