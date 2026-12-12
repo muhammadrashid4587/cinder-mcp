@@ -428,7 +428,37 @@ class FakeCinder(threading.Thread):
         raise ValueError("bad RESP prefix %r" % kind)
 
     def _reply(self, conn, text):
+        # CLIENT REPLY OFF/SKIP (cinder 0.137.0): _handle
+        # decides suppression when the command starts and
+        # sets this thread-local flag; the reply is dropped,
+        # the command still ran.
+        if getattr(self._local, "suppress_reply", False):
+            self._local.suppress_reply = False
+            return
         conn.sendall(text.encode())
+
+    def _park(self, remaining):
+        """Park a blocking command for one poll slice,
+        registered as blocked (flags B) so CLIENT UNBLOCK
+        can end it (cinder 0.137.0). Returns the unblock
+        reply when UNBLOCK landed — as the command's own
+        timeout would answer (nil array, nil bulk for a
+        blocking move), or -UNBLOCKED under ERROR — else
+        None and the caller keeps polling."""
+        state = self._local.client
+        state["blocked"] = True
+        time.sleep(min(0.01, remaining))
+        reason = state.get("unblock_reason")
+        if reason is None:
+            return None
+        state["blocked"] = False
+        state["unblock_reason"] = None
+        if reason == "ERROR":
+            return ("-UNBLOCKED client unblocked via "
+                    "CLIENT UNBLOCK\r\n")
+        if state.get("cmd") in ("blmove", "brpoplpush"):
+            return self._bulk(None)
+        return "*-1\r\n"
 
     def _bulk(self, value):
         if value is None:
@@ -785,6 +815,11 @@ class FakeCinder(threading.Thread):
             "optin": False, "optout": False, "noloop": False,
             "redirect": -1, "caching": None,
             "no_evict": False, "no_touch": False,
+            # CLIENT REPLY / UNBLOCK state (cinder 0.137.0):
+            # reply suppression dropped on RESET/disconnect,
+            # blocked while parked on a blocking command.
+            "reply_off": False, "reply_skip": False,
+            "blocked": False, "unblock_reason": None,
         }
         self._local.client = state
         self._clients[state["id"]] = state
@@ -821,6 +856,28 @@ class FakeCinder(threading.Thread):
                     if state["dead"]:
                         return
                     time.sleep(0.005)
+                # CLIENT REPLY OFF/SKIP (cinder 0.137.0):
+                # suppression is decided when the command
+                # starts. A pending SKIP suppresses this
+                # command's reply (even a REPLY ON) and is
+                # consumed; OFF suppresses everything except
+                # an exact REPLY ON and RESET, which answer
+                # themselves. OFF/SKIP themselves answer
+                # nothing via _dispatch returning "".
+                is_reset = name == "RESET" and len(cmd) == 1
+                is_reply_on = (
+                    name == "CLIENT" and len(cmd) == 3
+                    and str(cmd[1]).upper() == "REPLY"
+                    and str(cmd[2]).upper() == "ON")
+                if is_reset:
+                    self._local.suppress_reply = False
+                elif state["reply_skip"]:
+                    state["reply_skip"] = False
+                    self._local.suppress_reply = True
+                elif state["reply_off"] and not is_reply_on:
+                    self._local.suppress_reply = True
+                else:
+                    self._local.suppress_reply = False
                 self.commands.append(name)
                 state["cmd"] = name.lower()
                 state["last"] = time.time()
@@ -903,6 +960,10 @@ class FakeCinder(threading.Thread):
                         state["caching"] = None
                         state["no_evict"] = False
                         state["no_touch"] = False
+                        # Reply state drops too (0.137.0):
+                        # +RESET answers even from OFF/SKIP.
+                        state["reply_off"] = False
+                        state["reply_skip"] = False
                         self._reply(conn, "+RESET\r\n")
                 elif name == "DISCARD":
                     if not in_multi:
@@ -930,10 +991,20 @@ class FakeCinder(threading.Thread):
                         else:
                             self._local.in_exec = True
                             try:
+                                parts = []
+                                for c in queued:
+                                    # A queued REPLY SKIP is
+                                    # consumed by the next
+                                    # queued command (its
+                                    # element still rides in
+                                    # the array), or, queued
+                                    # last, by the first
+                                    # command after EXEC.
+                                    state["reply_skip"] = False
+                                    parts.append(
+                                        self._dispatch_tracked(c))
                                 out = "*%d\r\n" % len(queued) + "".join(
-                                    self._dispatch_tracked(c)
-                                    for c in queued
-                                )
+                                    parts)
                             finally:
                                 self._local.in_exec = False
                             self._reply(conn, out)
@@ -950,7 +1021,10 @@ class FakeCinder(threading.Thread):
                         queue.append(cmd)
                         self._reply(conn, "+QUEUED\r\n")
                 else:
-                    self._reply(conn, self._dispatch_tracked(cmd))
+                    reply = self._dispatch_tracked(cmd)
+                    state["blocked"] = False
+                    state["unblock_reason"] = None
+                    self._reply(conn, reply)
         finally:
             self._clients.pop(state["id"], None)
             conn.close()
@@ -1014,6 +1088,8 @@ class FakeCinder(threading.Thread):
         r: the fake does not buffer like the epoll loop does."""
         now = time.time()
         flags = ""
+        if state.get("blocked"):
+            flags += "B"
         if state["in_multi"]:
             flags += "x"
         if state.get("no_evict"):
@@ -1022,6 +1098,10 @@ class FakeCinder(threading.Thread):
             flags += "t"
         if state.get("no_touch"):
             flags += "T"
+        if state.get("reply_off"):
+            flags += "r"
+        if state.get("reply_skip"):
+            flags += "s"
         if state.get("redirect", -1) != -1 and \
                 state["redirect"] not in self._clients:
             flags += "R"
@@ -1313,7 +1393,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.136.0")),
+                     ("version", self._bulk("0.137.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -1325,17 +1405,20 @@ class FakeCinder(threading.Thread):
         elif name == "CLIENT":
             # CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|KILL|
             # PAUSE|UNPAUSE|TRACKING|TRACKINGINFO|GETREDIR|
-            # CACHING|NO-EVICT|NO-TOUCH|HELP (cinder 0.133.0,
-            # KILL 0.134.0, PAUSE/UNPAUSE 0.135.0, TRACKING
-            # family 0.136.0): per-connection state,
-            # NOAUTH-gated by _handle like everything but
-            # AUTH / HELLO / QUIT / RESET, queued inside
-            # MULTI by _handle and run here at EXEC. The
-            # tracking state, flags, and errors are modeled;
-            # invalidate-array delivery is not — this bridge
-            # never reads them, and the live test proves the
-            # real delivery. REPLY / UNBLOCK are the
-            # unknown-subcommand error.
+            # CACHING|NO-EVICT|NO-TOUCH|REPLY|UNBLOCK|HELP
+            # (cinder 0.133.0, KILL 0.134.0, PAUSE/UNPAUSE
+            # 0.135.0, TRACKING family 0.136.0, REPLY/UNBLOCK
+            # 0.137.0): per-connection state, NOAUTH-gated by
+            # _handle like everything but AUTH / HELLO /
+            # QUIT / RESET, queued inside MULTI by _handle
+            # and run here at EXEC. The tracking state,
+            # flags, and errors are modeled; invalidate-array
+            # delivery is not — this bridge never reads them,
+            # and the live test proves the real delivery.
+            # REPLY suppression is decided in _handle (OFF /
+            # SKIP answer "" here at top level, OK as an EXEC
+            # element); UNBLOCK ends a parked blocking
+            # command via _park.
             state = self._local.client
             state["cmd"] = "client"
             if not args:
@@ -1408,10 +1491,13 @@ class FakeCinder(threading.Thread):
                     "NO-TOUCH <ON|OFF>",
                     "    Do not touch LRU/idle stamps of "
                     "accessed keys.",
+                    "REPLY <ON|OFF|SKIP>",
+                    "    Control whether the server replies to commands",
+                    "    (OFF and SKIP themselves get no reply).",
+                    "UNBLOCK <client-id> [TIMEOUT|ERROR]",
+                    "    Unblock a client blocked in a blocking command.",
                     "HELP",
                     "    Return this help.",
-                    "REPLY and UNBLOCK are not implemented "
-                    "yet.",
                 ]
                 return "*%d\r\n" % len(help_lines) + "".join(
                     self._bulk(line) for line in help_lines)
@@ -1721,6 +1807,49 @@ class FakeCinder(threading.Thread):
                       else "no_touch"] = \
                     args[1].upper() == "ON"
                 return "+OK\r\n"
+            if sub == "REPLY" and len(args) == 2:
+                mode = args[1].upper()
+                if mode == "ON":
+                    state["reply_off"] = False
+                    return "+OK\r\n"
+                if mode == "OFF":
+                    state["reply_off"] = True
+                    # Top level: no reply, as in Redis; a
+                    # queued OFF answers OK as an EXEC
+                    # element (the array is one reply).
+                    return ("+OK\r\n" if getattr(
+                        self._local, "in_exec", False) else "")
+                if mode == "SKIP":
+                    state["reply_skip"] = True
+                    return ("+OK\r\n" if getattr(
+                        self._local, "in_exec", False) else "")
+                return "-ERR syntax error\r\n"
+            if sub == "UNBLOCK" and len(args) in (2, 3):
+                # The reason is validated before the id, as
+                # in cinder.
+                reason = "TIMEOUT"
+                if len(args) == 3:
+                    if args[2].upper() not in ("TIMEOUT",
+                                               "ERROR"):
+                        return ("-ERR CLIENT UNBLOCK reason "
+                                "should be TIMEOUT or "
+                                "ERROR\r\n")
+                    reason = args[2].upper()
+                try:
+                    client_id = int(args[1])
+                    if str(client_id) != args[1].lstrip("+") \
+                            and args[1].lstrip("+").lstrip("0") \
+                            not in ("", str(client_id)):
+                        raise ValueError
+                except ValueError:
+                    return ("-ERR value is not an integer or "
+                            "out of range\r\n")
+                target = self._clients.get(client_id)
+                if target is None or target["dead"] \
+                        or not target.get("blocked"):
+                    return ":0\r\n"
+                target["unblock_reason"] = reason
+                return ":1\r\n"
             if sub == "LIST":
                 client_type = None
                 ids = []
@@ -2415,7 +2544,9 @@ class FakeCinder(threading.Thread):
                 if remaining <= 0:
                     return "*-1\r\n"
                 parked = True
-                time.sleep(min(0.01, remaining))
+                unblocked = self._park(remaining)
+                if unblocked is not None:
+                    return unblocked
         elif name in ("BLPOP", "BRPOP") and len(args) >= 2:
             # BLPOP/BRPOP key [key ...] timeout: blocking
             # single-element pop, as in real cinder 0.113.0.
@@ -2464,7 +2595,9 @@ class FakeCinder(threading.Thread):
                 if remaining <= 0:
                     return "*-1\r\n"
                 parked = True
-                time.sleep(min(0.01, remaining))
+                unblocked = self._park(remaining)
+                if unblocked is not None:
+                    return unblocked
         elif name == "LINDEX" and len(args) == 2:
             value = self._get(args[0])
             if value is None:
@@ -2775,7 +2908,9 @@ class FakeCinder(threading.Thread):
                 if remaining <= 0:
                     return self._bulk(None)
                 parked = True
-                time.sleep(min(0.01, remaining))
+                unblocked = self._park(remaining)
+                if unblocked is not None:
+                    return unblocked
         elif name in ("RENAME", "RENAMENX") and len(args) == 2:
             if args[0] == args[1]:
                 return ("-ERR source and destination objects are the "
@@ -4984,7 +5119,9 @@ class FakeCinder(threading.Thread):
                 if remaining <= 0:
                     return "*-1\r\n"
                 parked = True
-                time.sleep(min(0.01, remaining))
+                unblocked = self._park(remaining)
+                if unblocked is not None:
+                    return unblocked
         elif name in ("BZPOPMIN", "BZPOPMAX") and len(args) >= 2:
             # BZPOPMIN/BZPOPMAX key [key ...] timeout:
             # blocking single-member pop, as in real cinder
@@ -5037,7 +5174,9 @@ class FakeCinder(threading.Thread):
                 if remaining <= 0:
                     return "*-1\r\n"
                 parked = True
-                time.sleep(min(0.01, remaining))
+                unblocked = self._park(remaining)
+                if unblocked is not None:
+                    return unblocked
         elif name == "ZRANDMEMBER" and len(args) in (1, 2, 3):
             # ZRANDMEMBER key [count [WITHSCORES]]: one random
             # member, or `count` of them — a positive count returns
@@ -7614,10 +7753,13 @@ class _RawResp:
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
 
-    def cmd(self, *args):
+    def send(self, *args):
         payload = ("*%d\r\n" % len(args)) + "".join(
             "$%d\r\n%s\r\n" % (len(str(a).encode()), a) for a in args)
         self.sock.sendall(payload.encode())
+
+    def cmd(self, *args):
+        self.send(*args)
         return self._parse()
 
     def _parse(self):
@@ -7680,6 +7822,7 @@ class McpTests(unittest.TestCase):
                     "kv_client_trackinginfo",
                     "kv_client_getredir", "kv_client_caching",
                     "kv_client_no_evict", "kv_client_no_touch",
+                    "kv_client_reply", "kv_client_unblock",
                     "kv_client_help",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
@@ -26856,7 +26999,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.136.0")
+        self.assertEqual(hello["version"], "0.137.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -27096,8 +27239,11 @@ class McpTests(unittest.TestCase):
         self.assertIn("SETINFO <lib-name|lib-ver> <value>",
                       help_lines)
         self.assertIn("KILL <ip:port>", help_lines)
-        self.assertTrue(any("not implemented yet" in line
-                            for line in help_lines))
+        self.assertIn("REPLY <ON|OFF|SKIP>", help_lines)
+        self.assertIn("UNBLOCK <client-id> [TIMEOUT|ERROR]",
+                      help_lines)
+        self.assertFalse(any("not implemented yet" in line
+                             for line in help_lines))
         # Bad arguments fail as invalid params and send
         # nothing.
         self.fake.commands.clear()
@@ -27547,8 +27693,8 @@ class McpTests(unittest.TestCase):
             self.assertEqual(tool("kv_get", {"key": "pk"}, 16),
                              "v2")
             self.assertGreaterEqual(time.time() - started, 0.3)
-            # HELP lists PAUSE/UNPAUSE now; the honest tail
-            # is REPLY/UNBLOCK (TRACKING landed in 0.136.0).
+            # HELP lists PAUSE/UNPAUSE and TRACKING; the
+            # family completes with REPLY/UNBLOCK (0.137.0).
             help_lines = tool("kv_client_help", {}, 17)
             self.assertIn("PAUSE <timeout> [WRITE|ALL]",
                           help_lines)
@@ -27556,8 +27702,9 @@ class McpTests(unittest.TestCase):
             self.assertTrue(any(
                 line.startswith("TRACKING <ON|OFF>")
                 for line in help_lines))
+            self.assertIn("REPLY <ON|OFF|SKIP>", help_lines)
             self.assertIn(
-                "REPLY and UNBLOCK are not implemented yet.",
+                "UNBLOCK <client-id> [TIMEOUT|ERROR]",
                 help_lines)
             # Bad arguments fail as invalid params, send
             # nothing, and pause nothing.
@@ -27700,13 +27847,13 @@ class McpTests(unittest.TestCase):
         info = tool("kv_client_info", {}, 8)
         self.assertEqual(info["flags"], "N")
         self.assertEqual(info["redir"], -1)
-        # HELP lists the family; the tail is REPLY/UNBLOCK.
+        # HELP lists the whole family, REPLY/UNBLOCK too.
         help_lines = tool("kv_client_help", {}, 9)
         for line in ("TRACKINGINFO", "GETREDIR",
                      "CACHING <YES|NO>", "NO-EVICT <ON|OFF>",
                      "NO-TOUCH <ON|OFF>",
-                     "REPLY and UNBLOCK are not implemented "
-                     "yet."):
+                     "REPLY <ON|OFF|SKIP>",
+                     "UNBLOCK <client-id> [TIMEOUT|ERROR]"):
             self.assertIn(line, help_lines)
         # A redirect target that does not exist is cinder's
         # error, sent as given.
@@ -27904,6 +28051,357 @@ class McpTests(unittest.TestCase):
                       "read, not a write", text)
         self.assertIn("op 9: kv_client_getredir is a read, "
                       "not a write", text)
+
+
+    def test_tools_call_client_reply_unblock(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        def listed(msg_id):
+            return tool("kv_client_list", {}, msg_id)
+
+        def wait_flags(client_id, flag, msg_id):
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                for conn in listed(msg_id):
+                    if conn["id"] == client_id and \
+                            flag in conn["flags"]:
+                        return conn
+                time.sleep(0.02)
+            self.fail("connection %d never showed flag %s"
+                      % (client_id, flag))
+
+        # ON answers OK itself, one native CLIENT. OFF/SKIP
+        # answer nothing in cinder, so the bridge pipelines
+        # a completion marker (REPLY ON, with a sacrificial
+        # PING absorbing the SKIP) and returns its OK
+        # instead of timing out.
+        self.fake.commands.clear()
+        self.assertEqual(
+            tool("kv_client_reply", {"mode": "on"}), "OK")
+        self.assertEqual(self.fake.commands, ["CLIENT"])
+        self.fake.commands.clear()
+        self.assertEqual(
+            tool("kv_client_reply", {"mode": "OFF"}, 2), "OK")
+        self.assertEqual(self.fake.commands,
+                         ["CLIENT", "CLIENT"])
+        self.fake.commands.clear()
+        self.assertEqual(
+            tool("kv_client_reply", {"mode": "Skip"}, 3), "OK")
+        self.assertEqual(self.fake.commands,
+                         ["CLIENT", "PING", "CLIENT"])
+        # HELP lists the completed family, no tail.
+        help_lines = tool("kv_client_help", {}, 4)
+        self.assertIn("REPLY <ON|OFF|SKIP>", help_lines)
+        self.assertIn("UNBLOCK <client-id> [TIMEOUT|ERROR]",
+                      help_lines)
+        self.assertFalse(any("not implemented yet" in line
+                             for line in help_lines))
+        # UNBLOCK of nobody blocked answers 0: unknown,
+        # 0, and negative ids alike, as in cinder.
+        self.assertEqual(
+            tool("kv_client_unblock", {"id": 999999}, 5), 0)
+        self.assertEqual(
+            tool("kv_client_unblock", {"id": 0}, 6), 0)
+        self.assertEqual(
+            tool("kv_client_unblock",
+                 {"id": -1, "reason": "ERROR"}, 7), 0)
+        # Raw suppression on a held-open connection: OFF
+        # silences the SET (which still lands) until ON
+        # answers; flags carry r while off, s while a SKIP
+        # is pending; RESET answers itself from OFF.
+        raw = _RawResp(self.fake.port)
+        try:
+            raw_id = raw.cmd("CLIENT", "ID")
+            raw.send("CLIENT", "REPLY", "OFF")
+            conn = wait_flags(raw_id, "r", 8)
+            self.assertEqual(conn["cmd"], "client")
+            raw.send("SET", "reply-k", "landed")
+            raw.send("CLIENT", "REPLY", "ON")
+            self.assertEqual(raw._parse(), "OK")
+            self.assertEqual(raw.cmd("GET", "reply-k"),
+                             "landed")
+            raw.send("CLIENT", "REPLY", "SKIP")
+            wait_flags(raw_id, "s", 9)
+            raw.send("PING")
+            raw.send("PING")
+            self.assertEqual(raw._parse(), "PONG")
+            raw.send("CLIENT", "REPLY", "OFF")
+            wait_flags(raw_id, "r", 10)
+            raw.send("RESET")
+            self.assertEqual(raw._parse(), "RESET")
+            self.assertEqual(raw.cmd("PING"), "PONG")
+        finally:
+            raw.close()
+        # UNBLOCK ends a parked BLPOP as its timeout would
+        # (nil), then as -UNBLOCKED under ERROR; a second
+        # unblock of the same id answers 0.
+        for msg_id, reason, expected in (
+                (11, None, None),
+                (14, "error",
+                 ("ERR", "UNBLOCKED client unblocked via "
+                         "CLIENT UNBLOCK"))):
+            raw = _RawResp(self.fake.port)
+            try:
+                raw_id = raw.cmd("CLIENT", "ID")
+                outcome = []
+                thread = threading.Thread(
+                    target=lambda: outcome.append(
+                        raw.cmd("BLPOP", "reply-none", "5")),
+                    daemon=True)
+                thread.start()
+                conn = wait_flags(raw_id, "B", msg_id)
+                self.assertEqual(conn["cmd"], "blpop")
+                arguments = {"id": raw_id}
+                if reason is not None:
+                    arguments["reason"] = reason
+                self.assertEqual(
+                    tool("kv_client_unblock", arguments,
+                         msg_id + 1), 1)
+                thread.join(5)
+                self.assertEqual(outcome, [expected])
+                self.assertEqual(
+                    tool("kv_client_unblock",
+                         {"id": raw_id}, msg_id + 2), 0)
+            finally:
+                raw.close()
+        # Bad arguments fail as invalid params, send nothing.
+        self.fake.commands.clear()
+        for msg_id, (name, arguments) in enumerate((
+                ("kv_client_reply", {}),
+                ("kv_client_reply", {"mode": "bogus"}),
+                ("kv_client_reply", {"mode": 1}),
+                ("kv_client_reply", {"mode": True}),
+                ("kv_client_unblock", {}),
+                ("kv_client_unblock", {"id": "1"}),
+                ("kv_client_unblock", {"id": True}),
+                ("kv_client_unblock", {"id": 1.5}),
+                ("kv_client_unblock",
+                 {"id": 9223372036854775808}),
+                ("kv_client_unblock",
+                 {"id": 1, "reason": "bogus"}),
+                ("kv_client_unblock",
+                 {"id": 1, "reason": 1}),
+        ), start=17):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             (name, arguments))
+        self.assertEqual(self.fake.commands, [])
+
+    def test_tools_call_client_reply_unblock_protected(self):
+        # CLIENT REPLY/UNBLOCK are NOAUTH-gated like the
+        # rest of the family — OFF/SKIP included, since the
+        # command never runs and nothing is suppressed, so
+        # the refusal is answered, not swallowed by the
+        # marker pipeline. A credentialed client works.
+        self.fake.requirepass = "s3cret"
+        for msg_id, name, arguments in (
+                (1, "kv_client_reply", {"mode": "on"}),
+                (2, "kv_client_reply", {"mode": "off"}),
+                (3, "kv_client_reply", {"mode": "skip"}),
+                (4, "kv_client_unblock", {"id": 999999})):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertIn("NOAUTH", reply["error"]["message"],
+                          (name, arguments))
+        authed = MCPServer(RespClient(
+            "127.0.0.1", self.fake.port, password="s3cret"))
+        for msg_id, name, arguments, expected in (
+                (5, "kv_client_reply", {"mode": "off"}, "OK"),
+                (6, "kv_client_reply", {"mode": "skip"}, "OK"),
+                (7, "kv_client_unblock", {"id": 999999}, 0)):
+            reply = authed.handle_message({
+                "jsonrpc": "2.0", "id": msg_id,
+                "method": "tools/call",
+                "params": {"name": name,
+                           "arguments": arguments}})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                value = json.loads(text)
+            except ValueError:
+                value = text
+            self.assertEqual(value, expected)
+
+    def test_tools_call_client_reply_unblock_in_batches(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Plain batch: each op its own connection, so the
+        # OFF/SKIP state dies with its op and the ops after
+        # it answer normally.
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_client_reply", "mode": "off"},
+            {"op": "kv_set", "key": "reply-batch", "value": "v1"},
+            {"op": "kv_client_reply", "mode": "skip"},
+            {"op": "kv_get", "key": "reply-batch"},
+            {"op": "kv_client_unblock", "id": 999999},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        self.assertEqual(
+            [r["result"] for r in plain["results"]],
+            ["OK", "OK", "OK", "v1", 0])
+        # Atomic batch: queued REPLYs answer OK as EXEC
+        # elements and the array is never swallowed — OFF
+        # then ON, SKIP consumed by the next queued op,
+        # INFO flags back to N.
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_client_reply", "mode": "off"},
+            {"op": "kv_set", "key": "reply-batch",
+             "value": "v2"},
+            {"op": "kv_client_reply", "mode": "on"},
+            {"op": "kv_client_reply", "mode": "skip"},
+            {"op": "kv_get", "key": "reply-batch"},
+            {"op": "kv_client_info"},
+            {"op": "kv_client_unblock", "id": 999999},
+        ]}, 2)
+        self.assertEqual(atomic["ok"], 7)
+        results = [r["result"] for r in atomic["results"]]
+        self.assertEqual(results[:5],
+                         ["OK", "OK", "OK", "OK", "v2"])
+        # INFO inside EXEC still shows the transaction (x);
+        # no r/s reply state rides along.
+        self.assertNotIn("r", results[5]["flags"])
+        self.assertNotIn("s", results[5]["flags"])
+        self.assertEqual(results[6], 0)
+        # OFF queued last: the EXEC array still answers
+        # (suppression is decided when EXEC starts) and
+        # the SET before it lands.
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_set", "key": "reply-batch",
+             "value": "v3"},
+            {"op": "kv_client_reply", "mode": "off"},
+        ]}, 3)
+        self.assertEqual(atomic["ok"], 2)
+        self.assertEqual(
+            tool("kv_get", {"key": "reply-batch"}, 4), "v3")
+        # An atomic UNBLOCK ends a parked raw BLPOP.
+        raw = _RawResp(self.fake.port)
+        try:
+            raw_id = raw.cmd("CLIENT", "ID")
+            outcome = []
+            thread = threading.Thread(
+                target=lambda: outcome.append(
+                    raw.cmd("BLPOP", "reply-none", "5")),
+                daemon=True)
+            thread.start()
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                listed = tool("kv_client_list", {}, 5)
+                if any(c["id"] == raw_id
+                       and "B" in c["flags"]
+                       for c in listed):
+                    break
+                time.sleep(0.02)
+            atomic = tool("kv_batch", {"atomic": True, "ops": [
+                {"op": "kv_client_unblock", "id": raw_id,
+                 "reason": "timeout"},
+            ]}, 6)
+            self.assertEqual(atomic["results"][0]["result"], 1)
+            thread.join(5)
+            self.assertEqual(outcome, [None])
+        finally:
+            raw.close()
+        # A bad mode in an atomic batch fails the whole
+        # call before anything runs.
+        reply = self._call("tools/call", 7, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "reply-batch",
+                 "value": "never"},
+                {"op": "kv_client_reply", "mode": "bogus"},
+            ]}})
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(
+            tool("kv_get", {"key": "reply-batch"}, 8), "v3")
+
+    def test_prompts_get_write_safety_client_reply_unblock(self):
+        raw = _RawResp(self.fake.port)
+        try:
+            raw_id = raw.cmd("CLIENT", "ID")
+            outcome = []
+            thread = threading.Thread(
+                target=lambda: outcome.append(
+                    raw.cmd("BLPOP", "reply-none", "5")),
+                daemon=True)
+            thread.start()
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                reply = self._call("tools/call", 1, {
+                    "name": "kv_client_list", "arguments": {}})
+                listed = json.loads(
+                    reply["result"]["content"][0]["text"])
+                if any(c["id"] == raw_id
+                       and "B" in c["flags"]
+                       for c in listed):
+                    break
+                time.sleep(0.02)
+            plan = [
+                {"op": "kv_client_reply", "mode": "on"},
+                {"op": "kv_client_reply", "mode": "off"},
+                {"op": "kv_client_reply", "mode": "skip"},
+                {"op": "kv_client_reply", "mode": "bogus"},
+                {"op": "kv_client_unblock", "id": 999999},
+                {"op": "kv_client_unblock", "id": raw_id},
+                {"op": "kv_client_unblock", "id": raw_id,
+                 "reason": "error"},
+                {"op": "kv_client_unblock", "id": "x"},
+            ]
+            text = self._call("prompts/get", 2, {
+                "name": "write-safety",
+                "arguments": {"plan": json.dumps(plan)},
+            })["result"]["messages"][0]["content"]["text"]
+            # The audit never sent the UNBLOCK it judged:
+            # the raw client is still parked until released
+            # here.
+            self.assertTrue(thread.is_alive())
+            reply = self._call("tools/call", 3, {
+                "name": "kv_client_unblock",
+                "arguments": {"id": raw_id}})
+            self.assertEqual(
+                json.loads(
+                    reply["result"]["content"][0]["text"]), 1)
+            thread.join(5)
+            self.assertEqual(outcome, [None])
+        finally:
+            raw.close()
+        self.assertIn("Plan: 8 op(s), 8 audited, "
+                      "0 not audited.", text)
+        self.assertIn("op 0: kv_client_reply mode on — "
+                      "answers", text)
+        self.assertIn("op 1: kv_client_reply mode off — "
+                      "suppresses replies on the caller's "
+                      "own connection only", text)
+        self.assertIn("op 2: kv_client_reply mode skip — "
+                      "suppresses", text)
+        self.assertIn("op 3: kv_client_reply — would fail",
+                      text)
+        self.assertIn("op 4: kv_client_unblock id 999999 — "
+                      "no-op", text)
+        self.assertIn("op 5: kv_client_unblock id %d — "
+                      "connection %d is parked"
+                      % (raw_id, raw_id), text)
+        self.assertIn("op 6: kv_client_unblock id %d, "
+                      "reason error — connection %d is "
+                      "parked" % (raw_id, raw_id), text)
+        self.assertIn("-UNBLOCKED", text)
+        self.assertIn("op 7: kv_client_unblock — would "
+                      "fail", text)
 
 
     def test_tools_call_sort(self):
@@ -47316,13 +47814,14 @@ class LiveCinderAuthHelloTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderClientTests(unittest.TestCase):
-    """The kv_client_* family against real cinder 0.136.0
+    """The kv_client_* family against real cinder 0.137.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
     the commands themselves: CLIENT ID/INFO/LIST/SETNAME/
     GETNAME/SETINFO/KILL/PAUSE/UNPAUSE/TRACKING/TRACKINGINFO/
-    GETREDIR/CACHING/NO-EVICT/NO-TOUCH/HELP, HELLO SETNAME
+    GETREDIR/CACHING/NO-EVICT/NO-TOUCH/REPLY/UNBLOCK/HELP,
+    HELLO SETNAME
     landing where
     GETNAME reads it, the TYPE/ID filters, label validation,
     labels living only as long as their connection (so they
@@ -47494,8 +47993,11 @@ class LiveCinderClientTests(unittest.TestCase):
         help_lines = self._tool(
             self.server, "kv_client_help", {}, 11)
         self.assertIn("KILL <ip:port>", help_lines)
-        self.assertTrue(any("not implemented yet" in line
-                            for line in help_lines))
+        self.assertIn("REPLY <ON|OFF|SKIP>", help_lines)
+        self.assertIn("UNBLOCK <client-id> [TIMEOUT|ERROR]",
+                      help_lines)
+        self.assertFalse(any("not implemented yet" in line
+                             for line in help_lines))
 
     def test_client_kill(self):
         # Nothing matching kills 0.
@@ -47747,8 +48249,9 @@ class LiveCinderClientTests(unittest.TestCase):
                 self.server, "kv_client_help", {}, 7)
             self.assertIn("TRACKINGINFO", help_lines)
             self.assertIn("NO-TOUCH <ON|OFF>", help_lines)
+            self.assertIn("REPLY <ON|OFF|SKIP>", help_lines)
             self.assertIn(
-                "REPLY and UNBLOCK are not implemented yet.",
+                "UNBLOCK <client-id> [TIMEOUT|ERROR]",
                 help_lines)
         finally:
             raw.close()
@@ -47772,6 +48275,145 @@ class LiveCinderClientTests(unittest.TestCase):
             "key": "live-track", "subcommand": "idletime"}, 11)
         self.assertEqual(idle, 0)
 
+
+    def test_client_reply_unblock(self):
+        # Standalone OFF/SKIP answer OK via the bridge's
+        # completion marker instead of timing out; UNBLOCK
+        # of nobody blocked answers 0.
+        for msg_id, mode in enumerate(
+                ("on", "off", "skip"), start=1):
+            self.assertEqual(
+                self._tool(self.server, "kv_client_reply",
+                           {"mode": mode}, msg_id), "OK")
+        self.assertEqual(
+            self._tool(self.server, "kv_client_unblock",
+                       {"id": 999999}, 4), 0)
+        self.assertEqual(
+            self._tool(self.server, "kv_client_unblock",
+                       {"id": 0}, 5), 0)
+        self.assertEqual(
+            self._tool(self.server, "kv_client_unblock",
+                       {"id": -1, "reason": "error"}, 6), 0)
+        help_lines = self._tool(
+            self.server, "kv_client_help", {}, 7)
+        self.assertIn("REPLY <ON|OFF|SKIP>", help_lines)
+        self.assertIn("UNBLOCK <client-id> [TIMEOUT|ERROR]",
+                      help_lines)
+        self.assertFalse(any("not implemented yet" in line
+                             for line in help_lines))
+
+        def wait_flags(raw_id, flag, msg_id):
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                listed = self._tool(
+                    self.server, "kv_client_list", {}, msg_id)
+                for conn in listed:
+                    if conn["id"] == raw_id and \
+                            flag in conn["flags"]:
+                        return conn
+                time.sleep(0.02)
+            self.fail("connection %d never showed flag %s"
+                      % (raw_id, flag))
+
+        # Raw suppression: OFF silences the SET (which still
+        # lands) until ON answers; r/s flags while pending;
+        # RESET answers itself from OFF.
+        raw = _RawResp(self.PORT)
+        try:
+            raw_id = raw.cmd("CLIENT", "ID")
+            raw.send("CLIENT", "REPLY", "OFF")
+            wait_flags(raw_id, "r", 8)
+            raw.send("SET", "live-reply", "landed")
+            raw.send("CLIENT", "REPLY", "ON")
+            self.assertEqual(raw._parse(), "OK")
+            self.assertEqual(raw.cmd("GET", "live-reply"),
+                             "landed")
+            raw.send("CLIENT", "REPLY", "SKIP")
+            wait_flags(raw_id, "s", 9)
+            raw.send("PING")
+            raw.send("PING")
+            self.assertEqual(raw._parse(), "PONG")
+            raw.send("CLIENT", "REPLY", "OFF")
+            wait_flags(raw_id, "r", 10)
+            raw.send("RESET")
+            self.assertEqual(raw._parse(), "RESET")
+            self.assertEqual(raw.cmd("PING"), "PONG")
+        finally:
+            raw.close()
+        # UNBLOCK ends a parked BLPOP (timeout 0 parks
+        # forever in real cinder) as its timeout would,
+        # then as -UNBLOCKED under ERROR; commands
+        # pipelined behind the block run after it.
+        for msg_id, reason, expected in (
+                (11, None, None),
+                (14, "error",
+                 ("ERR", "UNBLOCKED client unblocked via "
+                         "CLIENT UNBLOCK"))):
+            raw = _RawResp(self.PORT)
+            try:
+                raw_id = raw.cmd("CLIENT", "ID")
+                outcome = []
+                thread = threading.Thread(
+                    target=lambda: outcome.append(
+                        raw.cmd("BLPOP", "live-none", "0")),
+                    daemon=True)
+                thread.start()
+                conn = wait_flags(raw_id, "B", msg_id)
+                self.assertEqual(conn["cmd"], "blpop")
+                arguments = {"id": raw_id}
+                if reason is not None:
+                    arguments["reason"] = reason
+                self.assertEqual(
+                    self._tool(self.server,
+                               "kv_client_unblock",
+                               arguments, msg_id + 1), 1)
+                thread.join(5)
+                self.assertEqual(outcome, [expected])
+                self.assertEqual(
+                    self._tool(self.server,
+                               "kv_client_unblock",
+                               {"id": raw_id}, msg_id + 2), 0)
+            finally:
+                raw.close()
+        raw = _RawResp(self.PORT)
+        try:
+            raw_id = raw.cmd("CLIENT", "ID")
+            raw.send("BLPOP", "live-none", "0")
+            raw.send("PING")
+            wait_flags(raw_id, "B", 17)
+            self.assertEqual(
+                self._tool(self.server, "kv_client_unblock",
+                           {"id": raw_id}, 18), 1)
+            self.assertIsNone(raw._parse())
+            self.assertEqual(raw._parse(), "PONG")
+        finally:
+            raw.close()
+        # Atomic: queued REPLYs answer OK as EXEC elements,
+        # the array is never swallowed, OFF last included.
+        atomic = self._tool(self.server, "kv_batch", {
+            "atomic": True, "ops": [
+                {"op": "kv_client_reply", "mode": "off"},
+                {"op": "kv_set", "key": "live-reply",
+                 "value": "v2"},
+                {"op": "kv_client_reply", "mode": "on"},
+                {"op": "kv_client_reply", "mode": "skip"},
+                {"op": "kv_get", "key": "live-reply"},
+                {"op": "kv_client_unblock", "id": 999999},
+            ]}, 19)
+        self.assertEqual(atomic["ok"], 6)
+        self.assertEqual(
+            [r["result"] for r in atomic["results"]],
+            ["OK", "OK", "OK", "OK", "v2", 0])
+        atomic = self._tool(self.server, "kv_batch", {
+            "atomic": True, "ops": [
+                {"op": "kv_set", "key": "live-reply",
+                 "value": "v3"},
+                {"op": "kv_client_reply", "mode": "off"},
+            ]}, 20)
+        self.assertEqual(atomic["ok"], 2)
+        self.assertEqual(
+            self._tool(self.server, "kv_get",
+                       {"key": "live-reply"}, 21), "v3")
 
     def test_protected_server(self):
         reply = self._call(
@@ -47810,6 +48452,22 @@ class LiveCinderClientTests(unittest.TestCase):
             self.authed, "kv_client_trackinginfo", {}, 16),
             {"flags": ["off"], "redirect": -1,
              "prefixes": []})
+        for msg_id, name, arguments in (
+                (17, "kv_client_reply", {"mode": "off"}),
+                (18, "kv_client_reply", {"mode": "skip"}),
+                (19, "kv_client_unblock", {"id": 999999})):
+            reply = self._call(
+                self.protected_server, name, arguments, msg_id)
+            self.assertIn("NOAUTH", reply["error"]["message"])
+        self.assertEqual(self._tool(
+            self.authed, "kv_client_reply",
+            {"mode": "off"}, 20), "OK")
+        self.assertEqual(self._tool(
+            self.authed, "kv_client_reply",
+            {"mode": "skip"}, 21), "OK")
+        self.assertEqual(self._tool(
+            self.authed, "kv_client_unblock",
+            {"id": 999999}, 22), 0)
 
 
 

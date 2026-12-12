@@ -83,6 +83,44 @@ class RespClient:
         finally:
             sock.close()
 
+    def command_marker(self, commands):
+        """Pipeline several commands on one fresh connection and
+        read exactly one reply: the last command's.
+
+        For CLIENT REPLY OFF / SKIP (cinder 0.137.0), which by
+        design answer nothing themselves — OFF suppresses every
+        later reply until REPLY ON, SKIP suppresses exactly the
+        next command's — so a plain command() would wait out the
+        socket timeout and report failure for a command cinder
+        accepted. The caller appends a marker whose reply is the
+        one expected back (REPLY ON, with a sacrificial PING
+        ahead of it to absorb a SKIP), so acceptance is verified
+        by a real reply instead of assumed, and a refusal that is
+        answered — NOAUTH on a --requirepass server, where the
+        command never runs and nothing is suppressed — raises
+        RespError as usual. The connection closes when this
+        returns, so any reply state set on it dies with the call,
+        like every other per-connection state on this bridge."""
+        try:
+            sock = socket.create_connection(
+                (self.host, self.port), timeout=self.timeout
+            )
+        except OSError as exc:
+            raise ConnectionError(
+                "cinder is not reachable at %s:%d (%s)"
+                % (self.host, self.port, exc)
+            ) from exc
+        try:
+            reader = sock.makefile("rb")
+            self._authenticate(sock, reader)
+            sock.sendall(b"".join(
+                encode_command(*argv) for argv in commands))
+            return self._read_reply(reader)
+        except OSError as exc:
+            raise ConnectionError("connection to cinder broke: %s" % exc) from exc
+        finally:
+            sock.close()
+
     def transaction(self, commands, watch=None):
         """Run several commands as one MULTI/EXEC transaction on a
         single connection and return the EXEC array, one reply per

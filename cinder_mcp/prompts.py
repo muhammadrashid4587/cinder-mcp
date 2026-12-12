@@ -68,7 +68,8 @@ from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_SORT_ELEMENTS,
                     MAX_XPENDING_ENTRIES,
                     _client_enabled_args, _client_kill_args,
                     _client_list_result, _client_pause_args,
-                    _client_tracking_args,
+                    _client_reply_args, _client_tracking_args,
+                    _client_unblock_args,
                     _del_exists_keys_args, _flush_mode, _xack_args,
                     _xadd_args,
                     _xautoclaim_args, _xclaim_args, _xdel_args,
@@ -174,6 +175,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_client_pause", "kv_client_unpause",
     "kv_client_tracking", "kv_client_caching",
     "kv_client_no_evict", "kv_client_no_touch",
+    "kv_client_reply", "kv_client_unblock",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
@@ -5917,6 +5919,102 @@ def _audit_client_no_touch(client, op):
            "stop moving" if enabled else "move again"))
 
 
+def _audit_client_reply(client, op):
+    """Audit one kv_client_reply op: reply suppression is
+    per-connection state on the caller's own connection, so
+    it silences nobody else and no key changes. On this
+    bridge it cannot even silence the caller for long: a
+    standalone or plain-batch off/skip is verified with a
+    pipelined REPLY ON marker and dies with the short-lived
+    connection, and inside an atomic batch each queued
+    REPLY answers OK as an EXEC element, so the batch's
+    results are never swallowed. Safe in every mode; bad
+    arguments would fail and change nothing, reported risky
+    would-fail. The one caveat the line states: run raw on a
+    lasting connection outside this bridge, OFF would
+    suppress that connection's replies (errors too) until
+    ON — the plan being audited is kv_batch-shaped, so that
+    is not what runs."""
+    try:
+        mode = _client_reply_args(op)
+    except ValueError as exc:
+        return "risky", (
+            "kv_client_reply — would fail: %s (changes "
+            "nothing)" % exc)
+    if mode == "ON":
+        return "safe", (
+            "kv_client_reply mode on — answers every command "
+            "on the caller's own connection again; nothing "
+            "else changes")
+    return "safe", (
+        "kv_client_reply mode %s — suppresses replies on "
+        "the caller's own connection only (%s); on this "
+        "bridge the state dies with the short-lived "
+        "connection (standalone it is verified with a REPLY "
+        "ON marker, in an atomic batch it answers OK as an "
+        "EXEC element), and no key or other connection is "
+        "touched"
+        % (mode.lower(),
+           "everything until REPLY ON" if mode == "OFF"
+           else "exactly the next command's reply"))
+
+
+def _audit_client_unblock(client, op):
+    """Audit one kv_client_unblock op: it ends another
+    connection's blocking command early, so the live
+    connection list is probed (the audit never sends the
+    UNBLOCK it judges): a target currently parked (flags
+    carry B) is caution — it answers as its own timeout
+    would, or -UNBLOCKED with reason error, and commands
+    pipelined behind its block then run, but nothing it
+    waited for is consumed and no key changes; an id
+    naming no blocked client right now is a safe no-op
+    (cinder answers 0). Bad arguments would fail and
+    unblock nothing, reported risky would-fail. The probe
+    is a snapshot: a client can park or finish between the
+    audit and the run."""
+    try:
+        client_id, reason = _client_unblock_args(op)
+    except ValueError as exc:
+        return "risky", (
+            "kv_client_unblock — would fail: %s (unblocks "
+            "nothing)" % exc)
+    label = "id %d" % client_id
+    if reason is not None:
+        label += ", reason %s" % reason.lower()
+    try:
+        connections = _client_list_result(
+            client.command("CLIENT", "LIST"))
+    except ValueError:
+        return "caution", (
+            "kv_client_unblock %s — more than 1000 "
+            "connections are open, too many to audit one by "
+            "one; if connection %d is parked on a blocking "
+            "command it ends early, answering %s, with "
+            "commands pipelined behind it then running"
+            % (label, client_id,
+               "-UNBLOCKED" if reason == "ERROR"
+               else "as its own timeout would"))
+    target = next(
+        (conn for conn in connections
+         if conn.get("id") == client_id), None)
+    if target is None or "B" not in (target.get("flags")
+                                     or ""):
+        return "safe", (
+            "kv_client_unblock %s — no-op, no blocked "
+            "client with that id right now (cinder answers "
+            "0)" % label)
+    return "caution", (
+        "kv_client_unblock %s — connection %d is parked "
+        "on a blocking command (cmd %s); it ends early, "
+        "answering %s, and commands pipelined behind its "
+        "block then run in order; nothing it waited for "
+        "is consumed and no key changes"
+        % (label, client_id, target.get("cmd") or "?",
+           "-UNBLOCKED" if reason == "ERROR"
+           else "as its own timeout would"))
+
+
 def _audit_write_op(client, op):
     """Audit one write op from a write plan against the live
     keyspace. Returns (verdict, line) where verdict is "safe",
@@ -6089,6 +6187,14 @@ def _audit_write_op(client, op):
         return _audit_client_no_evict(client, op)
     if name == "kv_client_no_touch":
         return _audit_client_no_touch(client, op)
+    if name == "kv_client_reply":
+        # CLIENT REPLY has no key either — per-connection
+        # reply suppression on the caller's own connection.
+        return _audit_client_reply(client, op)
+    if name == "kv_client_unblock":
+        # CLIENT UNBLOCK ends another connection's blocking
+        # command, audited against the live connection list.
+        return _audit_client_unblock(client, op)
     if name == "kv_mset":
         # MSET writes several keys at once and has no single key.
         return _audit_mset(client, op)

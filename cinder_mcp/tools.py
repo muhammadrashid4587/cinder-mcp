@@ -141,7 +141,7 @@ TOOLS = [
     },
     {
         "name": "kv_reset",
-        "description": "Reset the connection's state: RESET (cinder 0.126.0). Takes no arguments and returns \"RESET\". In cinder it clears the connection's WATCH set, discards any open MULTI, and drops client tracking and the NO-EVICT/NO-TOUCH flags (cinder 0.136.0) at once — it is not queued inside a transaction, it ends it. Honest limit: this bridge opens a short-lived connection per call, so there is no connection state here to clear and kv_reset touches neither the keyspace nor any other connection; it verifies the command and returns cinder's real reply. Batchable in a plain kv_batch, but not in an atomic one: a RESET inside MULTI would discard the transaction, so an atomic batch containing kv_reset fails before anything runs.",
+        "description": "Reset the connection's state: RESET (cinder 0.126.0). Takes no arguments and returns \"RESET\". In cinder it clears the connection's WATCH set, discards any open MULTI, and drops client tracking, the NO-EVICT/NO-TOUCH flags (cinder 0.136.0), and the CLIENT REPLY OFF/SKIP state (cinder 0.137.0, replies come back on and +RESET itself is answered even from reply-off) at once — it is not queued inside a transaction, it ends it. Honest limit: this bridge opens a short-lived connection per call, so there is no connection state here to clear and kv_reset touches neither the keyspace nor any other connection; it verifies the command and returns cinder's real reply. Batchable in a plain kv_batch, but not in an atomic one: a RESET inside MULTI would discard the transaction, so an atomic batch containing kv_reset fails before anything runs.",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -182,7 +182,7 @@ TOOLS = [
     },
     {
         "name": "kv_client_info",
-        "description": "Information about this connection: CLIENT INFO (cinder 0.133.0). Takes no arguments and returns cinder's space-separated key=value line parsed into an object: `id`, `addr`, `laddr`, `fd`, `name`, `age` and `idle` (seconds), `flags` (M primary link, S replica, B blocked, x in MULTI, d watched key changed, e NO-EVICT, t tracking, T NO-TOUCH, R tracking redirect target gone, N none), `db` (always 0), `multi` (queue length, -1 outside MULTI), `qbuf`, `obl`, `events`, `cmd` (last command), `user` (always default), `resp` (always 2), `lib-name`, `lib-ver` and `redir` (the tracking redirect target, -1 when none; cinder 0.136.0). Only fields cinder really tracks are present — no argv-mem, tot-mem, or pub/sub counters are invented. Honest limit: the connection described is this call's own short-lived one; use kv_client_list to see the other connections, and an atomic kv_batch to label this connection (kv_client_setname / kv_client_setinfo) and read the labels back in one transaction. Batchable, plain and atomic",
+        "description": "Information about this connection: CLIENT INFO (cinder 0.133.0). Takes no arguments and returns cinder's space-separated key=value line parsed into an object: `id`, `addr`, `laddr`, `fd`, `name`, `age` and `idle` (seconds), `flags` (M primary link, S replica, B blocked, x in MULTI, d watched key changed, e NO-EVICT, t tracking, T NO-TOUCH, r REPLY OFF, s REPLY SKIP pending, R tracking redirect target gone, N none; r/s cinder 0.137.0), `db` (always 0), `multi` (queue length, -1 outside MULTI), `qbuf`, `obl`, `events`, `cmd` (last command), `user` (always default), `resp` (always 2), `lib-name`, `lib-ver` and `redir` (the tracking redirect target, -1 when none; cinder 0.136.0). Only fields cinder really tracks are present — no argv-mem, tot-mem, or pub/sub counters are invented. Honest limit: the connection described is this call's own short-lived one; use kv_client_list to see the other connections, and an atomic kv_batch to label this connection (kv_client_setname / kv_client_setinfo) and read the labels back in one transaction. Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -328,8 +328,29 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_client_reply",
+        "description": "Control whether cinder answers this connection: CLIENT REPLY ON|OFF|SKIP (cinder 0.137.0). Takes a required `mode` (\"on\", \"off\", or \"skip\", any case) and returns OK. In cinder, ON (the default) answers every command and answers OK itself, OFF answers nothing — not its own OK, not later errors — until ON, and SKIP answers nothing itself and suppresses exactly the next command's reply (a pending SKIP suppresses even a following REPLY ON, chained SKIPs chain); commands still run while suppressed, writes land and replicate, only the reply bytes are dropped, decided when the command starts, tracking invalidations are never suppressed, and kv_reset re-enables replies and answers itself even from OFF. Honest limit: this bridge opens a short-lived connection per call, so no reply state can carry to a later call — standalone (and in a plain kv_batch, one connection per op) an `off` is verified by pipelining CLIENT REPLY ON behind it as a completion marker and returning that marker's OK, and a `skip` by a sacrificial PING the SKIP absorbs ahead of the same marker, instead of waiting out a timeout for a reply cinder will never send; the state then dies with the connection either way, and an answered refusal (NOAUTH on a --requirepass server, where the command never runs) still fails the call. Inside an atomic kv_batch it queues like the rest of the family: each queued REPLY answers OK as an EXEC array element, the EXEC array itself is answered or not by the state when EXEC starts, and the state applies from its place in the queue on (a queued SKIP is consumed by the next queued command, or dies with the connection when queued last) — so an atomic batch's results are never silently swallowed. A mode other than on/off/skip fails as invalid params and sends nothing. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"mode": {"type": "string"}},
+            "required": ["mode"],
+        },
+    },
+    {
+        "name": "kv_client_unblock",
+        "description": "End another connection's blocking command: CLIENT UNBLOCK id [TIMEOUT|ERROR] (cinder 0.137.0). Takes a required `id` (the connection id kv_client_list prints, whose `flags` carry B while it is parked) and an optional `reason`: \"timeout\" (the default) answers the blocked client exactly as its own timeout would (a nil array, a nil bulk for a blocking move), \"error\" answers it -UNBLOCKED instead. Returns 1 when a blocked client was unblocked, 0 when the id names no blocked client — unknown, not blocked, already gone, or 0/negative, which cinder answers 0 rather than erroring. The blocking commands are the blocking pops/moves and XREAD/XREADGROUP BLOCK; there is no WAIT to unblock. Commands pipelined behind the block wait in that connection's buffer until it ends, then run in order behind the blocking reply, so unblocking releases them too — nothing the blocked command was waiting for is consumed. CLIENT is exempt from kv_client_pause, so this lands during a pause (on a --requirepass server the connection must still authenticate first). Find the target first with kv_client_list. A non-integer id or a reason other than timeout/error fails as invalid params and unblocks nothing (cinder validates the reason before the id, and so does this tool). Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "reason": {"type": "string"},
+            },
+            "required": ["id"],
+        },
+    },
+    {
         "name": "kv_client_help",
-        "description": "The CLIENT subcommands cinder implements: CLIENT HELP (cinder 0.133.0). Takes no arguments and returns cinder's help as a list of lines, including the honest tail: REPLY and UNBLOCK are not implemented yet, so there is no kv_client_reply or kv_client_unblock to offer (KILL landed in cinder 0.134.0 as kv_client_kill, PAUSE/UNPAUSE in 0.135.0 as kv_client_pause / kv_client_unpause, TRACKING/TRACKINGINFO/GETREDIR/CACHING/NO-EVICT/NO-TOUCH in 0.136.0 as the kv_client_tracking / kv_client_trackinginfo / kv_client_getredir / kv_client_caching / kv_client_no_evict / kv_client_no_touch tools). Batchable, plain and atomic",
+        "description": "The CLIENT subcommands cinder implements: CLIENT HELP (cinder 0.133.0). Takes no arguments and returns cinder's help as a list of lines. The family is complete: KILL landed in cinder 0.134.0 as kv_client_kill, PAUSE/UNPAUSE in 0.135.0 as kv_client_pause / kv_client_unpause, TRACKING/TRACKINGINFO/GETREDIR/CACHING/NO-EVICT/NO-TOUCH in 0.136.0 as the kv_client_tracking / kv_client_trackinginfo / kv_client_getredir / kv_client_caching / kv_client_no_evict / kv_client_no_touch tools, and REPLY/UNBLOCK in 0.137.0 as kv_client_reply / kv_client_unblock — there is no not-implemented tail left. Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -2511,7 +2532,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_kill, kv_client_pause, kv_client_unpause, kv_client_tracking, kv_client_trackinginfo, kv_client_getredir, kv_client_caching, kv_client_no_evict, kv_client_no_touch, kv_client_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_kill, kv_client_pause, kv_client_unpause, kv_client_tracking, kv_client_trackinginfo, kv_client_getredir, kv_client_caching, kv_client_no_evict, kv_client_no_touch, kv_client_reply, kv_client_unblock, kv_client_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2644,7 +2665,7 @@ BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_reset", "kv_auth", "kv_hello",
-    "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_kill", "kv_client_pause", "kv_client_unpause", "kv_client_tracking", "kv_client_trackinginfo", "kv_client_getredir", "kv_client_caching", "kv_client_no_evict", "kv_client_no_touch", "kv_client_help",
+    "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_kill", "kv_client_pause", "kv_client_unpause", "kv_client_tracking", "kv_client_trackinginfo", "kv_client_getredir", "kv_client_caching", "kv_client_no_evict", "kv_client_no_touch", "kv_client_reply", "kv_client_unblock", "kv_client_help",
     "kv_sort", "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
@@ -2789,7 +2810,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_auth", "kv_hello",
-    "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_kill", "kv_client_pause", "kv_client_unpause", "kv_client_tracking", "kv_client_trackinginfo", "kv_client_getredir", "kv_client_caching", "kv_client_no_evict", "kv_client_no_touch", "kv_client_help", "kv_sort",
+    "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_kill", "kv_client_pause", "kv_client_unpause", "kv_client_tracking", "kv_client_trackinginfo", "kv_client_getredir", "kv_client_caching", "kv_client_no_evict", "kv_client_no_touch", "kv_client_reply", "kv_client_unblock", "kv_client_help", "kv_sort",
     "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
@@ -3740,6 +3761,28 @@ def _op_argv(name, args):
         return ["CLIENT", sub,
                 "ON" if _client_enabled_args(args, name)
                 else "OFF"]
+    if name == "kv_client_reply":
+        # CLIENT REPLY ON|OFF|SKIP — one native command
+        # (cinder 0.137.0). This argv is what an atomic batch
+        # queues (a queued REPLY answers OK as an EXEC array
+        # element); standalone and plain-batch calls go
+        # through _call_client_reply, which pipelines a
+        # completion marker behind OFF/SKIP because those
+        # answer nothing themselves.
+        return ["CLIENT", "REPLY", _client_reply_args(args)]
+    if name == "kv_client_unblock":
+        # CLIENT UNBLOCK id [TIMEOUT|ERROR] — one native
+        # command (cinder 0.137.0). Validated by
+        # _client_unblock_args so a bad id or reason fails
+        # as invalid params and unblocks nothing; the reason
+        # is sent only when given: cinder's default is
+        # TIMEOUT. An id naming no blocked client is
+        # cinder's own 0, sent as given.
+        client_id, reason = _client_unblock_args(args)
+        cmd = ["CLIENT", "UNBLOCK", client_id]
+        if reason is not None:
+            cmd.append(reason)
+        return cmd
     if name in ("kv_sort", "kv_sort_ro"):
         # SORT key [BY pattern] [LIMIT offset count]
         # [GET pattern ...] [ASC|DESC] [ALPHA]
@@ -9415,6 +9458,91 @@ def _client_tracking_args(args):
             flags["optin"], flags["optout"], flags["noloop"])
 
 
+# The modes CLIENT REPLY accepts (cinder 0.137.0): ON answers
+# every command, OFF answers nothing until ON, SKIP suppresses
+# exactly the next command's reply.
+CLIENT_REPLY_MODES = ("on", "off", "skip")
+
+
+def _client_reply_args(args):
+    """Validate a kv_client_reply call: the mode, uppercased
+    as cinder's grammar spells it. Required, one of
+    CLIENT_REPLY_MODES any case (cinder answers anything else
+    with a syntax error — when it answers at all: a bad mode
+    sent under a reply state this bridge never leaves behind
+    would be suppressed, so it fails here instead and sends
+    nothing)."""
+    mode = args.get("mode")
+    if not isinstance(mode, str) \
+            or mode.lower() not in CLIENT_REPLY_MODES:
+        raise ValueError(
+            "kv_client_reply mode must be one of %s"
+            % ", ".join(CLIENT_REPLY_MODES))
+    return mode.upper()
+
+
+# The reasons CLIENT UNBLOCK accepts (cinder 0.137.0):
+# TIMEOUT answers the blocked client as its own timeout
+# would, ERROR answers it -UNBLOCKED.
+CLIENT_UNBLOCK_REASONS = ("timeout", "error")
+
+
+def _client_unblock_args(args):
+    """Validate a kv_client_unblock call: (id, reason), reason
+    None when not given (cinder defaults to TIMEOUT) and
+    uppercased when given. The reason is judged before the
+    id, as cinder judges it. id must be an integer fitting in
+    a signed 64-bit integer (cinder answers a non-integer or
+    overflowing one with its integer error); 0, negatives,
+    and ids no blocked client has are cinder's own 0, sent
+    as given, so only the type is judged here."""
+    reason = args.get("reason")
+    if reason is not None:
+        if not isinstance(reason, str) \
+                or reason.lower() not in CLIENT_UNBLOCK_REASONS:
+            raise ValueError(
+                "kv_client_unblock reason must be one of %s"
+                % ", ".join(CLIENT_UNBLOCK_REASONS))
+        reason = reason.upper()
+    client_id = args.get("id")
+    if isinstance(client_id, bool) \
+            or not isinstance(client_id, int) \
+            or not -9223372036854775808 <= client_id \
+            <= 9223372036854775807:
+        raise ValueError(
+            "kv_client_unblock id must be an integer")
+    return client_id, reason
+
+
+def _call_client_reply(client, args):
+    """kv_client_reply standalone (or one plain-batch op, its
+    own connection either way): CLIENT REPLY mode, verified
+    by a real reply and answering OK.
+
+    ON answers OK itself, one native command. OFF and SKIP
+    answer nothing by design — OFF suppresses every reply
+    until ON, SKIP exactly the next one — so they are
+    pipelined with a completion marker on the same
+    connection and the marker's OK is the reply read back:
+    OFF then REPLY ON (the ON answers, even turning replies
+    back on), SKIP then a sacrificial PING for the SKIP to
+    absorb, then REPLY ON. Acceptance is proven by that OK
+    instead of assumed after a timeout, and an answered
+    refusal (NOAUTH, where the command never runs and
+    nothing is suppressed) raises as usual. The reply state
+    dies with the short-lived connection either way; inside
+    an atomic kv_batch the queued form (_op_argv) is used
+    instead, where each REPLY answers OK as an EXEC element."""
+    mode = _client_reply_args(args)
+    if mode == "ON":
+        return client.command("CLIENT", "REPLY", "ON")
+    commands = [["CLIENT", "REPLY", mode]]
+    if mode == "SKIP":
+        commands.append(["PING"])
+    commands.append(["CLIENT", "REPLY", "ON"])
+    return client.command_marker(commands)
+
+
 def _client_trackinginfo_result(reply):
     """Shape a CLIENT TRACKINGINFO reply — the flat
     [flags, [...], redirect, id, prefixes, [...]] array —
@@ -9746,6 +9874,8 @@ def _call_single(client, name, args):
     if name == "kv_client_trackinginfo":
         return _client_trackinginfo_result(
             client.command(*_op_argv(name, args)))
+    if name == "kv_client_reply":
+        return _call_client_reply(client, args)
     if name in ("kv_sort", "kv_sort_ro"):
         return _call_sort(client, args, name)
     if name == "kv_smembers":
