@@ -1,7 +1,7 @@
 """Tests for cinder-mcp, against a fake RESP server on a socket.
 
 The fake server implements just enough of cinder's surface (PING, SET,
-GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, SORT, SORT_RO, DUMP, RESTORE, MIGRATE, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
+GET, DEL, KEYS, SCAN, DBSIZE, FLUSHDB, FLUSHALL, RANDOMKEY, SELECT, RESET, AUTH, HELLO, SORT, SORT_RO, DUMP, RESTORE, MIGRATE, TYPE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, PERSIST, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HRANDFIELD, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
 ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
@@ -354,6 +354,16 @@ class FakeCinder(threading.Thread):
         # Unix time of the last SAVE/BGSAVE, 0 when no save has
         # happened yet, as cinder's LASTSAVE reports it.
         self.last_save = 0
+        # The --requirepass value (cinder 0.132.0), or None for
+        # a server with no password: connections then start
+        # authenticated (the default user is nopass). A test
+        # sets this before connecting to model a protected
+        # server, whose connections start unauthenticated and
+        # answer NOAUTH to everything but AUTH, HELLO, QUIT,
+        # and RESET.
+        self.requirepass = None
+        # Connection ids for HELLO, handed out per connection.
+        self._conn_seq = 0
         # Wall-clock time of each key's last read or write, for
         # OBJECT IDLETIME: stamped by _get on a successful lookup
         # and by the string-write branches that create a key
@@ -735,6 +745,13 @@ class FakeCinder(threading.Thread):
         f = conn.makefile("rb")
         in_multi = False
         queue = []
+        # This connection's AUTH state (cinder 0.132.0), kept in
+        # thread-local storage so a queued AUTH / HELLO running
+        # at EXEC on this same thread flips it, as in real
+        # cinder. A protected server starts it unauthenticated.
+        self._conn_seq += 1
+        self._local.conn_id = self._conn_seq
+        self._local.authed = self.requirepass is None
         # Keys this connection watches, key -> the version each had
         # when WATCH ran; EXEC aborts when any of them moved.
         watched = {}
@@ -749,7 +766,18 @@ class FakeCinder(threading.Thread):
                     continue
                 name = cmd[0].upper()
                 self.commands.append(name)
-                if name == "WATCH":
+                if name == "QUIT":
+                    self._reply(conn, "+OK\r\n")
+                    return
+                elif (not getattr(self._local, "authed", True)
+                        and name not in ("AUTH", "HELLO", "RESET")):
+                    # The NOAUTH gate: a protected server answers
+                    # everything but AUTH, HELLO, QUIT, and RESET
+                    # this way until the connection authenticates.
+                    self._reply(
+                        conn,
+                        "-NOAUTH Authentication required.\r\n")
+                elif name == "WATCH":
                     if in_multi:
                         self._reply(
                             conn,
@@ -795,6 +823,10 @@ class FakeCinder(threading.Thread):
                         in_multi = False
                         queue = []
                         watched.clear()
+                        # RESET drops the AUTH state too, back to
+                        # unauthenticated on a protected server.
+                        self._local.authed = \
+                            self.requirepass is None
                         self._reply(conn, "+RESET\r\n")
                 elif name == "DISCARD":
                     if not in_multi:
@@ -1036,7 +1068,84 @@ class FakeCinder(threading.Thread):
                         "'brpoplpush' command\r\n")
             name = "BLMOVE"
             args = args[:2] + ["RIGHT", "LEFT", args[2]]
-        if name == "PING":
+        if name == "AUTH":
+            # AUTH [username] password (cinder 0.132.0): one user,
+            # "default", whose password is the requirepass value.
+            # Without one the default user is nopass — the
+            # two-argument form answers OK for any password, the
+            # one-argument form is Redis's no-password-configured
+            # error. A wrong pair is WRONGPASS and leaves the
+            # connection's state as it was.
+            if len(args) == 1:
+                if self.requirepass is None:
+                    return ("-ERR AUTH <password> called without "
+                            "any password configured for the "
+                            "default user. Are you sure your "
+                            "configuration is correct?\r\n")
+                username, password = "default", args[0]
+            elif len(args) == 2:
+                username, password = args
+            else:
+                return ("-ERR wrong number of arguments for "
+                        "'auth' command\r\n")
+            if username != "default" or (
+                    self.requirepass is not None
+                    and password != self.requirepass):
+                return ("-WRONGPASS invalid username-password "
+                        "pair or user is disabled.\r\n")
+            self._local.authed = True
+            return "+OK\r\n"
+        elif name == "HELLO":
+            # HELLO [protover [AUTH username password]
+            # [SETNAME name]] (cinder 0.132.0): RESP2 only, so a
+            # protover but 2 is NOPROTO — checked before the
+            # NOAUTH gate, as are syntax errors. A well-formed
+            # HELLO on a protected server still needs its inline
+            # AUTH (or an already-authenticated connection);
+            # SETNAME is accepted and ignored.
+            protover = 2
+            i = 0
+            if args:
+                try:
+                    protover = int(args[0])
+                except ValueError:
+                    return ("-ERR Protocol version is not an "
+                            "integer or out of range\r\n")
+                i = 1
+            if protover != 2:
+                return ("-NOPROTO sorry, this protocol version "
+                        "is not supported\r\n")
+            username = password = None
+            while i < len(args):
+                opt = args[i].upper()
+                if opt == "AUTH" and i + 3 <= len(args):
+                    username, password = args[i + 1], args[i + 2]
+                    i += 3
+                elif opt == "SETNAME" and i + 1 < len(args):
+                    i += 2
+                else:
+                    return "-ERR syntax error\r\n"
+            if username is not None:
+                if username != "default" or (
+                        self.requirepass is not None
+                        and password != self.requirepass):
+                    return ("-WRONGPASS invalid "
+                            "username-password pair or user is "
+                            "disabled.\r\n")
+                self._local.authed = True
+            elif not getattr(self._local, "authed", True):
+                return "-NOAUTH Authentication required.\r\n"
+            pairs = [("server", self._bulk("cinder")),
+                     ("version", self._bulk("0.132.0")),
+                     ("proto", ":2\r\n"),
+                     ("id", ":%d\r\n"
+                      % getattr(self._local, "conn_id", 1)),
+                     ("mode", self._bulk("standalone")),
+                     ("role", self._bulk("master")),
+                     ("modules", "*0\r\n")]
+            return "*%d\r\n" % (2 * len(pairs)) + "".join(
+                self._bulk(k) + v for k, v in pairs)
+        elif name == "PING":
             return "+PONG\r\n"
         elif name == "UNWATCH":
             # Only reached for an UNWATCH queued inside MULTI: the
@@ -5005,7 +5114,7 @@ class FakeCinder(threading.Thread):
                 elif token == "AUTH2":
                     if auth is not None or i + 2 >= len(args):
                         return "-ERR syntax error\r\n"
-                    auth = ["AUTH2", args[i + 1], args[i + 2]]
+                    auth = ["AUTH", args[i + 1], args[i + 2]]
                     i += 2
                 elif token == "KEYS":
                     keys = args[i + 1:]
@@ -6939,6 +7048,7 @@ class McpTests(unittest.TestCase):
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
                     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb",
                     "kv_flushall", "kv_randomkey", "kv_select", "kv_reset",
+                    "kv_auth", "kv_hello",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
@@ -26069,6 +26179,184 @@ class McpTests(unittest.TestCase):
         self.assertIn(
             "op 1: kv_reset is a read, not a write", text)
 
+    def test_tools_call_auth_and_hello(self):
+        # Nopass server (the fake's default): the default user
+        # accepts any password in the two-argument form, one
+        # native AUTH sent.
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 1, {
+            "name": "kv_auth",
+            "arguments": {"username": "default",
+                          "password": "anything"},
+        })
+        self.assertEqual(reply["result"]["content"][0]["text"], "OK")
+        self.assertEqual(self.fake.commands, ["AUTH"])
+        # The one-argument form is cinder's no-password-configured
+        # error, and an unknown user is WRONGPASS; neither echoes
+        # the password back.
+        for msg_id, arguments, needle in (
+                (2, {"password": "anything"},
+                 "without any password configured"),
+                (3, {"username": "bob", "password": "anything"},
+                 "WRONGPASS")):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_auth", "arguments": arguments})
+            self.assertIn(needle, reply["error"]["message"])
+            self.assertNotIn("anything", reply["error"]["message"])
+        # Bad arguments fail as invalid params and send nothing.
+        self.fake.commands.clear()
+        for msg_id, name, arguments in (
+                (4, "kv_auth", {}),
+                (5, "kv_auth", {"password": 1}),
+                (6, "kv_auth", {"password": "x", "username": 1}),
+                (7, "kv_hello", {"protover": "2"}),
+                (8, "kv_hello", {"protover": True}),
+                (9, "kv_hello", {"username": "default"}),
+                (10, "kv_hello", {"password": "x"}),
+                (11, "kv_hello", {"setname": 1})):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             (name, arguments))
+        self.assertEqual(self.fake.commands, [])
+        # HELLO: the handshake object, one native HELLO sent.
+        reply = self._call("tools/call", 12, {
+            "name": "kv_hello", "arguments": {}})
+        hello = json.loads(reply["result"]["content"][0]["text"])
+        self.assertEqual(hello["server"], "cinder")
+        self.assertEqual(hello["version"], "0.132.0")
+        self.assertEqual(hello["proto"], 2)
+        self.assertIsInstance(hello["id"], int)
+        self.assertEqual(hello["mode"], "standalone")
+        self.assertEqual(hello["role"], "master")
+        self.assertEqual(hello["modules"], [])
+        self.assertEqual(self.fake.commands, ["HELLO"])
+        # Inline AUTH + SETNAME on the nopass server, and a
+        # protover cinder does not speak is its NOPROTO.
+        reply = self._call("tools/call", 13, {
+            "name": "kv_hello",
+            "arguments": {"username": "default",
+                          "password": "anything",
+                          "setname": "probe"}})
+        self.assertNotIn("error", reply)
+        reply = self._call("tools/call", 14, {
+            "name": "kv_hello", "arguments": {"protover": 3}})
+        self.assertIn("NOPROTO", reply["error"]["message"])
+
+    def test_tools_call_auth_hello_protected_server(self):
+        # A --requirepass server: without credentials every tool
+        # is NOAUTH; with CINDER_PASSWORD-style credentials on
+        # the client every connection authenticates itself.
+        self.fake.requirepass = "s3cret"
+        reply = self._call("tools/call", 1, {
+            "name": "kv_set",
+            "arguments": {"key": "a", "value": "1"}})
+        self.assertIn("NOAUTH", reply["error"]["message"])
+        reply = self._call("tools/call", 2, {
+            "name": "kv_hello", "arguments": {}})
+        self.assertIn("NOAUTH", reply["error"]["message"])
+        # kv_auth verifies credentials without carrying over:
+        # the next plain call is still NOAUTH.
+        reply = self._call("tools/call", 3, {
+            "name": "kv_auth", "arguments": {"password": "s3cret"}})
+        self.assertEqual(reply["result"]["content"][0]["text"], "OK")
+        reply = self._call("tools/call", 4, {
+            "name": "kv_auth", "arguments": {"password": "wrong"}})
+        self.assertIn("WRONGPASS", reply["error"]["message"])
+        self.assertNotIn("wrong", reply["error"]["message"])
+        reply = self._call("tools/call", 5, {
+            "name": "kv_get", "arguments": {"key": "a"}})
+        self.assertIn("NOAUTH", reply["error"]["message"])
+        # Inline HELLO AUTH lands too.
+        reply = self._call("tools/call", 6, {
+            "name": "kv_hello",
+            "arguments": {"username": "default",
+                          "password": "s3cret"}})
+        self.assertNotIn("error", reply)
+        # A credentialed client works end to end, plain and
+        # atomic (AUTH first on each connection), and a wrong
+        # configured password fails as WRONGPASS, not NOAUTH.
+        authed = MCPServer(RespClient(
+            "127.0.0.1", self.fake.port, password="s3cret"))
+        reply = authed.handle_message({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "kv_set",
+                       "arguments": {"key": "a", "value": "1"}}})
+        self.assertEqual(reply["result"]["content"][0]["text"], "OK")
+        self.fake.commands.clear()
+        reply = authed.handle_message({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "kv_batch",
+                       "arguments": {"atomic": True, "ops": [
+                           {"op": "kv_get", "key": "a"}]}}})
+        summary = json.loads(
+            reply["result"]["content"][0]["text"])
+        self.assertEqual(summary["results"][0]["result"], "1")
+        self.assertEqual(
+            self.fake.commands,
+            ["AUTH", "MULTI", "GET", "EXEC"])
+        wrong = MCPServer(RespClient(
+            "127.0.0.1", self.fake.port, password="nope"))
+        reply = wrong.handle_message({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "kv_get",
+                       "arguments": {"key": "a"}}})
+        self.assertIn("WRONGPASS", reply["error"]["message"])
+        self.assertNotIn("nope", reply["error"]["message"])
+
+    def test_tools_call_auth_hello_in_batches(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_auth", "username": "default",
+                 "password": "anything"},
+                {"op": "kv_hello"},
+                {"op": "kv_auth", "username": "bob",
+                 "password": "anything"},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["results"][0]["result"], "OK")
+        self.assertEqual(
+            summary["results"][1]["result"]["server"], "cinder")
+        self.assertIn("WRONGPASS",
+                      summary["results"][2]["error"])
+        # Atomic: both queue and run at EXEC, HELLO shaped into
+        # the handshake object like the standalone tool.
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_auth", "username": "default",
+                 "password": "anything"},
+                {"op": "kv_hello"},
+                {"op": "kv_set", "key": "b", "value": "2"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], "OK")
+        self.assertEqual(
+            summary["results"][1]["result"]["proto"], 2)
+        self.assertEqual(
+            self.fake.commands,
+            ["MULTI", "AUTH", "HELLO", "SET", "EXEC"])
+
+    def test_prompts_get_write_safety_auth_hello_are_reads(self):
+        plan = [{"op": "kv_auth", "password": "x"},
+                {"op": "kv_hello"}]
+        text = self._call("prompts/get", 1, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 2 op(s), 0 audited, 2 not audited.",
+                      text)
+        self.assertIn("op 0: kv_auth is a read, not a write", text)
+        self.assertIn("op 1: kv_hello is a read, not a write", text)
+        self.assertNotIn('"x"', text)
+
     def test_tools_call_sort(self):
         def tool(name, arguments, msg_id=1):
             reply = self._call("tools/call", msg_id, {
@@ -26873,9 +27161,10 @@ class McpTests(unittest.TestCase):
         self.assertEqual(tool("kv_exists", {"key": "p1"}), 0)
         self.assertEqual(tool("kv_get", {"key": "p2"}), "new2")
         self.assertEqual(dest_client.command("GET", "p1"), "new1")
-        # A destination db cinder does not have, an AUTH it
-        # does not know, and an unreachable destination all
-        # fail with the source kept.
+        # A destination db cinder does not have, an AUTH a
+        # nopass destination refuses (cinder 0.132.0), and an
+        # unreachable destination all fail with the source
+        # kept.
         reply = self._call("tools/call", 4, {
             "name": "kv_migrate",
             "arguments": dict(where, key="p2",
@@ -26886,7 +27175,7 @@ class McpTests(unittest.TestCase):
         reply = self._call("tools/call", 5, {
             "name": "kv_migrate",
             "arguments": dict(where, key="p2", auth="secret")})
-        self.assertIn("unknown command",
+        self.assertIn("without any password configured",
                       reply["error"]["message"])
         self.assertNotIn("secret", reply["error"]["message"])
         probe = socket.socket()
@@ -45271,7 +45560,7 @@ class LiveCinderMigrateTests(unittest.TestCase):
             "name": "kv_migrate",
             "arguments": dict(where, key="mg:p2",
                               auth="secret")})
-        self.assertIn("unknown command",
+        self.assertIn("without any password configured",
                       reply["error"]["message"])
         probe = socket.socket()
         probe.bind(("127.0.0.1", 0))
@@ -45301,6 +45590,174 @@ class LiveCinderMigrateTests(unittest.TestCase):
         })["result"]["messages"][0]["content"]["text"]
         self.assertIn("moves a key that never expires out of "
                       "this instance", text)
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderAuthHelloTests(unittest.TestCase):
+    """kv_auth / kv_hello and credentialed connections against
+    real cinder 0.132.0 instances, one --requirepass-protected
+    and one not.
+
+    The fake server above proves the tool wiring; this proves
+    the commands themselves: the NOAUTH gate, WRONGPASS, the
+    nopass default user, HELLO's handshake object and NOPROTO,
+    a credentialed RespClient (what CINDER_PASSWORD builds)
+    working plain and atomic against the protected server, and
+    MIGRATE's AUTH landing on it. Runs on scratch ports 7808
+    (protected) and 7809 (nopass) with throwaway data dirs
+    under ~/tmp.
+    """
+
+    PORT = 7808
+    NOPASS_PORT = 7809
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-auth-data")
+    NOPASS_DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-auth-nopass-data")
+
+    @classmethod
+    def _start(cls, port, data_dir, extra):
+        shutil.rmtree(data_dir, ignore_errors=True)
+        proc = subprocess.Popen(
+            [CINDER_BIN, "--port", str(port),
+             "--data-dir", data_dir] + extra,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", port), timeout=0.5):
+                    return proc
+            except OSError:
+                time.sleep(0.1)
+        proc.terminate()
+        raise RuntimeError("cinder did not start on port %d" % port)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cinder = cls._start(
+            cls.PORT, cls.DATA_DIR, ["--requirepass", "s3cret"])
+        cls.nopass = cls._start(cls.NOPASS_PORT,
+                                cls.NOPASS_DATA_DIR, [])
+
+    @classmethod
+    def _stop(cls, proc, port, data_dir):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", port), timeout=2) as sock:
+                # SHUTDOWN is NOAUTH-gated on the protected
+                # server; authenticate first (harmless nopass).
+                sock.sendall(
+                    b"*3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n"
+                    b"$6\r\ns3cret\r\n"
+                    b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._stop(cls.cinder, cls.PORT, cls.DATA_DIR)
+        cls._stop(cls.nopass, cls.NOPASS_PORT,
+                  cls.NOPASS_DATA_DIR)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+        self.authed = MCPServer(RespClient(
+            "127.0.0.1", self.PORT, password="s3cret"))
+        self.nopass_server = MCPServer(
+            RespClient("127.0.0.1", self.NOPASS_PORT))
+
+    def _call(self, server, name, arguments, msg_id=1):
+        return server.handle_message({
+            "jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+
+    def _tool(self, server, name, arguments, msg_id=1):
+        reply = self._call(server, name, arguments, msg_id)
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_protected_server(self):
+        # The NOAUTH gate, then credential verification.
+        reply = self._call(self.server, "kv_get", {"key": "a"})
+        self.assertIn("NOAUTH", reply["error"]["message"])
+        self.assertEqual(
+            self._tool(self.server, "kv_auth",
+                       {"password": "s3cret"}), "OK")
+        reply = self._call(self.server, "kv_auth",
+                           {"password": "wrong"})
+        self.assertIn("WRONGPASS", reply["error"]["message"])
+        # Bare HELLO is NOAUTH; inline AUTH answers the
+        # handshake object; protover 3 is NOPROTO either way.
+        reply = self._call(self.server, "kv_hello", {})
+        self.assertIn("NOAUTH", reply["error"]["message"])
+        hello = self._tool(
+            self.server, "kv_hello",
+            {"username": "default", "password": "s3cret",
+             "setname": "probe"})
+        self.assertEqual(hello["server"], "cinder")
+        self.assertEqual(hello["proto"], 2)
+        self.assertEqual(hello["mode"], "standalone")
+        self.assertEqual(hello["modules"], [])
+        reply = self._call(self.server, "kv_hello",
+                           {"protover": 3})
+        self.assertIn("NOPROTO", reply["error"]["message"])
+        # A credentialed client works plain and atomic.
+        self.assertEqual(
+            self._tool(self.authed, "kv_set",
+                       {"key": "a", "value": "1"}), "OK")
+        atomic = self._tool(self.authed, "kv_batch", {
+            "atomic": True, "ops": [
+                {"op": "kv_hello"},
+                {"op": "kv_get", "key": "a"}]})
+        self.assertEqual(atomic["ok"], 2)
+        self.assertEqual(
+            atomic["results"][0]["result"]["server"], "cinder")
+        self.assertEqual(atomic["results"][1]["result"], "1")
+        # MIGRATE's AUTH now lands on the protected server:
+        # from the nopass instance, with the password, the key
+        # moves; without it, the wrapped NOAUTH keeps it.
+        self._tool(self.nopass_server, "kv_set",
+                   {"key": "mg:auth", "value": "v"})
+        reply = self._call(self.nopass_server, "kv_migrate", {
+            "host": "127.0.0.1", "port": self.PORT,
+            "key": "mg:auth"})
+        self.assertIn("NOAUTH", reply["error"]["message"])
+        self.assertEqual(
+            self._tool(self.nopass_server, "kv_migrate", {
+                "host": "127.0.0.1", "port": self.PORT,
+                "key": "mg:auth", "auth": "s3cret"}), "OK")
+        self.assertEqual(
+            self._tool(self.authed, "kv_get",
+                       {"key": "mg:auth"}), "v")
+
+    def test_nopass_server(self):
+        # The default user is nopass: any password in the
+        # two-argument form, the one-argument form refused.
+        self.assertEqual(
+            self._tool(self.nopass_server, "kv_auth",
+                       {"username": "default",
+                        "password": "anything"}), "OK")
+        reply = self._call(self.nopass_server, "kv_auth",
+                           {"password": "anything"})
+        self.assertIn("without any password configured",
+                      reply["error"]["message"])
+        hello = self._tool(self.nopass_server, "kv_hello", {})
+        self.assertEqual(hello["server"], "cinder")
+        self.assertEqual(hello["proto"], 2)
 
 
 

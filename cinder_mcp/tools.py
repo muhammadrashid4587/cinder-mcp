@@ -148,6 +148,31 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_auth",
+        "description": "Authenticate the connection: AUTH [username] password (cinder 0.132.0). Takes a required `password` string and an optional `username` string, and returns \"OK\" when the pair matches. Cinder has one user, `default`, whose password is the server's --requirepass value; a wrong password or unknown user fails with WRONGPASS. On a server with no password configured the default user is nopass: `username: \"default\"` with any password answers \"OK\", while omitting `username` (the one-argument AUTH form) fails with cinder's no-password-configured error. Honest limit: this bridge opens a short-lived connection per call, so authenticating here does not carry over to later tool calls — to work against a --requirepass server, set CINDER_PASSWORD (and CINDER_USER if needed) in this server's environment and every connection authenticates itself. kv_auth exists to verify credentials and get cinder's real answer. A non-string password or username fails as invalid params and sends nothing; the password is never echoed back. Batchable, plain and atomic: inside MULTI it queues and authenticates only from EXEC on",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "password": {"type": "string"},
+                "username": {"type": "string"},
+            },
+            "required": ["password"],
+        },
+    },
+    {
+        "name": "kv_hello",
+        "description": "The RESP handshake: HELLO [protover [AUTH username password] [SETNAME name]] (cinder 0.132.0). Returns the handshake as an object: {\"server\": \"cinder\", \"version\": ..., \"proto\": 2, \"id\": connection id, \"mode\": \"standalone\", \"role\": \"master\", \"modules\": []}. `protover` defaults to 2, the only protocol cinder speaks; any other integer fails with NOPROTO. Optional `username` + `password` (both or neither) authenticate inline — on a --requirepass server a bare HELLO without them fails with NOAUTH, and a wrong pair fails with WRONGPASS; on a server with no password configured the default user is nopass, so any password for `default` is accepted. Optional `setname` is accepted and ignored by cinder (there is no CLIENT command to read it back yet). A non-integer protover, a lone username or password, or a non-string setname fails as invalid params and sends nothing; the password is never echoed back. Batchable, plain and atomic: inside MULTI it queues and runs at EXEC",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "protover": {"type": "integer"},
+                "username": {"type": "string"},
+                "password": {"type": "string"},
+                "setname": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "kv_sort",
         "description": "Sort the elements of a list, set, or sorted set: SORT key [BY pattern] [LIMIT offset count] [GET pattern ...] [ASC | DESC] [ALPHA] [STORE destination] (cinder 0.128.0). Numeric ascending by default — every element must parse as a number, checked over the whole key before any limit applies, or the call fails with cinder's \"One or more scores can't be converted into double\" — with `alpha=true` for bytewise order instead, and `sort` \"asc\" (the default) or \"desc\" for the exact reverse. A sorted set sorts by its members, not their scores. `by` sorts by external weights instead: the first `*` in the pattern is replaced by the element to name a key (\"weight:*\"), and a `->field` after it reads that field of a hash (\"user:*->score\"); a missing or wrong-type weight counts as 0 numerically and sorts before any present value under `alpha`, and a non-numeric weight fails like a non-numeric element. A `by` pattern with no `*` (\"nosort\") skips sorting: a list keeps its order and a sorted set its score order, `desc` reversing either, while a set stored with `store` is forced alpha order so the stored list is deterministic. `get` is a list of patterns (at most 1000) answering one value per element in the slice, in pattern order — \"#\" is the element itself, \"user:*->name\" reads a hash field, and a missing or wrong-type lookup, or a pattern with no `*`, answers null; without `get` the elements themselves are answered. `offset` / `count` page through the ordered result (offset defaults to 0 and a negative offset is clamped to 0; count defaults to all the rest and a negative count means the same); at most 1000 values are returned, so narrow the count for a larger key or fewer `get` patterns. A missing key answers an empty list; a string, hash, or stream key fails with WRONGTYPE. With `store`, the answered values are written to that destination as a list instead of being returned, and the call answers how many were stored: it overwrites whatever the destination held and clears its TTL, an empty slice deletes the destination instead, a null `get` value is stored as an empty string, and the destination may be the source key or a `by` / `get` key. Without `store` it is a read and changes nothing",
         "inputSchema": {
@@ -211,7 +236,7 @@ TOOLS = [
     },
     {
         "name": "kv_migrate",
-        "description": "Move keys to another cinder instance: MIGRATE host port key destination-db timeout [COPY] [REPLACE] [AUTH password | AUTH2 user password] [KEYS key ...] (cinder 0.131.0). DESTRUCTIVE: without `copy: true` each migrated key is deleted here once the destination confirms it, so the data leaves this instance — there is no undo. Takes `host` and `port` of the destination, exactly one of `key` (one key) or `keys` (a list of at most 1000, sent as the KEYS form), `destination_db` (default 0; cinder has only database 0, so any other index fails with the destination's out-of-range error wrapped as \"Target instance replied with error: ...\") and `timeout_ms` (default 1000, at most 4000: the socket to cinder times out after 5 seconds, so a longer wait would die as a connection error instead of cinder's own IOERR). Answers \"OK\" when every existing key landed, or \"NOKEY\" when none of the named keys exist (or all have expired) — then the destination is never even contacted. Missing keys in a `keys` list are skipped. The value moves whole, whatever type it holds, with its remaining TTL and any hash-field expiries. Without `replace: true` a key the destination already holds fails the call with the destination's BUSYKEY wrapped as \"Target instance replied with error: BUSYKEY ...\" and that key stays here; with replace it overwrites whatever the destination held. Keys move one at a time in list order, not atomically: if a later key fails, the earlier ones have already moved (and, without copy, are already deleted here). An unreachable destination fails with IOERR and every key stays here. `auth` sends AUTH password to the destination, `auth_user` with `auth_password` sends AUTH2 — the two forms cannot combine; a cinder destination has no AUTH command yet (0.131.0), so either fails there with the wrapped unknown-command error and nothing moves. Never migrate to this same instance: cinder is single-threaded, so it cannot answer itself and the call blocks until the timeout, then fails with IOERR, keys intact. Bad arguments (a non-string host, a port outside 1-65535, both or neither of key/keys, an empty keys list, a negative destination_db, a timeout_ms outside 0-4000, non-boolean copy/replace) fail as invalid params and send nothing",
+        "description": "Move keys to another cinder instance: MIGRATE host port key destination-db timeout [COPY] [REPLACE] [AUTH password | AUTH2 user password] [KEYS key ...] (cinder 0.131.0). DESTRUCTIVE: without `copy: true` each migrated key is deleted here once the destination confirms it, so the data leaves this instance — there is no undo. Takes `host` and `port` of the destination, exactly one of `key` (one key) or `keys` (a list of at most 1000, sent as the KEYS form), `destination_db` (default 0; cinder has only database 0, so any other index fails with the destination's out-of-range error wrapped as \"Target instance replied with error: ...\") and `timeout_ms` (default 1000, at most 4000: the socket to cinder times out after 5 seconds, so a longer wait would die as a connection error instead of cinder's own IOERR). Answers \"OK\" when every existing key landed, or \"NOKEY\" when none of the named keys exist (or all have expired) — then the destination is never even contacted. Missing keys in a `keys` list are skipped. The value moves whole, whatever type it holds, with its remaining TTL and any hash-field expiries. Without `replace: true` a key the destination already holds fails the call with the destination's BUSYKEY wrapped as \"Target instance replied with error: BUSYKEY ...\" and that key stays here; with replace it overwrites whatever the destination held. Keys move one at a time in list order, not atomically: if a later key fails, the earlier ones have already moved (and, without copy, are already deleted here). An unreachable destination fails with IOERR and every key stays here. `auth` sends AUTH password to the destination, `auth_user` with `auth_password` sends AUTH2 — the two forms cannot combine; since cinder 0.132.0 a destination started with --requirepass accepts the migration when the password matches, while a destination with no password configured refuses the AUTH (wrapped) and nothing moves. Never migrate to this same instance: cinder is single-threaded, so it cannot answer itself and the call blocks until the timeout, then fails with IOERR, keys intact. Bad arguments (a non-string host, a port outside 1-65535, both or neither of key/keys, an empty keys list, a negative destination_db, a timeout_ms outside 0-4000, non-boolean copy/replace) fail as invalid params and send nothing",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2323,7 +2348,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2455,7 +2480,8 @@ def call_tool(client, name, args):
 BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
-    "kv_randomkey", "kv_select", "kv_reset", "kv_sort", "kv_sort_ro",
+    "kv_randomkey", "kv_select", "kv_reset", "kv_auth", "kv_hello",
+    "kv_sort", "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
     "kv_expireat", "kv_pexpireat", "kv_persist",
@@ -2598,7 +2624,8 @@ def _call_batch(client, args):
 ATOMIC_BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys",
     "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
-    "kv_randomkey", "kv_select", "kv_sort", "kv_sort_ro",
+    "kv_randomkey", "kv_select", "kv_auth", "kv_hello", "kv_sort",
+    "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
     "kv_expireat", "kv_pexpireat", "kv_persist",
@@ -2720,6 +2747,11 @@ def _call_batch_atomic(client, ops, watch=None):
             # KEYS came back as a raw list inside the transaction;
             # apply the same sampling the standalone tool does.
             value = _keys_result(reply or [], op)
+        elif op_name == "kv_hello":
+            # HELLO came back as the flat key/value array inside
+            # the transaction; shape it into the handshake object
+            # like the standalone tool does.
+            value = _hello_result(reply)
         elif op_name == "kv_hgetall":
             # HGETALL came back as a flat [field, value, ...] list
             # inside the transaction; shape it into a dict like the
@@ -3379,6 +3411,31 @@ def _op_argv(name, args):
         # rejects kv_reset up front, since RESET inside MULTI
         # would discard the transaction.
         return ["RESET"]
+    if name == "kv_auth":
+        # AUTH [username] password — one native command (cinder
+        # 0.132.0). The arguments are validated by _auth_args so
+        # a non-string fails as invalid params instead of being
+        # stringified; cinder judges the credentials itself
+        # (WRONGPASS, or the no-password-configured error for
+        # the one-argument form on a nopass server).
+        username, password = _auth_args(args)
+        if username is None:
+            return ["AUTH", password]
+        return ["AUTH", username, password]
+    if name == "kv_hello":
+        # HELLO protover [AUTH username password] [SETNAME name]
+        # — one native command (cinder 0.132.0). The protover is
+        # always sent (2 by default): cinder's grammar only
+        # accepts the AUTH / SETNAME options after it. Options
+        # are validated by _hello_args; cinder judges the rest
+        # (NOPROTO, NOAUTH, WRONGPASS).
+        protover, username, password, setname = _hello_args(args)
+        cmd = ["HELLO", protover]
+        if username is not None:
+            cmd += ["AUTH", username, password]
+        if setname is not None:
+            cmd += ["SETNAME", setname]
+        return cmd
     if name in ("kv_sort", "kv_sort_ro"):
         # SORT key [BY pattern] [LIMIT offset count]
         # [GET pattern ...] [ASC|DESC] [ALPHA]
@@ -8728,6 +8785,54 @@ def _restore_args(args):
     return key, payload, ttl_ms, replace, absttl, idle
 
 
+def _auth_args(args):
+    """Validate a kv_auth call: (username or None, password).
+    The password is required and must be a string; the username,
+    when given, must be a string too. Neither is echoed in an
+    error message."""
+    password = _require(args, "password")
+    if not isinstance(password, str):
+        raise ValueError("kv_auth password must be a string")
+    username = args.get("username")
+    if username is not None and not isinstance(username, str):
+        raise ValueError("kv_auth username must be a string")
+    return username, password
+
+
+def _hello_args(args):
+    """Validate a kv_hello call: (protover, username, password,
+    setname). The protover defaults to 2, the only protocol
+    cinder speaks, and must be an integer — any other integer is
+    cinder's NOPROTO to give, sent as given. The inline AUTH
+    credentials go together or not at all, as strings; setname
+    must be a string when given."""
+    protover = args.get("protover", 2)
+    if isinstance(protover, bool) or not isinstance(protover, int):
+        raise ValueError("kv_hello protover must be an integer")
+    username = args.get("username")
+    password = args.get("password")
+    if (username is None) != (password is None):
+        raise ValueError(
+            "kv_hello username and password go together")
+    if username is not None and not isinstance(username, str):
+        raise ValueError("kv_hello username must be a string")
+    if password is not None and not isinstance(password, str):
+        raise ValueError("kv_hello password must be a string")
+    setname = args.get("setname")
+    if setname is not None and not isinstance(setname, str):
+        raise ValueError("kv_hello setname must be a string")
+    return protover, username, password, setname
+
+
+def _hello_result(reply):
+    """Shape a HELLO reply — the flat [key, value, ...] array
+    RESP2 uses for the handshake map — into an object. Values
+    keep their types: proto and id are integers, modules the
+    empty list cinder answers."""
+    flat = list(reply or [])
+    return {flat[i]: flat[i + 1] for i in range(0, len(flat) - 1, 2)}
+
+
 # The most keys one kv_migrate call moves; a wider move fails as
 # invalid params instead of sending a huge KEYS list (the same cap
 # kv_del / kv_exists use).
@@ -8999,6 +9104,9 @@ def _call_single(client, name, args):
         return _call_xinfo_groups(client, args)
     if name == "kv_xinfo_consumers":
         return _call_xinfo_consumers(client, args)
+    if name == "kv_hello":
+        return _hello_result(
+            client.command(*_op_argv(name, args)))
     if name in ("kv_sort", "kv_sort_ro"):
         return _call_sort(client, args, name)
     if name == "kv_smembers":

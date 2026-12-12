@@ -6,7 +6,10 @@ tools/call, resources/list, resources/read, prompts/list, prompts/get.
 Notifications (messages without an id) get no reply.
 
 Run: python3 -m cinder_mcp.server [--host 127.0.0.1] [--port 6379]
-Or point it at a cinder with CINDER_HOST / CINDER_PORT.
+Or point it at a cinder with CINDER_HOST / CINDER_PORT. Against a
+cinder started with --requirepass, set CINDER_PASSWORD (and
+CINDER_USER, default "default") and every connection authenticates
+itself before running its command.
 """
 
 import argparse
@@ -23,7 +26,7 @@ from .tools import call_tool, tools_with_budgets
 from .watch import KeyspaceWatch
 
 SERVER_NAME = "cinder-mcp"
-SERVER_VERSION = "0.133.0"
+SERVER_VERSION = "0.134.0"
 
 # The protocol version this server negotiates. The client may request a
 # newer one; we answer with the one we speak.
@@ -203,8 +206,13 @@ def main(argv=None):
     except ValueError as exc:
         print("cinder-mcp: %s" % exc, file=sys.stderr)
         return 2
-    serve(RespClient(args.host, args.port), sys.stdin, sys.stdout,
-          metrics=metrics)
+    # An empty CINDER_PASSWORD means no password, as an empty
+    # --requirepass disables auth on the cinder side.
+    password = os.environ.get("CINDER_PASSWORD") or None
+    user = os.environ.get("CINDER_USER") or None
+    serve(RespClient(args.host, args.port, user=user,
+                     password=password),
+          sys.stdin, sys.stdout, metrics=metrics)
     return 0
 
 

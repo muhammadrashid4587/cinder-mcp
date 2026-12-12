@@ -38,10 +38,30 @@ class RespClient:
     as needed. Each call opens a fresh socket so a dropped connection
     never leaves the client in a half-open state."""
 
-    def __init__(self, host="127.0.0.1", port=6379, timeout=5.0):
+    def __init__(self, host="127.0.0.1", port=6379, timeout=5.0,
+                 user=None, password=None):
         self.host = host
         self.port = port
         self.timeout = timeout
+        # Credentials for a cinder started with --requirepass
+        # (0.132.0): when a password is configured, every fresh
+        # connection authenticates with AUTH <user> <password>
+        # before anything else, since an unauthenticated
+        # connection answers NOAUTH to everything but AUTH, HELLO,
+        # QUIT, and RESET. The user defaults to "default", cinder's
+        # one user; the two-argument form also answers OK on a
+        # server with no password configured (the default user is
+        # nopass there), so configuring a password against an
+        # unprotected server is harmless. A wrong password fails
+        # the call with cinder's WRONGPASS instead of a NOAUTH on
+        # the real command.
+        self.user = user or "default"
+        self.password = password
+
+    def _authenticate(self, sock, reader):
+        if self.password is not None:
+            self._send_command(
+                sock, reader, "AUTH", self.user, self.password)
 
     def command(self, *args):
         try:
@@ -54,8 +74,10 @@ class RespClient:
                 % (self.host, self.port, exc)
             ) from exc
         try:
+            reader = sock.makefile("rb")
+            self._authenticate(sock, reader)
             sock.sendall(encode_command(*args))
-            return self._read_reply(sock.makefile("rb"))
+            return self._read_reply(reader)
         except OSError as exc:
             raise ConnectionError("connection to cinder broke: %s" % exc) from exc
         finally:
@@ -87,6 +109,7 @@ class RespClient:
             ) from exc
         reader = sock.makefile("rb")
         try:
+            self._authenticate(sock, reader)
             if watch:
                 if self._send_command(sock, reader, "WATCH", *watch) != "OK":
                     raise RespError("WATCH was not accepted")
@@ -102,13 +125,17 @@ class RespClient:
                         self._send_command(sock, reader, "DISCARD")
                     except (RespError, ConnectionError, OSError):
                         pass
+                    # Name the command only, never its arguments:
+                    # an AUTH password must not ride out in an
+                    # error message.
                     raise RespError(
-                        "command was not queued: %r (%s)" % (argv, exc)
+                        "command was not queued: %s (%s)"
+                        % (argv[0], exc)
                     ) from exc
                 if queued != "QUEUED":
                     self._send_command(sock, reader, "DISCARD")
                     raise RespError(
-                        "command was not queued: %r" % (argv,)
+                        "command was not queued: %s" % (argv[0],)
                     )
             results = self._send_command(sock, reader, "EXEC")
             if results is None:
