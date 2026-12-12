@@ -4,7 +4,7 @@ The fake server implements just enough of cinder's surface (PING, SET,
 GET, DEL, KEYS, SCAN, DBSIZE, INCR, INCRBY, TTL, PTTL, EXISTS, EXPIRE, PEXPIRE, MSET, MGET,
 GETDEL, SETNX, SETEX, GETSET, LLEN, SCARD, HLEN,
 LPUSH, RPUSH, LPOP, RPOP, LMPOP, BLMPOP, BLPOP, BRPOP, LRANGE, LINDEX, LSET, LINSERT, LPUSHX, RPUSHX, LTRIM, LMOVE, BLMOVE, RPOPLPUSH, BRPOPLPUSH, SADD, SREM, SMEMBERS, SISMEMBER, SSCAN, SPOP, SDIFF, SDIFFSTORE, SINTER, SINTERSTORE, SINTERCARD, SUNION, SUNIONSTORE, SMOVE, HSET, HGET, HGETALL, HDEL, HEXISTS, HSTRLEN, HMGET, HSETNX, HINCRBY, HKEYS, HVALS, HINCRBYFLOAT, HSCAN, ZADD, ZRANGE, ZREVRANGE,
-ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
+ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZCOUNT, ZCARD, ZSCORE, ZMSCORE, ZUNION, ZUNIONSTORE, ZINTERCARD, ZINTERSTORE, ZDIFFSTORE, ZRANK, ZREM, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZINCRBY, ZPOPMIN, ZPOPMAX, ZMPOP, BZMPOP, BZPOPMIN, BZPOPMAX, ZRANDMEMBER, ZSCAN, GEOADD, GEODIST, GEOPOS, GEOHASH, GEOSEARCH, GEORADIUS, GEORADIUSBYMEMBER, GEORADIUS_RO, GEORADIUSBYMEMBER_RO, XADD, XRANGE, XREVRANGE, XLEN, XREAD, XGROUP, XREADGROUP, XACK, XCLAIM, XPENDING, XINFO, MULTI, EXEC, DISCARD, WATCH, UNWATCH)
 to prove the MCP layer works: the handshake, the tool list, a SET-then-GET round trip, and clean
 JSON-RPC errors when cinder is unreachable or a request is malformed.
 Keys in the fake store may also hold a list, set, dict, or sorted-set
@@ -4496,20 +4496,19 @@ class FakeCinder(threading.Thread):
                 if withscores:
                     flat.append(repr(value.members[member]))
             return "*%d\r\n" % len(flat) + "".join(self._bulk(v) for v in flat)
-        elif name == "ZRANGEBYLEX" and len(args) >= 3:
-            # Bounds are min first, or max first with REV, as in
-            # cinder: "-" is -inf (min only), "+" is +inf (max
-            # only), "[x" inclusive and "(x" exclusive. A bare
-            # member, the wrong infinity, or any other option
-            # (WITHSCORES included) is a syntax error. Members
-            # come back in lex order regardless of their scores;
-            # REV reverses that order before LIMIT applies.
-            value = self._get(args[0])
-            if value is None:
-                return "*0\r\n"
-            if not isinstance(value, ZSet):
-                return ("-WRONGTYPE Operation against a key holding the "
-                        "wrong kind of value\r\n")
+        elif name in ("ZRANGEBYLEX", "ZREVRANGEBYLEX") \
+                and len(args) >= 3:
+            # Bounds are min first, or max first with REV (and
+            # always max first for ZREVRANGEBYLEX, cinder 0.120.0's
+            # deprecated spelling, which takes no REV token of its
+            # own), as in cinder: "-" is -inf (min only), "+" is
+            # +inf (max only), "[x" inclusive and "(x" exclusive.
+            # A bare member, the wrong infinity, or any other
+            # option (WITHSCORES included) is a syntax error, and
+            # bounds parse before the key is looked up, as in real
+            # cinder. Members come back in lex order regardless of
+            # their scores; REV reverses that order before LIMIT
+            # applies.
 
             def parse_lex(text):
                 # Returns (kind, bound, exclusive), kind -1 = -inf,
@@ -4523,11 +4522,11 @@ class FakeCinder(threading.Thread):
                     return (0, text[1:], text.startswith("("))
                 return None
 
-            rev = False
+            rev = name == "ZREVRANGEBYLEX"
             offset, count = 0, -1
             i = 3
             seen_limit = False
-            seen_rev = False
+            seen_rev = rev
             while i < len(args):
                 opt = args[i].upper()
                 if opt == "REV":
@@ -4561,6 +4560,12 @@ class FakeCinder(threading.Thread):
             hi_kind, hi_bound, hi_excl = parsed_hi
             if lo_kind == 1 or hi_kind == -1:
                 return "-ERR syntax error\r\n"
+            value = self._get(args[0])
+            if value is None:
+                return "*0\r\n"
+            if not isinstance(value, ZSet):
+                return ("-WRONGTYPE Operation against a key holding the "
+                        "wrong kind of value\r\n")
             matches = []
             for member in sorted(value.members):
                 if lo_kind == 0:
@@ -6287,7 +6292,8 @@ class McpTests(unittest.TestCase):
                     "kv_xinfo_consumers", "kv_xtrim",
                     "kv_zadd", "kv_zrange", "kv_zrevrange",
                     "kv_zrangebyscore", "kv_zrevrangebyscore",
-                    "kv_zrangebylex", "kv_zlexcount", "kv_zcount",
+                    "kv_zrangebylex", "kv_zrevrangebylex",
+                    "kv_zlexcount", "kv_zcount",
                     "kv_zcard",
                     "kv_zscore", "kv_zmscore",
                     "kv_zrank", "kv_zrevrank", "kv_zrem",
@@ -21780,6 +21786,225 @@ class McpTests(unittest.TestCase):
         self.assertIn("1000", summary["results"][1]["error"])
         self.assertEqual(summary["results"][2]["result"], 1001)
 
+    def test_tools_call_zrevrangebylex(self):
+        self._call("tools/call", 1, {
+            "name": "kv_zadd",
+            "arguments": {"key": "words",
+                          "members": {"banana": 99, "apple": 1,
+                                      "cherry": 50, "apricot": 2,
+                                      "blueberry": 3}},
+        })
+        # No bounds: the whole set, highest lex order first
+        # regardless of score (banana scores 99 but sorts second
+        # from the bottom). One native ZREVRANGEBYLEX is sent.
+        self.fake.commands.clear()
+        whole = self._call("tools/call", 2, {
+            "name": "kv_zrevrangebylex",
+            "arguments": {"key": "words"},
+        })
+        self.assertEqual(
+            json.loads(whole["result"]["content"][0]["text"]),
+            ["cherry", "blueberry", "banana", "apricot", "apple"],
+        )
+        self.assertEqual(self.fake.commands, ["ZREVRANGEBYLEX"])
+        # Bounds are still given min then max, inclusive by
+        # default; cinder reads them max-first.
+        bounded = self._call("tools/call", 3, {
+            "name": "kv_zrevrangebylex",
+            "arguments": {"key": "words", "min": "[apricot",
+                          "max": "[blueberry"},
+        })
+        self.assertEqual(
+            json.loads(bounded["result"]["content"][0]["text"]),
+            ["blueberry", "banana", "apricot"],
+        )
+        # A leading '(' makes a bound exclusive.
+        exclusive = self._call("tools/call", 4, {
+            "name": "kv_zrevrangebylex",
+            "arguments": {"key": "words", "min": "(apricot",
+                          "max": "(blueberry"},
+        })
+        self.assertEqual(
+            json.loads(exclusive["result"]["content"][0]["text"]),
+            ["banana"],
+        )
+        # - / + as open ends mean no bound on that side.
+        open_ended = self._call("tools/call", 5, {
+            "name": "kv_zrevrangebylex",
+            "arguments": {"key": "words", "max": "[banana"},
+        })
+        self.assertEqual(
+            json.loads(open_ended["result"]["content"][0]["text"]),
+            ["banana", "apricot", "apple"],
+        )
+        # LIMIT pages through the reversed matches.
+        page = self._call("tools/call", 6, {
+            "name": "kv_zrevrangebylex",
+            "arguments": {"key": "words", "offset": 1, "count": 2},
+        })
+        self.assertEqual(
+            json.loads(page["result"]["content"][0]["text"]),
+            ["blueberry", "banana"],
+        )
+        # A min above the max, an empty range, and a missing key
+        # all return [].
+        for msg_id, arguments in (
+                (7, {"key": "words", "min": "[cherry",
+                     "max": "[apple"}),
+                (8, {"key": "words", "min": "[z"}),
+                (9, {"key": "ghost"})):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_zrevrangebylex", "arguments": arguments,
+            })
+            self.assertEqual(
+                reply["result"]["content"][0]["text"], "[]", arguments)
+
+    def test_tools_call_zrevrangebylex_rejects_bad_arguments(self):
+        cases = [
+            # Bad bounds: a bare member is a syntax error in
+            # cinder, as is the wrong infinity on a side, an empty
+            # bracket, and a non-string bound.
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "min": "apple"}},
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "min": "+"}},
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "max": "-"}},
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "min": "["}},
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "max": "("}},
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "min": 5}},
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "max": True}},
+            # Bad paging: wrong types, negative offset, count
+            # below -1, count over the 1000-member cap.
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "offset": -1}},
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "offset": "1"}},
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "count": 1.5}},
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "count": -2}},
+            {"name": "kv_zrevrangebylex",
+             "arguments": {"key": "z", "count": 1001}},
+            {"name": "kv_zrevrangebylex", "arguments": {}},
+        ]
+        for i, call in enumerate(cases):
+            reply = self._call("tools/call", i + 1, call)
+            self.assertIn("error", reply, call)
+            self.assertEqual(reply["error"]["code"], -32602, call)
+            if call["arguments"]:
+                self.assertIn("kv_zrevrangebylex",
+                              reply["error"]["message"], call)
+
+    def test_tools_call_zrevrangebylex_rejects_too_wide_a_range(self):
+        self._call("tools/call", 1, {
+            "name": "kv_zadd",
+            "arguments": {"key": "big",
+                          "members": {"m%04d" % i: i
+                                      for i in range(1001)}},
+        })
+        # No limit over 1001 matches fails instead of truncating.
+        reply = self._call("tools/call", 2, {
+            "name": "kv_zrevrangebylex", "arguments": {"key": "big"},
+        })
+        self.assertIn("error", reply)
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertIn("kv_zrevrangebylex returns at most 1000",
+                      reply["error"]["message"])
+        # The same range with an explicit count inside the cap
+        # works, highest member first.
+        page = self._call("tools/call", 3, {
+            "name": "kv_zrevrangebylex",
+            "arguments": {"key": "big", "count": 1000},
+        })
+        members = json.loads(page["result"]["content"][0]["text"])
+        self.assertEqual(len(members), 1000)
+        self.assertEqual(members[0], "m1000")
+        self.assertEqual(members[-1], "m0001")
+
+    def test_tools_call_zrevrangebylex_wrong_type_errors(self):
+        self._call("tools/call", 1, {
+            "name": "kv_set", "arguments": {"key": "plain", "value": "v"},
+        })
+        reply = self._call("tools/call", 2, {
+            "name": "kv_zrevrangebylex", "arguments": {"key": "plain"},
+        })
+        self.assertIn("error", reply)
+        self.assertIn("WRONGTYPE", reply["error"]["message"])
+
+    def test_tools_call_zrevrangebylex_in_plain_and_atomic_batch(self):
+        plain = self._call("tools/call", 1, {
+            "name": "kv_batch",
+            "arguments": {"ops": [
+                {"op": "kv_zadd", "key": "z",
+                 "members": {"a": 3, "b": 1, "c": 2}},
+                {"op": "kv_zrevrangebylex", "key": "z",
+                 "min": "[b"},
+                {"op": "kv_zrevrangebylex", "key": "z",
+                 "min": "(a", "max": "(c"},
+                {"op": "kv_zrevrangebylex", "key": "z",
+                 "offset": 1, "count": 1},
+            ]},
+        })
+        summary = json.loads(plain["result"]["content"][0]["text"])
+        self.assertEqual(summary["ok"], 4)
+        self.assertEqual(summary["results"][0]["result"], 3)
+        self.assertEqual(summary["results"][1]["result"], ["c", "b"])
+        self.assertEqual(summary["results"][2]["result"], ["b"])
+        self.assertEqual(summary["results"][3]["result"], ["b"])
+        self.fake.commands.clear()
+        atomic = self._call("tools/call", 2, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_zadd", "key": "z2",
+                 "members": {"x": 9, "y": 3}},
+                {"op": "kv_zrevrangebylex", "key": "z2"},
+                {"op": "kv_zrevrangebylex", "key": "ghost"},
+            ]},
+        })
+        summary = json.loads(atomic["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 3)
+        self.assertEqual(summary["results"][0]["result"], 2)
+        self.assertEqual(summary["results"][1]["result"], ["y", "x"])
+        self.assertEqual(summary["results"][2]["result"], [])
+        self.assertEqual(
+            self.fake.commands,
+            ["MULTI", "ZADD", "ZREVRANGEBYLEX", "ZREVRANGEBYLEX",
+             "EXEC"])
+        # A too-wide range inside an atomic batch is recorded as
+        # that op's error in place, while the rest still run.
+        wide = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_zadd", "key": "big",
+                 "members": {"m%04d" % i: i for i in range(1001)}},
+                {"op": "kv_zrevrangebylex", "key": "big"},
+                {"op": "kv_zcard", "key": "big"},
+            ]},
+        })
+        summary = json.loads(wide["result"]["content"][0]["text"])
+        self.assertTrue(summary["atomic"])
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["results"][0]["result"], 1001)
+        self.assertFalse(summary["results"][1]["ok"])
+        self.assertIn("kv_zrevrangebylex returns at most 1000",
+                      summary["results"][1]["error"])
+        self.assertEqual(summary["results"][2]["result"], 1001)
+
+    def test_prompts_get_write_safety_zrevrangebylex_is_a_read(self):
+        text = self._write_safety_text([
+            {"op": "kv_zrevrangebylex", "key": "a"},
+            {"op": "kv_set", "key": "a", "value": "v"},
+        ])
+        self.assertIn(
+            "op 0: kv_zrevrangebylex is a read, not a write", text)
+
     def test_tools_call_zcount_zrevrank(self):
         self._call("tools/call", 1, {
             "name": "kv_zadd",
@@ -32989,6 +33214,84 @@ class LiveCinderMigrationTests(unittest.TestCase):
             client.command("ZRANGEBYLEX", "lex:words", "-",
                            "+", "WITHSCORES")
         self.assertIn("syntax error", str(caught.exception))
+
+    def test_live_zrevrangebylex(self):
+        """kv_zrevrangebylex against a real cinder 0.120.0: reverse
+        lex order regardless of score, inclusive/exclusive bounds
+        given min then max (cinder reads them max-first), LIMIT
+        paging over the reversed matches, a min above the max and
+        a missing key answering [], WRONGTYPE on a string key —
+        plus the syntax errors cinder returns for a REV or
+        WITHSCORES token, which the tool never sends. Batchable,
+        plain and atomic."""
+        self.assertEqual(
+            self._tool("kv_zadd", {"key": "lex:rev",
+                                   "members": {"banana": 99,
+                                               "apple": 1,
+                                               "cherry": 50,
+                                               "date": 3}}),
+            4)
+        self.assertEqual(
+            self._tool("kv_zrevrangebylex", {"key": "lex:rev"}),
+            ["date", "cherry", "banana", "apple"])
+        self.assertEqual(
+            self._tool("kv_zrevrangebylex",
+                       {"key": "lex:rev", "min": "[banana",
+                        "max": "[cherry"}),
+            ["cherry", "banana"])
+        self.assertEqual(
+            self._tool("kv_zrevrangebylex",
+                       {"key": "lex:rev", "min": "(apple",
+                        "max": "(cherry"}),
+            ["banana"])
+        self.assertEqual(
+            self._tool("kv_zrevrangebylex",
+                       {"key": "lex:rev", "offset": 1, "count": 2}),
+            ["cherry", "banana"])
+        self.assertEqual(
+            self._tool("kv_zrevrangebylex",
+                       {"key": "lex:rev", "min": "[cherry",
+                        "max": "[banana"}),
+            [])
+        self.assertEqual(
+            self._tool("kv_zrevrangebylex", {"key": "lex:ghost"}), [])
+        # Plain and atomic batches carry the op too.
+        plain = self._tool("kv_batch", {"ops": [
+            {"op": "kv_zrevrangebylex", "key": "lex:rev",
+             "count": 2},
+        ]})
+        self.assertEqual(plain["results"][0]["result"],
+                         ["date", "cherry"])
+        atomic = self._tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_zrevrangebylex", "key": "lex:rev",
+             "min": "[cherry"},
+            {"op": "kv_zrevrangebylex", "key": "lex:ghost"},
+        ]})
+        self.assertEqual(atomic["results"][0]["result"],
+                         ["date", "cherry"])
+        self.assertEqual(atomic["results"][1]["result"], [])
+        # WRONGTYPE on a string key, and a bare member or the
+        # wrong infinity failing as invalid params.
+        self.assertEqual(
+            self._tool("kv_set", {"key": "lex:plain", "value": "v"}),
+            "OK")
+        for arguments in ({"key": "lex:plain"},
+                          {"key": "lex:rev", "min": "apple"},
+                          {"key": "lex:rev", "min": "+"},
+                          {"key": "lex:rev", "max": "-"}):
+            reply = self._call("tools/call", 99, {
+                "name": "kv_zrevrangebylex", "arguments": arguments})
+            self.assertIn("error", reply, arguments)
+        # Cinder takes no REV or WITHSCORES on ZREVRANGEBYLEX: ask
+        # it directly and confirm the syntax errors, so the tool's
+        # choice not to offer either stays grounded.
+        from cinder_mcp.resp import RespError
+        client = RespClient("127.0.0.1", self.PORT)
+        for extra in ("REV", "WITHSCORES"):
+            with self.assertRaises(RespError) as caught:
+                client.command("ZREVRANGEBYLEX", "lex:rev", "+",
+                               "-", extra)
+            self.assertIn("syntax error", str(caught.exception))
 
     def test_live_zlexcount(self):
         """kv_zlexcount against a real cinder: the native ZLEXCOUNT

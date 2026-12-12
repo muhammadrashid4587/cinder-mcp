@@ -1048,6 +1048,21 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_zrevrangebylex",
+        "description": "Members of a sorted set whose names fall in a lex range, highest lex order first: ZREVRANGEBYLEX key max min [LIMIT offset count] (cinder 0.120.0), the deprecated max-first spelling of ZRANGEBYLEX ... REV. `min` and `max` default to \"-\" and \"+\"; pass \"[a\" for an inclusive bound, \"(a\" for an exclusive one, \"-\" for no lower bound and \"+\" for no upper bound — bounds are still given min then max, cinder reads them max-first, and a bare member name is a syntax error in cinder, as is the wrong infinity on a side. Members come back in reverse lex order regardless of their scores, and cinder has no REV or WITHSCORES for this command. Pass offset/count to page through the matches (count defaults to all); at most 1000 members per call, so narrow the range or pass a smaller count for a larger set.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "min": {"type": "string"},
+                "max": {"type": "string"},
+                "offset": {"type": "integer"},
+                "count": {"type": "integer"},
+            },
+            "required": ["key"],
+        },
+    },
+    {
         "name": "kv_zlexcount",
         "description": "The number of members of a sorted set whose names fall in a lex range: ZLEXCOUNT key min max. `min` and `max` default to \"-\" and \"+\"; pass \"[a\" for an inclusive bound, \"(a\" for an exclusive one, \"-\" for no lower bound and \"+\" for no upper bound — a bare member name is a syntax error in cinder, as is the wrong infinity on a side. There is no REV and no LIMIT: the count does not depend on order, and cinder counts server-side, so there is no member cap and a range holding any number of members counts honestly. Returns 0 when the key does not exist or the range is empty, including a finite min above the max.",
         "inputSchema": {
@@ -2149,7 +2164,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2294,7 +2309,7 @@ BATCHABLE_TOOLS = {
     "kv_xinfo_stream", "kv_xinfo_groups", "kv_xinfo_consumers",
     "kv_xtrim",
     "kv_zadd", "kv_zrange", "kv_zrevrange", "kv_zrangebyscore",
-    "kv_zrevrangebyscore", "kv_zrangebylex",
+    "kv_zrevrangebyscore", "kv_zrangebylex", "kv_zrevrangebylex",
     "kv_zlexcount", "kv_zcount", "kv_zcard",
     "kv_zscore", "kv_zmscore", "kv_zrank", "kv_zrevrank", "kv_zrem",
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
@@ -2431,7 +2446,7 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_xinfo_stream", "kv_xinfo_groups", "kv_xinfo_consumers",
     "kv_xtrim",
     "kv_zadd", "kv_zrange", "kv_zrevrange", "kv_zrangebyscore",
-    "kv_zrevrangebyscore", "kv_zrangebylex",
+    "kv_zrevrangebyscore", "kv_zrangebylex", "kv_zrevrangebylex",
     "kv_zlexcount", "kv_zcount", "kv_zcard",
     "kv_zscore", "kv_zmscore", "kv_zrank", "kv_zrevrank", "kv_zrem",
     "kv_zremrangebyscore", "kv_zremrangebyrank", "kv_zremrangebylex",
@@ -2666,9 +2681,10 @@ def _call_batch_atomic(client, ops, watch=None):
                               % (op_name, MAX_ZRANGE_MEMBERS)})
                 continue
             value = members
-        elif op_name == "kv_zrangebylex":
-            # ZRANGEBYLEX came back as a flat list inside the
-            # transaction; shape it like the standalone tool does.
+        elif op_name in ("kv_zrangebylex", "kv_zrevrangebylex"):
+            # ZRANGEBYLEX / ZREVRANGEBYLEX came back as a flat list
+            # inside the transaction; shape it like the standalone
+            # tool does.
             # A range wider than the cap is recorded as this op's
             # error, in place, like an EXEC-time failure — the rest
             # still run.
@@ -2676,9 +2692,9 @@ def _call_batch_atomic(client, ops, watch=None):
             if len(members) > MAX_ZRANGE_MEMBERS:
                 results.append(
                     {"op": op_name, "ok": False,
-                     "error": "kv_zrangebylex returns at most %d "
+                     "error": "%s returns at most %d "
                               "members; narrow the range or pass a limit"
-                              % MAX_ZRANGE_MEMBERS})
+                              % (op_name, MAX_ZRANGE_MEMBERS)})
                 continue
             value = members
         elif op_name == "kv_xrange":
@@ -3954,6 +3970,15 @@ def _op_argv(name, args):
         if rev:
             cmd.append("REV")
         return cmd
+    if name == "kv_zrevrangebylex":
+        key, min_b, max_b, offset, count = _zrevrangebylex_args(args)
+        # ZREVRANGEBYLEX takes its bounds max-first, as in cinder,
+        # and no REV token; the reply is capped at
+        # MAX_ZRANGE_MEMBERS members the same way as
+        # kv_zrangebylex (see above).
+        probe = count if count >= 0 else MAX_ZRANGE_MEMBERS + 1
+        return ["ZREVRANGEBYLEX", key, max_b, min_b,
+                "LIMIT", offset, probe]
     if name == "kv_zlexcount":
         key, min_b, max_b = _zlexcount_args(args)
         return ["ZLEXCOUNT", key, min_b, max_b]
@@ -6997,40 +7022,63 @@ def _format_lex_bound(value, side, tool="kv_zrangebylex"):
     )
 
 
-def _zrangebylex_args(args):
-    """Validate a kv_zrangebylex call: (key, min, max, rev, offset,
-    count). min defaults to "-" and max to "+", as in Redis; offset
-    defaults to 0 and count to -1, meaning all matches from the
-    offset. count is at most MAX_ZRANGE_MEMBERS, and an offset below
-    0 or a count below -1 fails the call instead of sending a
-    half-formed ZRANGEBYLEX. There is no withscores: cinder reads
-    WITHSCORES as a syntax error, so the tool does not offer it."""
+def _lex_range_args(args, tool, allow_rev):
+    """Validate a lex-range call for `tool`: (key, min, max, rev,
+    offset, count). min defaults to "-" and max to "+", as in
+    Redis; offset defaults to 0 and count to -1, meaning all
+    matches from the offset. count is at most MAX_ZRANGE_MEMBERS,
+    and an offset below 0 or a count below -1 fails the call
+    instead of sending a half-formed command. There is no
+    withscores: cinder reads WITHSCORES as a syntax error, so
+    neither tool offers it. kv_zrevrangebylex takes no rev either
+    (cinder reads a REV token on ZREVRANGEBYLEX as a syntax
+    error); its rev is always true."""
     key = _require(args, "key")
-    min_b = _format_lex_bound(args.get("min", "-"), "min")
-    max_b = _format_lex_bound(args.get("max", "+"), "max")
-    rev = args.get("rev", False)
-    if not isinstance(rev, bool):
-        raise ValueError("kv_zrangebylex rev must be true or false")
+    min_b = _format_lex_bound(args.get("min", "-"), "min", tool)
+    max_b = _format_lex_bound(args.get("max", "+"), "max", tool)
+    if allow_rev:
+        rev = args.get("rev", False)
+        if not isinstance(rev, bool):
+            raise ValueError("%s rev must be true or false" % tool)
+    else:
+        rev = True
     offset = args.get("offset", 0)
     if isinstance(offset, bool) or not isinstance(offset, int):
-        raise ValueError("kv_zrangebylex offset must be an integer")
+        raise ValueError("%s offset must be an integer" % tool)
     if offset < 0:
-        raise ValueError("kv_zrangebylex offset must be 0 or more")
+        raise ValueError("%s offset must be 0 or more" % tool)
     count = args.get("count", -1)
     if isinstance(count, bool) or not isinstance(count, int):
-        raise ValueError("kv_zrangebylex count must be an integer")
+        raise ValueError("%s count must be an integer" % tool)
     if count < -1:
-        raise ValueError("kv_zrangebylex count must be -1 or more")
+        raise ValueError("%s count must be -1 or more" % tool)
     if count > MAX_ZRANGE_MEMBERS:
         raise ValueError(
-            "kv_zrangebylex returns at most %d members; narrow the "
-            "range or pass a smaller count" % MAX_ZRANGE_MEMBERS
+            "%s returns at most %d members; narrow the "
+            "range or pass a smaller count" % (tool, MAX_ZRANGE_MEMBERS)
         )
     return key, min_b, max_b, rev, offset, count
 
 
-def _zrangebylex_result(flat):
-    """Shape a flat ZRANGEBYLEX reply into the tool's return value,
+def _zrangebylex_args(args):
+    """Validate a kv_zrangebylex call: (key, min, max, rev, offset,
+    count). See _lex_range_args."""
+    return _lex_range_args(args, "kv_zrangebylex", True)
+
+
+def _zrevrangebylex_args(args):
+    """Validate a kv_zrevrangebylex call: (key, min, max, offset,
+    count). Bounds are still given min then max; _op_argv sends
+    them max-first, as ZREVRANGEBYLEX reads them. See
+    _lex_range_args."""
+    key, min_b, max_b, _rev, offset, count = _lex_range_args(
+        args, "kv_zrevrangebylex", False)
+    return key, min_b, max_b, offset, count
+
+
+def _zrangebylex_result(flat, tool="kv_zrangebylex"):
+    """Shape a flat ZRANGEBYLEX / ZREVRANGEBYLEX reply into the
+    tool's return value,
     a list of member names in lex order, and fail when the probe
     asked for one extra member and got it — the range holds more
     than MAX_ZRANGE_MEMBERS members, so the caller must narrow it
@@ -7038,8 +7086,8 @@ def _zrangebylex_result(flat):
     members = _zrange_result(flat, False)
     if len(members) > MAX_ZRANGE_MEMBERS:
         raise ValueError(
-            "kv_zrangebylex returns at most %d members; narrow the "
-            "range or pass a limit" % MAX_ZRANGE_MEMBERS
+            "%s returns at most %d members; narrow the "
+            "range or pass a limit" % (tool, MAX_ZRANGE_MEMBERS)
         )
     return members
 
@@ -7051,6 +7099,18 @@ def _call_zrangebylex(client, args):
     the set is untouched, so the audit treats it as a read op."""
     return _zrangebylex_result(
         client.command(*_op_argv("kv_zrangebylex", args)) or []
+    )
+
+
+def _call_zrevrangebylex(client, args):
+    """kv_zrevrangebylex: run ZREVRANGEBYLEX and shape the reply.
+    The argv always carries a LIMIT (see _op_argv), so a range
+    wider than the cap is caught from the reply. The call is
+    read-only: the set is untouched, so the audit treats it as a
+    read op."""
+    return _zrangebylex_result(
+        client.command(*_op_argv("kv_zrevrangebylex", args)) or [],
+        "kv_zrevrangebylex",
     )
 
 
@@ -8388,6 +8448,8 @@ def _call_single(client, name, args):
         return _call_zrevrangebyscore(client, args)
     if name == "kv_zrangebylex":
         return _call_zrangebylex(client, args)
+    if name == "kv_zrevrangebylex":
+        return _call_zrevrangebylex(client, args)
     if name == "kv_zcount":
         return _call_zcount(client, args)
     if name == "kv_zrevrank":
