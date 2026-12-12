@@ -378,7 +378,7 @@ TOOLS = [
     },
     {
         "name": "kv_config_get",
-        "description": "Read cinder's server parameters: CONFIG GET pattern [pattern ...] (cinder 0.139.0). Takes an optional `patterns` list of glob patterns (`*` and `?` only, case-insensitive; at most 1000), defaulting to `[\"*\"]` for every parameter, and answers an object of name to value for the parameters cinder actually has: `port`, `dir`, `databases` (always \"1\"), `appendonly` (always \"yes\"), `appendfsync`, `requirepass`, `masterauth`, `max-entries` (cinder's key-count limit, not Redis's byte-denominated `maxmemory`, which cinder does not have and never lists), `repl-backlog-size` and `threads`. Each parameter appears once however the patterns overlap, an unmatched pattern contributes nothing (so no match answers an empty object), and a parameter cinder does not implement is absent rather than reported with an invented value. Honest warning: like Redis, cinder answers `requirepass` and `masterauth` in plain text, so a `*` read returns the configured passwords — narrow the patterns when that matters. Values are strings, as cinder sends them. A read: it changes nothing, and answers during a kv_client_pause WRITE pause. A `patterns` that is not a non-empty list of at most 1000 strings fails as invalid params and sends nothing. Batchable, plain and atomic",
+        "description": "Read cinder's server parameters: CONFIG GET pattern [pattern ...] (cinder 0.139.0). Takes an optional `patterns` list of glob patterns (`*` and `?` only, case-insensitive; at most 1000), defaulting to `[\"*\"]` for every parameter, and answers an object of name to value for the parameters cinder actually has: `port`, `dir`, `databases` (always \"1\"), `appendonly` (always \"yes\"), `appendfsync`, `requirepass`, `masterauth`, `max-entries` (cinder's key-count limit, not Redis's byte-denominated `maxmemory`, which cinder does not have and never lists), `repl-backlog-size`, `threads`, and (cinder 0.140.0) `slowlog-log-slower-than` / `slowlog-max-len`, the kv_slowlog_* threshold and capacity. Each parameter appears once however the patterns overlap, an unmatched pattern contributes nothing (so no match answers an empty object), and a parameter cinder does not implement is absent rather than reported with an invented value. Honest warning: like Redis, cinder answers `requirepass` and `masterauth` in plain text, so a `*` read returns the configured passwords — narrow the patterns when that matters. Values are strings, as cinder sends them. A read: it changes nothing, and answers during a kv_client_pause WRITE pause. A `patterns` that is not a non-empty list of at most 1000 strings fails as invalid params and sends nothing. Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -389,7 +389,7 @@ TOOLS = [
     },
     {
         "name": "kv_config_set",
-        "description": "Set cinder's server parameters at runtime: CONFIG SET parameter value [parameter value ...] (cinder 0.139.0). Takes a required `parameters` object of parameter names to values (strings, or integers for the numeric ones; at most 100 pairs, at least one) and answers OK. Only four parameters are settable at runtime: `appendfsync` (`\"always\"` or `\"everysec\"`, any case; `\"no\"` is refused — cinder will not stop fsyncing the AOF), `requirepass` and `masterauth` (an empty string clears; a new `requirepass` gates new connections and kv_reset at once while already-authenticated connections stay authenticated, so setting one this bridge's CINDER_PASSWORD does not match locks later tool calls out with NOAUTH, and clearing one removes the password gate entirely), and `max-entries` (a non-negative integer, 0 = unlimited; a lowered limit evicts from the next write on). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer cinder's error naming the startup flag; an unknown parameter (Redis's `maxmemory` included) is cinder's Unknown option error. Every pair is validated before any is applied, so one bad pair changes nothing. Per-node admin state: never AOF-logged or replicated, and it does not persist across a restart; held during a kv_client_pause WRITE pause like other writes. Parameter names and values are cinder's to judge — only a malformed `parameters` object fails as invalid params before anything is sent, and its values are never echoed in an error. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC)",
+        "description": "Set cinder's server parameters at runtime: CONFIG SET parameter value [parameter value ...] (cinder 0.139.0). Takes a required `parameters` object of parameter names to values (strings, or integers for the numeric ones; at most 100 pairs, at least one) and answers OK. Only six parameters are settable at runtime: `appendfsync` (`\"always\"` or `\"everysec\"`, any case; `\"no\"` is refused — cinder will not stop fsyncing the AOF), `requirepass` and `masterauth` (an empty string clears; a new `requirepass` gates new connections and kv_reset at once while already-authenticated connections stay authenticated, so setting one this bridge's CINDER_PASSWORD does not match locks later tool calls out with NOAUTH, and clearing one removes the password gate entirely), `max-entries` (a non-negative integer, 0 = unlimited; a lowered limit evicts from the next write on), and (cinder 0.140.0) `slowlog-log-slower-than` (integer microseconds, 0 = log everything, negative = disabled) and `slowlog-max-len` (non-negative, 0 = record nothing; lowering it drops the oldest slow log entries at once). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer cinder's error naming the startup flag; an unknown parameter (Redis's `maxmemory` included) is cinder's Unknown option error. Every pair is validated before any is applied, so one bad pair changes nothing. Per-node admin state: never AOF-logged or replicated, and it does not persist across a restart; held during a kv_client_pause WRITE pause like other writes. Parameter names and values are cinder's to judge — only a malformed `parameters` object fails as invalid params before anything is sent, and its values are never echoed in an error. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC)",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -401,6 +401,40 @@ TOOLS = [
     {
         "name": "kv_config_help",
         "description": "The CONFIG subcommands cinder implements: CONFIG HELP (cinder 0.139.0). Takes no arguments and returns cinder's help as a list of lines. GET is kv_config_get and SET is kv_config_set; RESETSTAT and REWRITE are listed as not supported — cinder's counters are kept per subsystem with no single reset, and there is no config file to rewrite since settings come from the command line — so those subcommands answer that honest error in cinder and are not exposed as tools here rather than dressed up as pretend successes. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "kv_slowlog_get",
+        "description": "The newest slow log entries: SLOWLOG GET [count] (cinder 0.140.0). Takes an optional `count` (at most 1000; a negative count means every entry, 0 means none) and answers the newest entries first — 10 by default, as cinder does — each as an object with `id`, `timestamp` (Unix seconds, when the command finished), `duration_us` (execution microseconds; network and reply time are not measured, and a queued command is timed when EXEC runs it), `command` (the argument list as recorded: at most 32 arguments, each truncated past 128 bytes with a '... (N more bytes)' suffix, so a huge value cannot bloat the log — and a recorded SET or AUTH argument is in there in plain text, so treat entries as sensitive), `client_addr` (the ip:port that ran it) and `client_name` (empty when unnamed). What gets recorded is set by kv_config_set: `slowlog-log-slower-than` (default 10000 microseconds, 0 logs everything, negative disables) and `slowlog-max-len` (default 128, 0 records nothing, the newest kept). SLOWLOG itself is never recorded, and neither are the per-client family (CLIENT/AUTH/HELLO), transaction control, or the blocking commands, whose wait is not execution; a command that errored is recorded like any other, and a command applied from the replication link is recorded on the replica with the primary's address. Ids increase for the life of the process and are not reset by kv_slowlog_reset. Per-node admin state: never AOF-logged or replicated, not persisted across a restart. A read: it changes nothing and answers during a kv_client_pause WRITE pause. A `count` that is not an integer, or over 1000, fails as invalid params and sends nothing; a log holding more than 1000 entries asked for all at once fails the same way — pass a count. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "kv_slowlog_len",
+        "description": "How many entries the slow log holds: SLOWLOG LEN (cinder 0.140.0). Takes no arguments and answers the entry count, at most the `slowlog-max-len` capacity kv_config_set controls (default 128). A read: it changes nothing, is itself never recorded, and answers during a kv_client_pause WRITE pause. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "kv_slowlog_reset",
+        "description": "Drop every slow log entry: SLOWLOG RESET (cinder 0.140.0). Takes no arguments and answers OK. The entries are gone for good — there is no undo and nothing is persisted — but entry ids keep increasing, so a gap in ids afterwards means a reset (or trimming at the `slowlog-max-len` capacity), not lost data. No key changes, and the threshold and capacity (kv_config_set's `slowlog-log-slower-than` / `slowlog-max-len`) are untouched. Per-node admin state: never AOF-logged or replicated. Held during a kv_client_pause WRITE pause like other writes. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC)",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "kv_slowlog_help",
+        "description": "The SLOWLOG subcommands cinder implements: SLOWLOG HELP (cinder 0.140.0). Takes no arguments and returns cinder's help as a list of lines. GET is kv_slowlog_get, LEN is kv_slowlog_len and RESET is kv_slowlog_reset — the family is complete, with no not-implemented tail; the threshold and capacity are kv_config_set's `slowlog-log-slower-than` and `slowlog-max-len` parameters. Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -2582,7 +2616,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_kill, kv_client_pause, kv_client_unpause, kv_client_tracking, kv_client_trackinginfo, kv_client_getredir, kv_client_caching, kv_client_no_evict, kv_client_no_touch, kv_client_reply, kv_client_unblock, kv_client_help, kv_memory_usage, kv_memory_help, kv_config_get, kv_config_set, kv_config_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_kill, kv_client_pause, kv_client_unpause, kv_client_tracking, kv_client_trackinginfo, kv_client_getredir, kv_client_caching, kv_client_no_evict, kv_client_no_touch, kv_client_reply, kv_client_unblock, kv_client_help, kv_memory_usage, kv_memory_help, kv_config_get, kv_config_set, kv_config_help, kv_slowlog_get, kv_slowlog_len, kv_slowlog_reset, kv_slowlog_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2718,6 +2752,8 @@ BATCHABLE_TOOLS = {
     "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_kill", "kv_client_pause", "kv_client_unpause", "kv_client_tracking", "kv_client_trackinginfo", "kv_client_getredir", "kv_client_caching", "kv_client_no_evict", "kv_client_no_touch", "kv_client_reply", "kv_client_unblock", "kv_client_help",
     "kv_memory_usage", "kv_memory_help",
     "kv_config_get", "kv_config_set", "kv_config_help",
+    "kv_slowlog_get", "kv_slowlog_len", "kv_slowlog_reset",
+    "kv_slowlog_help",
     "kv_sort", "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
@@ -2864,7 +2900,9 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_randomkey", "kv_select", "kv_auth", "kv_hello",
     "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_kill", "kv_client_pause", "kv_client_unpause", "kv_client_tracking", "kv_client_trackinginfo", "kv_client_getredir", "kv_client_caching", "kv_client_no_evict", "kv_client_no_touch", "kv_client_reply", "kv_client_unblock", "kv_client_help",
     "kv_memory_usage", "kv_memory_help",
-    "kv_config_get", "kv_config_set", "kv_config_help", "kv_sort",
+    "kv_config_get", "kv_config_set", "kv_config_help",
+    "kv_slowlog_get", "kv_slowlog_len", "kv_slowlog_reset",
+    "kv_slowlog_help", "kv_sort",
     "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
@@ -3020,6 +3058,20 @@ def _call_batch_atomic(client, ops, watch=None):
             # list inside the transaction; shape it into an
             # object like the standalone tool does.
             value = _config_result(reply or [])
+        elif op_name == "kv_slowlog_get":
+            # SLOWLOG GET came back as raw six-element
+            # entry arrays inside the transaction; shape
+            # them into objects like the standalone tool
+            # does. A log wider than the cap is recorded
+            # as this op's error, in place — the rest
+            # still run.
+            try:
+                value = _slowlog_result(reply or [])
+            except ValueError as exc:
+                results.append(
+                    {"op": op_name, "ok": False,
+                     "error": str(exc)})
+                continue
         elif op_name == "kv_hgetall":
             # HGETALL came back as a flat [field, value, ...] list
             # inside the transaction; shape it into a dict like the
@@ -3886,6 +3938,31 @@ def _op_argv(name, args):
         # cinder answers them with the honest not-supported
         # error.
         return ["CONFIG", "HELP"]
+    if name == "kv_slowlog_get":
+        # SLOWLOG GET [count] — one native command
+        # (cinder 0.140.0). Validated by _slowlog_get_args
+        # so a bad count fails as invalid params and sends
+        # nothing; the count is sent only when given
+        # (cinder's default is the newest 10, a negative
+        # count every entry).
+        count = _slowlog_get_args(args)
+        cmd = ["SLOWLOG", "GET"]
+        if count is not None:
+            cmd.append(count)
+        return cmd
+    if name == "kv_slowlog_len":
+        # SLOWLOG LEN — one native command (cinder
+        # 0.140.0), no arguments.
+        return ["SLOWLOG", "LEN"]
+    if name == "kv_slowlog_reset":
+        # SLOWLOG RESET — one native command (cinder
+        # 0.140.0), no arguments; drops the entries, not
+        # the id counter.
+        return ["SLOWLOG", "RESET"]
+    if name == "kv_slowlog_help":
+        # SLOWLOG HELP — one native command (cinder
+        # 0.140.0), no arguments; the family is complete.
+        return ["SLOWLOG", "HELP"]
     if name in ("kv_sort", "kv_sort_ro"):
         # SORT key [BY pattern] [LIMIT offset count]
         # [GET pattern ...] [ASC|DESC] [ALPHA]
@@ -9205,7 +9282,7 @@ def _memory_usage_args(args):
 
 # At most this many glob patterns one kv_config_get call
 # sends, and at most this many parameter pairs one
-# kv_config_set call sends: cinder has ten parameters, so
+# kv_config_set call sends: cinder has twelve parameters, so
 # both caps are generous and only stop a runaway call.
 MAX_CONFIG_PATTERNS = 1000
 MAX_CONFIG_PARAMETERS = 100
@@ -9274,6 +9351,55 @@ def _config_result(reply):
     flat = list(reply or [])
     return {flat[i]: flat[i + 1]
             for i in range(0, len(flat) - 1, 2)}
+
+
+# At most this many slow log entries one kv_slowlog_get
+# call returns: the default capacity is 128, so the cap
+# only bites when slowlog-max-len was raised far past it
+# and every entry is asked for at once.
+MAX_SLOWLOG_ENTRIES = 1000
+
+
+def _slowlog_get_args(args):
+    """Validate a kv_slowlog_get call: the count, or None
+    for cinder's default (the newest 10). A negative count
+    means every entry and 0 none, as in cinder; a count
+    over MAX_SLOWLOG_ENTRIES fails here as invalid params
+    instead of asking for a reply the tool would refuse
+    to hand back."""
+    count = args.get("count")
+    if count is not None and (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or count > MAX_SLOWLOG_ENTRIES):
+        raise ValueError(
+            "kv_slowlog_get count must be an integer of at "
+            "most %d (negative for every entry)"
+            % MAX_SLOWLOG_ENTRIES)
+    return count
+
+
+def _slowlog_result(reply):
+    """Shape a SLOWLOG GET reply — raw [id, timestamp,
+    duration-us, argv, client-addr, client-name] entries,
+    newest first — into a list of objects, like
+    _config_result shapes CONFIG GET. A reply wider than
+    MAX_SLOWLOG_ENTRIES (every entry asked for from a log
+    whose capacity was raised past the cap) fails instead
+    of handing back an unbounded list."""
+    entries = list(reply or [])
+    if len(entries) > MAX_SLOWLOG_ENTRIES:
+        raise ValueError(
+            "kv_slowlog_get returns at most %d entries; "
+            "pass a count" % MAX_SLOWLOG_ENTRIES)
+    return [
+        {"id": entry[0], "timestamp": entry[1],
+         "duration_us": entry[2],
+         "command": list(entry[3]),
+         "client_addr": entry[4],
+         "client_name": entry[5]}
+        for entry in entries
+    ]
 
 
 def _dump_args(args):
@@ -10073,6 +10199,9 @@ def _call_single(client, name, args):
         return _call_client_reply(client, args)
     if name == "kv_config_get":
         return _config_result(
+            client.command(*_op_argv(name, args)))
+    if name == "kv_slowlog_get":
+        return _slowlog_result(
             client.command(*_op_argv(name, args)))
     if name in ("kv_sort", "kv_sort_ro"):
         return _call_sort(client, args, name)

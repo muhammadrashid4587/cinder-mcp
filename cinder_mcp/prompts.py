@@ -177,6 +177,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_client_tracking", "kv_client_caching",
     "kv_client_no_evict", "kv_client_no_touch",
     "kv_client_reply", "kv_client_unblock", "kv_config_set",
+    "kv_slowlog_reset",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
@@ -198,6 +199,8 @@ WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
                          "kv_client_getredir", "kv_client_help",
                          "kv_memory_usage", "kv_memory_help",
                          "kv_config_get", "kv_config_help",
+                         "kv_slowlog_get", "kv_slowlog_len",
+                         "kv_slowlog_help",
                          "kv_sort_ro", "kv_dump",
                          "kv_ttl", "kv_pttl",
                          "kv_exists", "kv_type",
@@ -6018,12 +6021,13 @@ def _audit_client_unblock(client, op):
            else "as its own timeout would"))
 
 
-# The parameters cinder 0.139.0 knows, split by whether
+# The parameters cinder 0.140.0 knows, split by whether
 # CONFIG SET can move them at runtime. The audit judges a
 # kv_config_set against these and the live values, mirroring
 # cinder's own validation, without ever sending the SET.
 _CONFIG_SETTABLE = ("appendfsync", "requirepass", "masterauth",
-                    "max-entries")
+                    "max-entries", "slowlog-log-slower-than",
+                    "slowlog-max-len")
 _CONFIG_FIXED = ("port", "dir", "databases", "appendonly",
                  "repl-backlog-size", "threads")
 
@@ -6047,9 +6051,18 @@ def _audit_config_set(client, op):
     starts at the next write. Weakening appendfsync from
     always to everysec, moving masterauth, or lowering
     max-entries while it still covers the keyspace is
-    caution. Raising a limit, removing it, strengthening
-    appendfsync, or setting a parameter to the value it
-    already holds is safe. The probe is a snapshot: the
+    caution. Disabling the slow log (a negative
+    slowlog-log-slower-than), logging every command (0),
+    lowering the threshold, recording nothing
+    (slowlog-max-len 0, which also drops the entries held
+    now), or lowering the capacity — dropping the oldest
+    entries at once when it falls below the live length,
+    probed with SLOWLOG LEN — is caution: observability
+    is lost, and a lower threshold records more command
+    arguments, values included, in plain text. Raising a
+    limit or the threshold, removing a limit, re-enabling
+    the slow log, strengthening appendfsync, or setting a
+    parameter to the value it already holds is safe. The probe is a snapshot: the
     configuration and the key count can move between the
     audit and the run."""
     try:
@@ -6063,6 +6076,10 @@ def _audit_config_set(client, op):
     if any(param.lower() == "max-entries"
            for param, _value in pairs):
         dbsize = client.command("DBSIZE")
+    slowlog_len = None
+    if any(param.lower() == "slowlog-max-len"
+           for param, _value in pairs):
+        slowlog_len = client.command("SLOWLOG", "LEN")
     rank = {"safe": 0, "caution": 1, "risky": 2}
     verdict = "safe"
     fragments = []
@@ -6148,6 +6165,107 @@ def _audit_config_set(client, op):
                     "still fit; writes past the limit evict)"
                     % (held or "unlimited", wanted, dbsize))
             continue
+        if name == "slowlog-log-slower-than":
+            digits = value[1:] if value[:1] in ("+", "-") \
+                else value
+            if not digits.isdigit() or int(digits) > \
+                    9223372036854775807:
+                verdict = "risky"
+                would_fail = True
+                fragments.append(
+                    "slowlog-log-slower-than %r is refused: "
+                    "want an integer number of microseconds "
+                    "(0 = log everything, negative = "
+                    "disabled)" % value)
+                continue
+            wanted = int(value)
+            held = int(now) if now.lstrip("-").isdigit() \
+                else 10000
+            if wanted == held:
+                fragments.append(
+                    "slowlog-log-slower-than already %d, "
+                    "no-op" % held)
+            elif wanted < 0:
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "slowlog-log-slower-than %d -> %d "
+                    "disables the slow log: slow commands "
+                    "stop being recorded" % (held, wanted))
+            elif wanted == 0:
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "slowlog-log-slower-than %d -> 0 logs "
+                    "every command, arguments and values "
+                    "included, until the log fills" % held)
+            elif held < 0:
+                fragments.append(
+                    "slowlog-log-slower-than %d -> %d "
+                    "re-enables the slow log"
+                    % (held, wanted))
+            elif wanted < held:
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "slowlog-log-slower-than %d -> %d "
+                    "lowers the threshold: more commands "
+                    "are recorded, arguments and values "
+                    "included" % (held, wanted))
+            else:
+                fragments.append(
+                    "slowlog-log-slower-than %d -> %d "
+                    "raises the threshold: fewer commands "
+                    "are recorded" % (held, wanted))
+            continue
+        if name == "slowlog-max-len":
+            digits = value[1:] if value.startswith("+") \
+                else value
+            if not digits.isdigit() or int(digits) > \
+                    9223372036854775807:
+                verdict = "risky"
+                would_fail = True
+                fragments.append(
+                    "slowlog-max-len %r is refused: want a "
+                    "non-negative integer (0 = record "
+                    "nothing)" % value)
+                continue
+            wanted = int(digits)
+            held = int(now) if now.isdigit() else 128
+            if wanted == held:
+                fragments.append(
+                    "slowlog-max-len already %d, no-op"
+                    % held)
+            elif wanted == 0:
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "slowlog-max-len %d -> 0 records "
+                    "nothing and drops the %d entries held "
+                    "now" % (held, slowlog_len or 0))
+            elif wanted > held:
+                fragments.append(
+                    "slowlog-max-len %d -> %d raises the "
+                    "slow log capacity" % (held, wanted))
+            elif slowlog_len is not None and \
+                    wanted < slowlog_len:
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "slowlog-max-len %d -> %d is below the "
+                    "%d entries held now: the oldest %d "
+                    "drop at once"
+                    % (held, wanted, slowlog_len,
+                       slowlog_len - wanted))
+            else:
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "slowlog-max-len %d -> %d lowers the "
+                    "slow log capacity (the %d entries "
+                    "held now still fit)"
+                    % (held, wanted, slowlog_len or 0))
+            continue
         # requirepass / masterauth: judge the move, never
         # print either value.
         if value == now:
@@ -6191,6 +6309,28 @@ def _audit_config_set(client, op):
                  "applying any, so the whole SET changes "
                  "nothing")
     return verdict, line
+
+
+def _audit_slowlog_reset(client, op):
+    """Audit one kv_slowlog_reset op: it drops the slow
+    log's entries, so the live length is probed read-only
+    with SLOWLOG LEN — the audit never sends the RESET it
+    judges. An empty log is a safe no-op; dropping entries
+    is caution, not risky: no key changes and the ids keep
+    increasing, but the diagnostic history is gone for
+    good, nothing being persisted. The probe is a
+    snapshot: entries can arrive between the audit and
+    the run."""
+    held = client.command("SLOWLOG", "LEN")
+    if not held:
+        return "safe", (
+            "kv_slowlog_reset — no-op, the slow log is "
+            "already empty")
+    return "caution", (
+        "kv_slowlog_reset — drops the %d slow log "
+        "entr%s held now for good (nothing is persisted); "
+        "no key changes and entry ids keep increasing"
+        % (held, "y" if held == 1 else "ies"))
 
 
 def _audit_write_op(client, op):
@@ -6378,6 +6518,10 @@ def _audit_write_op(client, op):
         # against the live configuration (never printing a
         # password value).
         return _audit_config_set(client, op)
+    if name == "kv_slowlog_reset":
+        # SLOWLOG RESET drops the slow log's entries,
+        # audited against its live length.
+        return _audit_slowlog_reset(client, op)
     if name == "kv_mset":
         # MSET writes several keys at once and has no single key.
         return _audit_mset(client, op)

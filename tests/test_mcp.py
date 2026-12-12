@@ -374,6 +374,19 @@ class FakeCinder(threading.Thread):
         self.config_appendfsync = "always"
         self.config_masterauth = ""
         self.config_max_entries = 0
+        # SLOWLOG state (cinder 0.140.0): the threshold and
+        # capacity CONFIG also exposes, the entries (oldest
+        # first, each (id, timestamp, duration_us, argv,
+        # client_addr, client_name)), and the id counter
+        # RESET does not reset. _dispatch_tracked records
+        # every dispatched command that crosses the
+        # threshold, SLOWLOG itself, the per-client family
+        # (CLIENT/AUTH/HELLO), and the blocking commands
+        # excepted, as in cinder.
+        self.config_slowlog_threshold = 10000
+        self.config_slowlog_max_len = 128
+        self.slowlog = []
+        self.slowlog_next_id = 0
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -537,6 +550,44 @@ class FakeCinder(threading.Thread):
                     self._key_versions.get(key, 0))
         return (self._flush_seq, self._tombstones.get(key, 0))
 
+    def _slowlog_trim(self):
+        while len(self.slowlog) > \
+                self.config_slowlog_max_len:
+            self.slowlog.pop(0)
+
+    def _slowlog_record(self, cmd, duration_us):
+        # Record one dispatched command in the slow log
+        # when it crosses the threshold (cinder 0.140.0):
+        # argv capped at 32 arguments, each truncated past
+        # 128 bytes with the "... (N more bytes)" suffix,
+        # the running connection's address and name riding
+        # along. A disabled log (negative threshold, zero
+        # capacity) records nothing.
+        name = cmd[0].upper()
+        if name in ("SLOWLOG", "CLIENT", "AUTH", "HELLO",
+                    "BLPOP", "BRPOP", "BLMPOP", "BZMPOP",
+                    "BZPOPMIN", "BZPOPMAX", "BLMOVE",
+                    "BRPOPLPUSH", "XREAD", "XREADGROUP"):
+            return
+        if self.config_slowlog_threshold < 0 or \
+                self.config_slowlog_max_len == 0 or \
+                duration_us < self.config_slowlog_threshold:
+            return
+        argv = []
+        for arg in cmd[:32]:
+            arg = str(arg)
+            if len(arg) > 128:
+                arg = arg[:128] + "... (%d more bytes)" % (
+                    len(arg) - 128)
+            argv.append(arg)
+        client = getattr(self._local, "client", None) or {}
+        self.slowlog.append((
+            self.slowlog_next_id, int(time.time()),
+            duration_us, argv, client.get("addr", ""),
+            client.get("name", "")))
+        self.slowlog_next_id += 1
+        self._slowlog_trim()
+
     def _dispatch_tracked(self, cmd):
         """Dispatch one command and record what it changed, so
         WATCH versions track real changes. A SET-family or counter
@@ -549,7 +600,11 @@ class FakeCinder(threading.Thread):
         fingerprint alone and bumps nothing. A failed command
         bumps nothing: it changed nothing."""
         before = self._fingerprint()
+        started = time.perf_counter()
         reply = self._dispatch(cmd)
+        self._slowlog_record(
+            cmd, int((time.perf_counter() - started)
+                     * 1000000))
         if not reply.startswith("-"):
             name = cmd[0].upper()
             if name in ("SETEX", "GETSET", "APPEND", "INCR",
@@ -1096,6 +1151,12 @@ class FakeCinder(threading.Thread):
                 # like other writes (cinder 0.139.0).
                 return not (len(cmd) > 1 and str(cmd[1]).upper()
                             in ("GET", "HELP"))
+            if name == "SLOWLOG":
+                # SLOWLOG GET / LEN / HELP are reads and
+                # answer during a WRITE pause; RESET is
+                # held like other writes (cinder 0.140.0).
+                return not (len(cmd) > 1 and str(cmd[1]).upper()
+                            in ("GET", "LEN", "HELP"))
             if name in self._WRITE_PAUSE_READONLY:
                 return False
         return True
@@ -1411,7 +1472,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.139.0")),
+                     ("version", self._bulk("0.140.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -3496,10 +3557,12 @@ class FakeCinder(threading.Thread):
                     "<value> ...]",
                     "    Set parameters at runtime: "
                     "appendfsync, requirepass,",
-                    "    masterauth and max-entries. port, "
-                    "dir, databases,",
-                    "    appendonly, repl-backlog-size and "
-                    "threads are fixed at",
+                    "    masterauth, max-entries, "
+                    "slowlog-log-slower-than",
+                    "    and slowlog-max-len. port, dir, "
+                    "databases,    appendonly, "
+                    "repl-backlog-size and threads are "
+                    "fixed at",
                     "    startup and answer an error naming "
                     "the startup flag.",
                     "    Every pair is validated before any "
@@ -3531,6 +3594,10 @@ class FakeCinder(threading.Thread):
                      str(self.config_max_entries)),
                     ("repl-backlog-size", "1048576"),
                     ("threads", "1"),
+                    ("slowlog-log-slower-than",
+                     str(self.config_slowlog_threshold)),
+                    ("slowlog-max-len",
+                     str(self.config_slowlog_max_len)),
                 ]
                 matched = [
                     (param, value) for param, value in params
@@ -3592,6 +3659,33 @@ class FakeCinder(threading.Thread):
                                 "'max-entries': want a "
                                 "non-negative integer (0 = "
                                 "unlimited)\r\n" % value)
+                    elif lowered == \
+                            "slowlog-log-slower-than":
+                        digits = (value[1:] if value[:1] in
+                                  ("+", "-") else value)
+                        if not digits.isdigit() or \
+                                int(digits) > \
+                                9223372036854775807:
+                            return (
+                                "-ERR Invalid argument '%s' "
+                                "for CONFIG SET "
+                                "'slowlog-log-slower-than': "
+                                "want an integer number of "
+                                "microseconds (0 = log "
+                                "everything, negative = "
+                                "disabled)\r\n" % value)
+                    elif lowered == "slowlog-max-len":
+                        digits = (value[1:] if value.startswith(
+                            "+") else value)
+                        if not digits.isdigit() or \
+                                int(digits) > \
+                                9223372036854775807:
+                            return (
+                                "-ERR Invalid argument '%s' "
+                                "for CONFIG SET "
+                                "'slowlog-max-len': want a "
+                                "non-negative integer (0 = "
+                                "record nothing)\r\n" % value)
                     elif lowered not in ("requirepass",
                                          "masterauth"):
                         return ("-ERR Unknown option or "
@@ -3606,6 +3700,16 @@ class FakeCinder(threading.Thread):
                         self.config_max_entries = int(value)
                     elif lowered == "requirepass":
                         self.requirepass = value or None
+                    elif lowered == \
+                            "slowlog-log-slower-than":
+                        self.config_slowlog_threshold = \
+                            int(value)
+                    elif lowered == "slowlog-max-len":
+                        self.config_slowlog_max_len = \
+                            int(value)
+                        # A lowered limit drops the
+                        # oldest entries now.
+                        self._slowlog_trim()
                     else:
                         self.config_masterauth = value
                 return "+OK\r\n"
@@ -3626,6 +3730,82 @@ class FakeCinder(threading.Thread):
             return ("-ERR Unknown subcommand or wrong number "
                     "of arguments for 'config'. Try CONFIG "
                     "HELP.\r\n")
+        elif name == "SLOWLOG":
+            # SLOWLOG GET [count] / LEN / RESET / HELP
+            # (cinder 0.140.0): GET answers the newest
+            # entries first, 10 by default, a negative
+            # count all of them, each [id, timestamp,
+            # duration-us, argv, client-addr, client-name];
+            # RESET drops the entries but not the id
+            # counter. Entries are recorded by
+            # _dispatch_tracked. NOAUTH-gated by _handle,
+            # queued inside MULTI and run here at EXEC.
+            if len(args) == 1 and args[0].upper() == "HELP":
+                help_lines = [
+                    "SLOWLOG <subcommand> [<arg> ...]. "
+                    "Subcommands are:",
+                    "GET [<count>]",
+                    "    Return the newest slow log entries "
+                    "first (10 by",
+                    "    default, -1 for all): id, "
+                    "timestamp, duration in",
+                    "    microseconds, the command, client "
+                    "address and name.",
+                    "LEN",
+                    "    Return the number of entries in "
+                    "the slow log.",
+                    "RESET",
+                    "    Drop every entry. Entry ids keep "
+                    "increasing.",
+                    "HELP",
+                    "    Return this help.",
+                    "The threshold and capacity are the "
+                    "CONFIG parameters",
+                    "slowlog-log-slower-than and "
+                    "slowlog-max-len.",
+                ]
+                return "*%d\r\n" % len(help_lines) + "".join(
+                    self._bulk(line) for line in help_lines)
+            if args and args[0].upper() == "GET":
+                if len(args) > 2:
+                    return ("-ERR wrong number of arguments "
+                            "for 'slowlog|get' command\r\n")
+                count = 10
+                if len(args) == 2:
+                    digits = (args[1][1:] if args[1][:1] in
+                              ("+", "-") else args[1])
+                    if not digits.isdigit() or \
+                            int(digits) > 9223372036854775807:
+                        return ("-ERR value is not an "
+                                "integer or out of range\r\n")
+                    count = int(args[1])
+                want = (len(self.slowlog) if count < 0
+                        else min(count, len(self.slowlog)))
+                out = "*%d\r\n" % want
+                for entry in reversed(
+                        self.slowlog[len(self.slowlog)
+                                     - want:]):
+                    entry_id, stamp, duration, argv, \
+                        addr, client_name = entry
+                    out += "*6\r\n:%d\r\n:%d\r\n:%d\r\n" % (
+                        entry_id, stamp, duration)
+                    out += "*%d\r\n" % len(argv) + "".join(
+                        self._bulk(arg) for arg in argv)
+                    out += self._bulk(addr)
+                    out += self._bulk(client_name)
+                return out
+            if len(args) == 1 and args[0].upper() == "LEN":
+                return ":%d\r\n" % len(self.slowlog)
+            if len(args) == 1 and args[0].upper() == \
+                    "RESET":
+                self.slowlog = []
+                return "+OK\r\n"
+            if not args:
+                return ("-ERR wrong number of arguments "
+                        "for 'slowlog' command\r\n")
+            return ("-ERR Unknown subcommand or wrong "
+                    "number of arguments for 'slowlog'. "
+                    "Try SLOWLOG HELP.\r\n")
         elif name == "OBJECT":
             # OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ key, or OBJECT
             # HELP: introspection on a key, as in Redis. ENCODING
@@ -8100,6 +8280,8 @@ class McpTests(unittest.TestCase):
                     "kv_memory_usage", "kv_memory_help",
                     "kv_config_get", "kv_config_set",
                     "kv_config_help",
+                    "kv_slowlog_get", "kv_slowlog_len",
+                    "kv_slowlog_reset", "kv_slowlog_help",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
@@ -27275,7 +27457,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.139.0")
+        self.assertEqual(hello["version"], "0.140.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -28862,8 +29044,12 @@ class McpTests(unittest.TestCase):
             list(everything),
             ["port", "dir", "databases", "appendonly",
              "appendfsync", "requirepass", "masterauth",
-             "max-entries", "repl-backlog-size", "threads"])
+             "max-entries", "repl-backlog-size", "threads",
+             "slowlog-log-slower-than", "slowlog-max-len"])
         self.assertEqual(everything["databases"], "1")
+        self.assertEqual(
+            everything["slowlog-log-slower-than"], "10000")
+        self.assertEqual(everything["slowlog-max-len"], "128")
         self.assertEqual(everything["appendonly"], "yes")
         self.assertEqual(everything["appendfsync"], "always")
         self.assertEqual(everything["requirepass"], "")
@@ -29205,6 +29391,371 @@ class McpTests(unittest.TestCase):
         self.assertEqual(config["max-entries"], "0")
         self.assertEqual(config["requirepass"], "")
         self.assertEqual(config["masterauth"], "")
+
+    def test_tools_call_slowlog_get_len_reset_help(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Defaults: threshold 10000, capacity 128, and an
+        # empty log after a reset. SLOWLOG itself is never
+        # recorded, so LEN stays 0 across reads.
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["slowlog*"]}),
+            {"slowlog-log-slower-than": "10000",
+             "slowlog-max-len": "128"})
+        self.assertEqual(tool("kv_slowlog_reset", {}, 2), "OK")
+        self.assertEqual(tool("kv_slowlog_len", {}, 3), 0)
+        self.assertEqual(tool("kv_slowlog_get", {}, 4), [])
+        self.assertEqual(tool("kv_slowlog_len", {}, 5), 0)
+        # Threshold 0 logs everything dispatched: the CONFIG
+        # SET that lowered it, then the SET and GET, newest
+        # first, ids consecutive and descending.
+        self.assertEqual(
+            tool("kv_config_set",
+                 {"parameters": {
+                     "slowlog-log-slower-than": 0}}, 6),
+            "OK")
+        tool("kv_set", {"key": "probe", "value": "hello"}, 7)
+        self.assertEqual(
+            tool("kv_get", {"key": "probe"}, 8), "hello")
+        self.assertEqual(tool("kv_slowlog_len", {}, 9), 3)
+        self.fake.commands.clear()
+        entries = tool("kv_slowlog_get", {"count": -1}, 10)
+        self.assertEqual(self.fake.commands, ["SLOWLOG"])
+        self.assertEqual(
+            [entry["command"] for entry in entries],
+            [["GET", "probe"],
+             ["SET", "probe", "hello"],
+             ["CONFIG", "SET",
+              "slowlog-log-slower-than", "0"]])
+        ids = [entry["id"] for entry in entries]
+        self.assertEqual(ids, [ids[0], ids[0] - 1,
+                               ids[0] - 2])
+        for entry in entries:
+            self.assertGreater(entry["timestamp"], 0)
+            self.assertGreaterEqual(entry["duration_us"], 0)
+            self.assertTrue(
+                entry["client_addr"].startswith(
+                    "127.0.0.1:"), entry)
+            self.assertEqual(entry["client_name"], "")
+        # Count shapes: 1 is the newest, 0 none, the
+        # default the newest 10 (all three here), any
+        # negative all of them.
+        self.assertEqual(
+            tool("kv_slowlog_get", {"count": 1}, 11),
+            entries[:1])
+        self.assertEqual(
+            tool("kv_slowlog_get", {"count": 0}, 12), [])
+        self.assertEqual(tool("kv_slowlog_get", {}, 13),
+                         entries)
+        self.assertEqual(
+            tool("kv_slowlog_get", {"count": -5}, 14),
+            entries)
+        # A long argument is truncated past 128 bytes with
+        # the byte-count suffix, and the recorded argv is
+        # capped at 32 arguments.
+        tool("kv_set", {"key": "big", "value": "x" * 200}, 15)
+        newest = tool("kv_slowlog_get", {"count": 1}, 16)[0]
+        self.assertEqual(
+            newest["command"],
+            ["SET", "big",
+             "x" * 128 + "... (72 more bytes)"])
+        tool("kv_mset",
+             {"values": {"k%d" % i: "v%d" % i
+                          for i in range(40)}}, 17)
+        newest = tool("kv_slowlog_get", {"count": 1}, 18)[0]
+        self.assertEqual(len(newest["command"]), 32)
+        self.assertEqual(newest["command"][0], "MSET")
+        # HELP lists the whole family.
+        help_lines = tool("kv_slowlog_help", {}, 19)
+        self.assertEqual(help_lines[1], "GET [<count>]")
+        self.assertIn("LEN", help_lines)
+        self.assertIn("RESET", help_lines)
+        self.assertEqual(
+            help_lines[-1],
+            "slowlog-log-slower-than and "
+            "slowlog-max-len.")
+        # RESET drops the entries but not the id counter.
+        last_id = newest["id"]
+        self.assertEqual(tool("kv_slowlog_reset", {}, 20),
+                         "OK")
+        self.assertEqual(tool("kv_slowlog_len", {}, 21), 0)
+        tool("kv_set", {"key": "after", "value": "1"}, 22)
+        entries = tool("kv_slowlog_get", {"count": -1}, 23)
+        self.assertEqual(len(entries), 1)
+        self.assertGreater(entries[0]["id"], last_id)
+        # A negative threshold disables recording; the
+        # CONFIG SET that disables it is not recorded
+        # either.
+        tool("kv_config_set",
+             {"parameters": {
+                 "slowlog-log-slower-than": -1}}, 24)
+        tool("kv_set", {"key": "disabled", "value": "1"}, 25)
+        self.assertEqual(tool("kv_slowlog_len", {}, 26), 1)
+        # Capacity: lowering slowlog-max-len drops the
+        # oldest entries at once (the CONFIG SET itself is
+        # recorded first, then the trim lands), and 0
+        # records nothing and empties the log.
+        tool("kv_config_set",
+             {"parameters": {
+                 "slowlog-log-slower-than": 0}}, 27)
+        tool("kv_slowlog_reset", {}, 28)
+        for i in range(5):
+            tool("kv_set",
+                 {"key": "t%d" % i, "value": str(i)}, 29 + i)
+        self.assertEqual(tool("kv_slowlog_len", {}, 34), 5)
+        tool("kv_config_set",
+             {"parameters": {"slowlog-max-len": 2}}, 35)
+        self.assertEqual(tool("kv_slowlog_len", {}, 36), 2)
+        entries = tool("kv_slowlog_get", {"count": -1}, 37)
+        self.assertEqual(entries[0]["command"][:2],
+                         ["CONFIG", "SET"])
+        self.assertEqual(entries[1]["command"],
+                         ["SET", "t4", "4"])
+        tool("kv_config_set",
+             {"parameters": {"slowlog-max-len": 0}}, 38)
+        self.assertEqual(tool("kv_slowlog_len", {}, 39), 0)
+        # Cinder's own refusals for the parameters stay
+        # cinder's.
+        for msg_id, parameters, fragment in (
+                (40, {"slowlog-max-len": -1},
+                 "want a non-negative integer"),
+                (41, {"slowlog-log-slower-than": "abc"},
+                 "want an integer number of microseconds")):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_config_set",
+                "arguments": {"parameters": parameters}})
+            self.assertIn(fragment,
+                          reply["error"]["message"],
+                          parameters)
+        # A bad count fails as invalid params and sends
+        # nothing.
+        self.fake.commands.clear()
+        for msg_id, arguments in (
+                (42, {"count": "1"}), (43, {"count": 1.5}),
+                (44, {"count": True}),
+                (45, {"count": 1001})):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_slowlog_get",
+                "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             arguments)
+        self.assertEqual(self.fake.commands, [])
+        # A log wider than the return cap asked for all at
+        # once fails; a count at the cap answers.
+        self.fake.slowlog = [
+            (i, 1700000000, 5, ["GET", "k"], "127.0.0.1:1",
+             "") for i in range(1001)]
+        reply = self._call("tools/call", 46, {
+            "name": "kv_slowlog_get",
+            "arguments": {"count": -1}})
+        self.assertIn("at most 1000",
+                      reply["error"]["message"])
+        self.assertEqual(
+            len(tool("kv_slowlog_get", {"count": 1000}, 47)),
+            1000)
+
+    def test_tools_call_slowlog_protected(self):
+        # SLOWLOG is NOAUTH-gated like CONFIG and MEMORY; a
+        # credentialed client works.
+        self.fake.requirepass = "s3cret"
+        for msg_id, name, arguments in (
+                (1, "kv_slowlog_get", {}),
+                (2, "kv_slowlog_len", {}),
+                (3, "kv_slowlog_reset", {}),
+                (4, "kv_slowlog_help", {})):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertIn("NOAUTH", reply["error"]["message"],
+                          (name, arguments))
+        authed = MCPServer(RespClient(
+            "127.0.0.1", self.fake.port, password="s3cret"))
+        reply = authed.handle_message({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "kv_slowlog_len",
+                       "arguments": {}}})
+        self.assertNotIn("error", reply)
+        self.assertEqual(json.loads(
+            reply["result"]["content"][0]["text"]), 0)
+
+    def test_tools_call_slowlog_in_batches(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Plain: the CONFIG SET and the SET are recorded,
+        # the SLOWLOG reads are not.
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_config_set",
+             "parameters": {"slowlog-log-slower-than": 0}},
+            {"op": "kv_set", "key": "b", "value": "1"},
+            {"op": "kv_slowlog_len"},
+            {"op": "kv_slowlog_get", "count": -1},
+            {"op": "kv_slowlog_help"},
+        ]})
+        self.assertEqual(plain["ok"], 5)
+        results = [r["result"] for r in plain["results"]]
+        self.assertEqual(results[2], 2)
+        self.assertEqual(
+            [entry["command"] for entry in results[3]],
+            [["SET", "b", "1"],
+             ["CONFIG", "SET",
+              "slowlog-log-slower-than", "0"]])
+        self.assertIn("GET [<count>]", results[4])
+        # Atomic: queued SET/LEN/GET/RESET/LEN answer as
+        # EXEC elements, the SET recorded at EXEC before
+        # the LEN queued behind it runs, the GET shaped
+        # into objects, the RESET landing in place.
+        tool("kv_slowlog_reset", {}, 2)
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_set", "key": "a", "value": "1"},
+            {"op": "kv_slowlog_len"},
+            {"op": "kv_slowlog_get", "count": -1},
+            {"op": "kv_slowlog_reset"},
+            {"op": "kv_slowlog_len"},
+        ]}, 3)
+        self.assertEqual(atomic["ok"], 5)
+        results = [r["result"] for r in atomic["results"]]
+        self.assertEqual(results[1], 1)
+        self.assertEqual(
+            [entry["command"] for entry in results[2]],
+            [["SET", "a", "1"]])
+        self.assertEqual(results[3], "OK")
+        self.assertEqual(results[4], 0)
+        # A bad count in an atomic batch fails the whole
+        # call before anything runs; in a plain batch it
+        # fails only that op.
+        reply = self._call("tools/call", 4, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "never",
+                 "value": "1"},
+                {"op": "kv_slowlog_get", "count": 1001},
+            ]}})
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(
+            tool("kv_exists", {"key": "never"}, 5), 0)
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_slowlog_get", "count": "x"},
+            {"op": "kv_slowlog_len"},
+        ]}, 6)
+        self.assertEqual(plain["ok"], 1)
+        self.assertFalse(plain["results"][0]["ok"])
+
+    def test_prompts_get_write_safety_slowlog(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Seed three entries, then disable recording so the
+        # audit's own probes add none.
+        tool("kv_config_set",
+             {"parameters": {"slowlog-log-slower-than": 0}})
+        tool("kv_slowlog_reset", {}, 2)
+        tool("kv_set", {"key": "s:a", "value": "v"}, 3)
+        tool("kv_set", {"key": "s:b", "value": "v"}, 4)
+        self.assertEqual(tool("kv_slowlog_len", {}, 5), 2)
+        tool("kv_config_set",
+             {"parameters": {
+                 "slowlog-log-slower-than": -1}}, 6)
+        plan = [
+            {"op": "kv_slowlog_get"},
+            {"op": "kv_slowlog_len"},
+            {"op": "kv_slowlog_help"},
+            {"op": "kv_slowlog_reset"},
+            {"op": "kv_config_set",
+             "parameters": {"slowlog-log-slower-than": 0}},
+            {"op": "kv_config_set",
+             "parameters": {
+                 "slowlog-log-slower-than": 5000}},
+            {"op": "kv_config_set",
+             "parameters": {"slowlog-max-len": 2}},
+            {"op": "kv_config_set",
+             "parameters": {"slowlog-max-len": 0}},
+            {"op": "kv_config_set",
+             "parameters": {"slowlog-max-len": -1}},
+            {"op": "kv_config_set",
+             "parameters": {
+                 "slowlog-log-slower-than": "abc"}},
+            {"op": "kv_config_set",
+             "parameters": {"slowlog-max-len": 128}},
+            {"op": "kv_config_set",
+             "parameters": {
+                 "slowlog-log-slower-than": -1}},
+        ]
+        text = self._call("prompts/get", 7, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 12 op(s), 9 audited, "
+                      "3 not audited.", text)
+        self.assertIn("op 0: kv_slowlog_get is a read, "
+                      "not a write", text)
+        self.assertIn("op 1: kv_slowlog_len is a read, "
+                      "not a write", text)
+        self.assertIn("op 2: kv_slowlog_help is a read, "
+                      "not a write", text)
+        # Caution: dropping the entries, logging
+        # everything, a capacity below the live length,
+        # recording nothing.
+        self.assertIn("op 3: kv_slowlog_reset — drops the "
+                      "2 slow log entries", text)
+        self.assertIn("op 4: kv_config_set — "
+                      "slowlog-log-slower-than -1 -> 0 "
+                      "logs every command", text)
+        self.assertIn("op 6: kv_config_set — "
+                      "slowlog-max-len 128 -> 2", text)
+        self.assertIn("op 7: kv_config_set — "
+                      "slowlog-max-len 128 -> 0 records "
+                      "nothing and drops the 2 entries",
+                      text)
+        # Safe: re-enabling, and no-ops.
+        self.assertIn("op 5: kv_config_set — "
+                      "slowlog-log-slower-than -1 -> 5000 "
+                      "re-enables", text)
+        self.assertIn("op 10: kv_config_set — "
+                      "slowlog-max-len already 128, no-op",
+                      text)
+        self.assertIn("op 11: kv_config_set — "
+                      "slowlog-log-slower-than already -1, "
+                      "no-op", text)
+        # Risky: values cinder refuses.
+        self.assertIn("op 8: kv_config_set — "
+                      "slowlog-max-len '-1' is refused",
+                      text)
+        self.assertIn("op 9: kv_config_set — "
+                      "slowlog-log-slower-than 'abc' is "
+                      "refused", text)
+        self.assertIn("Risky (2)", text)
+        self.assertIn("Caution (4)", text)
+        self.assertIn("Safe (3)", text)
+        # The audit changed nothing.
+        self.assertEqual(tool("kv_slowlog_len", {}, 8), 2)
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["slowlog*"]}, 9),
+            {"slowlog-log-slower-than": "-1",
+             "slowlog-max-len": "128"})
 
     def test_tools_call_sort(self):
         def tool(name, arguments, msg_id=1):
@@ -49472,13 +50023,13 @@ class LiveCinderMemoryTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderConfigTests(unittest.TestCase):
-    """The kv_config_* tools against real cinder 0.139.0
+    """The kv_config_* tools against real cinder 0.140.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
     the commands themselves: CONFIG GET answering only the
     parameters cinder has (glob patterns, each once, no
-    maxmemory), CONFIG SET moving the four runtime
+    maxmemory), CONFIG SET moving the six runtime
     parameters with every pair validated before any is
     applied (fixed-at-startup and unknown parameters and
     bad values answering cinder's errors), CONFIG HELP's
@@ -49575,7 +50126,8 @@ class LiveCinderConfigTests(unittest.TestCase):
             list(everything),
             ["port", "dir", "databases", "appendonly",
              "appendfsync", "requirepass", "masterauth",
-             "max-entries", "repl-backlog-size", "threads"])
+             "max-entries", "repl-backlog-size", "threads",
+             "slowlog-log-slower-than", "slowlog-max-len"])
         self.assertEqual(everything["port"], str(self.PORT))
         self.assertEqual(everything["databases"], "1")
         self.assertEqual(everything["appendonly"], "yes")
@@ -49738,6 +50290,292 @@ class LiveCinderConfigTests(unittest.TestCase):
         self.assertIn(
             "GET <pattern> [<pattern> ...]",
             self._tool(self.authed, "kv_config_help", {}, 5))
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderSlowlogTests(unittest.TestCase):
+    """The kv_slowlog_* tools against real cinder 0.140.0
+    instances, one --requirepass-protected and one not.
+
+    The fake server above proves the tool wiring; this
+    proves the commands themselves: SLOWLOG GET answering
+    the newest entries first as objects (the CONFIG SET
+    that lowered the threshold to 0 recorded itself, a
+    named connection's name riding along, long arguments
+    truncated, argv capped at 32), LEN, RESET keeping the
+    id counter, HELP's lines, the slowlog CONFIG
+    parameters moving at runtime (disable, capacity trim,
+    record-nothing, cinder's refusal errors), atomic
+    composition, the raw honest errors, and the NOAUTH
+    gate. Runs on scratch ports 7816 (nopass) and 7817
+    (protected) with throwaway data dirs under ~/tmp.
+    """
+
+    PORT = 7816
+    PROTECTED_PORT = 7817
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-slowlog-data")
+    PROTECTED_DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-slowlog-protected-data")
+
+    @classmethod
+    def _start(cls, port, data_dir, extra):
+        shutil.rmtree(data_dir, ignore_errors=True)
+        proc = subprocess.Popen(
+            [CINDER_BIN, "--port", str(port),
+             "--data-dir", data_dir] + extra,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", port), timeout=0.5):
+                    return proc
+            except OSError:
+                time.sleep(0.1)
+        proc.terminate()
+        raise RuntimeError("cinder did not start on port %d"
+                           % port)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cinder = cls._start(cls.PORT, cls.DATA_DIR, [])
+        cls.protected = cls._start(
+            cls.PROTECTED_PORT, cls.PROTECTED_DATA_DIR,
+            ["--requirepass", "s3cret"])
+
+    @classmethod
+    def _stop(cls, proc, port, data_dir):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", port), timeout=2) as sock:
+                sock.sendall(
+                    b"*3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n"
+                    b"$6\r\ns3cret\r\n"
+                    b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._stop(cls.cinder, cls.PORT, cls.DATA_DIR)
+        cls._stop(cls.protected, cls.PROTECTED_PORT,
+                  cls.PROTECTED_DATA_DIR)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+        self.protected_server = MCPServer(
+            RespClient("127.0.0.1", self.PROTECTED_PORT))
+        self.authed = MCPServer(RespClient(
+            "127.0.0.1", self.PROTECTED_PORT, password="s3cret"))
+
+    def _call(self, server, name, arguments, msg_id=1):
+        return server.handle_message({
+            "jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+
+    def _tool(self, server, name, arguments, msg_id=1):
+        reply = self._call(server, name, arguments, msg_id)
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_slowlog_family(self):
+        try:
+            self.assertEqual(
+                self._tool(self.server, "kv_config_get",
+                           {"patterns": ["slowlog*"]}),
+                {"slowlog-log-slower-than": "10000",
+                 "slowlog-max-len": "128"})
+            self.assertEqual(
+                self._tool(self.server, "kv_slowlog_reset",
+                           {}, 2), "OK")
+            self.assertEqual(
+                self._tool(self.server, "kv_slowlog_len",
+                           {}, 3), 0)
+            # Threshold 0 logs everything dispatched,
+            # including the CONFIG SET that lowered it.
+            self._tool(self.server, "kv_config_set",
+                       {"parameters": {
+                           "slowlog-log-slower-than": 0}}, 4)
+            self._tool(self.server, "kv_set",
+                       {"key": "probe", "value": "hello"}, 5)
+            self.assertEqual(
+                self._tool(self.server, "kv_get",
+                           {"key": "probe"}, 6), "hello")
+            self.assertEqual(
+                self._tool(self.server, "kv_slowlog_len",
+                           {}, 7), 3)
+            entries = self._tool(
+                self.server, "kv_slowlog_get",
+                {"count": -1}, 8)
+            self.assertEqual(
+                [entry["command"] for entry in entries],
+                [["GET", "probe"],
+                 ["SET", "probe", "hello"],
+                 ["CONFIG", "SET",
+                  "slowlog-log-slower-than", "0"]])
+            for entry in entries:
+                self.assertGreater(entry["timestamp"], 0)
+                self.assertGreaterEqual(
+                    entry["duration_us"], 0)
+                self.assertTrue(
+                    entry["client_addr"].startswith(
+                        "127.0.0.1:"), entry)
+            # A named connection's name rides along; the
+            # CLIENT SETNAME itself is not recorded.
+            raw = _RawResp(self.PORT)
+            try:
+                self.assertEqual(
+                    raw.cmd("CLIENT", "SETNAME",
+                            "probe-client"), "OK")
+                self.assertEqual(
+                    raw.cmd("SET", "named", "1"), "OK")
+            finally:
+                raw.close()
+            newest = self._tool(
+                self.server, "kv_slowlog_get",
+                {"count": 1}, 9)[0]
+            self.assertEqual(newest["command"],
+                             ["SET", "named", "1"])
+            self.assertEqual(newest["client_name"],
+                             "probe-client")
+            # Truncation and the argv cap, live.
+            self._tool(self.server, "kv_set",
+                       {"key": "big", "value": "x" * 200},
+                       10)
+            newest = self._tool(
+                self.server, "kv_slowlog_get",
+                {"count": 1}, 11)[0]
+            self.assertEqual(
+                newest["command"][2],
+                "x" * 128 + "... (72 more bytes)")
+            help_lines = self._tool(
+                self.server, "kv_slowlog_help", {}, 12)
+            self.assertEqual(help_lines[1], "GET [<count>]")
+            self.assertIn("RESET", help_lines)
+            # RESET drops entries, ids keep increasing.
+            last_id = newest["id"]
+            self._tool(self.server, "kv_slowlog_reset",
+                       {}, 13)
+            self.assertEqual(
+                self._tool(self.server, "kv_slowlog_len",
+                           {}, 14), 0)
+            self._tool(self.server, "kv_set",
+                       {"key": "after", "value": "1"}, 15)
+            entries = self._tool(
+                self.server, "kv_slowlog_get",
+                {"count": -1}, 16)
+            self.assertEqual(len(entries), 1)
+            self.assertGreater(entries[0]["id"], last_id)
+            # Atomic composition: the queued SET is
+            # recorded at EXEC, LEN/GET/RESET queue.
+            self._tool(self.server, "kv_slowlog_reset",
+                       {}, 17)
+            atomic = self._tool(self.server, "kv_batch", {
+                "atomic": True, "ops": [
+                    {"op": "kv_set", "key": "a",
+                     "value": "1"},
+                    {"op": "kv_slowlog_len"},
+                    {"op": "kv_slowlog_get", "count": -1},
+                    {"op": "kv_slowlog_reset"},
+                    {"op": "kv_slowlog_len"},
+                ]}, 18)
+            self.assertEqual(atomic["ok"], 5)
+            results = [r["result"]
+                       for r in atomic["results"]]
+            self.assertEqual(results[1], 1)
+            self.assertEqual(
+                [entry["command"] for entry in results[2]],
+                [["SET", "a", "1"]])
+            self.assertEqual(results[4], 0)
+            # Capacity trim and record-nothing, live.
+            for i in range(5):
+                self._tool(self.server, "kv_set",
+                           {"key": "t%d" % i,
+                            "value": str(i)}, 19 + i)
+            self.assertEqual(
+                self._tool(self.server, "kv_slowlog_len",
+                           {}, 24), 5)
+            self._tool(self.server, "kv_config_set",
+                       {"parameters": {
+                           "slowlog-max-len": 2}}, 25)
+            self.assertEqual(
+                self._tool(self.server, "kv_slowlog_len",
+                           {}, 26), 2)
+            # Cinder's refusals, verbatim in substance, and
+            # the raw honest errors.
+            for msg_id, parameters, fragment in (
+                    (27, {"slowlog-max-len": -1},
+                     "want a non-negative integer"),
+                    (28, {"slowlog-log-slower-than": "abc"},
+                     "want an integer number of "
+                     "microseconds")):
+                reply = self._call(
+                    self.server, "kv_config_set",
+                    {"parameters": parameters}, msg_id)
+                self.assertIn(fragment,
+                              reply["error"]["message"],
+                              parameters)
+            raw = _RawResp(self.PORT)
+            try:
+                for args, fragment in (
+                        (("SLOWLOG", "BOGUS"),
+                         "Unknown subcommand"),
+                        (("SLOWLOG", "GET", "abc"),
+                         "not an integer"),
+                        (("SLOWLOG",),
+                         "wrong number of arguments")):
+                    kind, message = raw.cmd(*args)
+                    self.assertEqual(kind, "ERR", args)
+                    self.assertIn(fragment, message, args)
+            finally:
+                raw.close()
+        finally:
+            # Never leave the shared instance logging
+            # everything or capped at 2.
+            try:
+                self._tool(self.server, "kv_config_set",
+                           {"parameters": {
+                               "slowlog-log-slower-than":
+                                   10000,
+                               "slowlog-max-len": 128}}, 99)
+                self._tool(self.server, "kv_slowlog_reset",
+                           {}, 100)
+            except Exception:
+                pass
+
+    def test_protected_server(self):
+        for msg_id, name, arguments in (
+                (1, "kv_slowlog_get", {}),
+                (2, "kv_slowlog_len", {}),
+                (3, "kv_slowlog_reset", {}),
+                (4, "kv_slowlog_help", {})):
+            reply = self._call(
+                self.protected_server, name, arguments,
+                msg_id)
+            self.assertIn("NOAUTH",
+                          reply["error"]["message"],
+                          (name, arguments))
+        self.assertEqual(
+            self._tool(self.authed, "kv_slowlog_len", {}, 5),
+            0)
+        self.assertIn(
+            "GET [<count>]",
+            self._tool(self.authed, "kv_slowlog_help",
+                       {}, 6))
 
 
 if __name__ == "__main__":
