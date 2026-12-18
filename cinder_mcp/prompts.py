@@ -6510,7 +6510,8 @@ def _audit_config_resetstat(client, op):
     and the probe's own INFO line is not in its reply. The
     clients counts (connected_clients/blocked_clients,
     cinder 0.153.0, tracking_clients since 0.154.0,
-    watching_clients since 0.155.0) are
+    watching_clients since 0.155.0,
+    total_watching_keys on the next cinder) are
     live state, not statistics, so the reset leaves them
     alone; when the probe reports them the audit names
     them as standing (the probe's own connection
@@ -6519,7 +6520,8 @@ def _audit_config_resetstat(client, op):
     those need no subtraction), and an older cinder that
     reports no such field gets no invented count for it
     — a missing or malformed tracking_clients /
-    watching_clients is omitted, not zeroed. The
+    watching_clients / total_watching_keys is
+    omitted, not zeroed. The
     connection/network counters
     (total_connections_received, total_net_input_bytes,
     total_net_output_bytes; cinder 0.145.0) do: the INFO
@@ -6642,8 +6644,10 @@ def _audit_config_resetstat(client, op):
         if key.startswith("latency_percentiles_usec_"))
     # Clients state held before the audit, from the same
     # probe (cinder 0.153.0; tracking_clients 0.154.0,
-    # watching_clients 0.155.0): connected/blocked/
-    # tracking/watching normal clients, state the reset
+    # watching_clients 0.155.0, total_watching_keys on
+    # the next cinder): connected/blocked/
+    # tracking/watching normal clients and the total
+    # keys they watch, state the reset
     # does not zero. The probe's own connection is one of
     # the connected; it is not blocked, tracking or
     # watching. Absent or malformed fields (older cinder)
@@ -6658,15 +6662,19 @@ def _audit_config_resetstat(client, op):
         except ValueError:
             connected = blocked = -1
         tracking_part = ""
-        for field, label in (("tracking_clients", "tracking"),
-                             ("watching_clients", "watching")):
+        for field, one, many in (
+                ("tracking_clients", "tracking", "tracking"),
+                ("watching_clients", "watching", "watching"),
+                ("total_watching_keys", "watching key",
+                 "watching keys")):
             if field in fields:
                 try:
                     count = int(fields[field])
                 except ValueError:
                     count = -1
                 if count >= 0:
-                    tracking_part += ", %d %s" % (count, label)
+                    tracking_part += ", %d %s" % (
+                        count, one if count == 1 else many)
         if connected >= 0 and blocked >= 0:
             clients_part = (
                 "; INFO clients state stands (resetstat "
