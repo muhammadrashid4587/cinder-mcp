@@ -583,7 +583,7 @@ class FakeCinder(threading.Thread):
         self.stats_net_output_bytes += len(raw)
         conn.sendall(raw)
 
-    def _park(self, remaining):
+    def _park(self, remaining, keys=()):
         """Park a blocking command for one poll slice,
         registered as blocked (flags B) so CLIENT UNBLOCK
         can end it (cinder 0.137.0). Returns the unblock
@@ -593,11 +593,16 @@ class FakeCinder(threading.Thread):
         None and the caller keeps polling."""
         state = self._local.client
         state["blocked"] = True
+        # Keys this park waits on (total_blocking_keys,
+        # cinder 0.157.0): a set, so a key named twice in
+        # one blocking command counts once.
+        state["blocking_keys"] = set(keys)
         time.sleep(min(0.01, remaining))
         reason = state.get("unblock_reason")
         if reason is None:
             return None
         state["blocked"] = False
+        state["blocking_keys"] = set()
         state["unblock_reason"] = None
         if reason == "ERROR":
             return ("-UNBLOCKED client unblocked via "
@@ -1194,6 +1199,7 @@ class FakeCinder(threading.Thread):
             # blocked while parked on a blocking command.
             "reply_off": False, "reply_skip": False,
             "blocked": False, "unblock_reason": None,
+            "blocking_keys": set(),
         }
         self._local.client = state
         self._clients[state["id"]] = state
@@ -1401,6 +1407,7 @@ class FakeCinder(threading.Thread):
                 else:
                     reply = self._dispatch_tracked(cmd)
                     state["blocked"] = False
+                    state["blocking_keys"] = set()
                     state["unblock_reason"] = None
                     self._reply(conn, reply)
         finally:
@@ -1797,7 +1804,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.156.0")),
+                     ("version", self._bulk("0.157.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -2948,7 +2955,7 @@ class FakeCinder(threading.Thread):
                 if remaining <= 0:
                     return "*-1\r\n"
                 parked = True
-                unblocked = self._park(remaining)
+                unblocked = self._park(remaining, args[2:2 + numkeys])
                 if unblocked is not None:
                     return unblocked
         elif name in ("BLPOP", "BRPOP") and len(args) >= 2:
@@ -2999,7 +3006,7 @@ class FakeCinder(threading.Thread):
                 if remaining <= 0:
                     return "*-1\r\n"
                 parked = True
-                unblocked = self._park(remaining)
+                unblocked = self._park(remaining, args[:-1])
                 if unblocked is not None:
                     return unblocked
         elif name == "LINDEX" and len(args) == 2:
@@ -3312,7 +3319,7 @@ class FakeCinder(threading.Thread):
                 if remaining <= 0:
                     return self._bulk(None)
                 parked = True
-                unblocked = self._park(remaining)
+                unblocked = self._park(remaining, args[:1])
                 if unblocked is not None:
                     return unblocked
         elif name in ("RENAME", "RENAMENX") and len(args) == 2:
@@ -6173,7 +6180,7 @@ class FakeCinder(threading.Thread):
                 if remaining <= 0:
                     return "*-1\r\n"
                 parked = True
-                unblocked = self._park(remaining)
+                unblocked = self._park(remaining, args[2:2 + numkeys])
                 if unblocked is not None:
                     return unblocked
         elif name in ("BZPOPMIN", "BZPOPMAX") and len(args) >= 2:
@@ -6228,7 +6235,7 @@ class FakeCinder(threading.Thread):
                 if remaining <= 0:
                     return "*-1\r\n"
                 parked = True
-                unblocked = self._park(remaining)
+                unblocked = self._park(remaining, args[:-1])
                 if unblocked is not None:
                     return unblocked
         elif name == "ZRANDMEMBER" and len(args) in (1, 2, 3):
@@ -8795,7 +8802,8 @@ class FakeCinder(threading.Thread):
                         self.stats_aof_flushes)),
                 # Clients (0.153.0; tracking_clients
                 # 0.154.0, watching_clients 0.155.0,
-                # total_watching_keys 0.156.0):
+                # total_watching_keys 0.156.0,
+                # total_blocking_keys 0.157.0):
                 # live normal-client counts off
                 # the connection table — every registered
                 # connection here is a normal client (the
@@ -8812,7 +8820,15 @@ class FakeCinder(threading.Thread):
                 # sets' sizes — the same key watched by
                 # two clients counts twice, a key named
                 # twice in one WATCH once (the set is a
-                # dict), as in Redis.
+                # dict), as in Redis — and
+                # total_blocking_keys the sum of the
+                # blocked connections' blocking-key sets
+                # (state["blocking_keys"], recorded by
+                # _park; the same key blocked on by two
+                # clients counts twice, a key named twice
+                # in one blocking command once; XREAD
+                # BLOCK does not park in this fake, so it
+                # contributes nothing here).
                 # State, not statistics: RESETSTAT leaves
                 # it alone.
                 "clients": (
@@ -8821,7 +8837,8 @@ class FakeCinder(threading.Thread):
                     "blocked_clients:%d\r\n"
                     "tracking_clients:%d\r\n"
                     "watching_clients:%d\r\n"
-                    "total_watching_keys:%d\r\n" % (
+                    "total_watching_keys:%d\r\n"
+                    "total_blocking_keys:%d\r\n" % (
                         len([c for c in
                              self._clients.values()
                              if not c.get("dead")]),
@@ -8840,7 +8857,13 @@ class FakeCinder(threading.Thread):
                         sum(len(c.get("watched") or ())
                             for c in
                             self._clients.values()
-                            if not c.get("dead")))),
+                            if not c.get("dead")),
+                        sum(len(c.get("blocking_keys")
+                                or ())
+                            for c in
+                            self._clients.values()
+                            if not c.get("dead")
+                            and c.get("blocked")))),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -28233,7 +28256,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.156.0")
+        self.assertEqual(hello["version"], "0.157.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -30351,12 +30374,14 @@ class McpTests(unittest.TestCase):
     def test_info_clients_present_and_absent(self):
         # clients (cinder 0.153.0; tracking_clients
         # 0.154.0, watching_clients 0.155.0,
-        # total_watching_keys 0.156.0): the
+        # total_watching_keys 0.156.0,
+        # total_blocking_keys 0.157.0): the
         # counts parse as ints, in wire order; a value
         # that does not parse stays the string sent. A
         # 0.153.0 section has no tracking/watching counts,
-        # a 0.154.0 one no watching count and a 0.155.0
-        # one no watching-key total — absent, never an
+        # a 0.154.0 one no watching count, a 0.155.0
+        # one no watching-key total and a 0.156.0 one no
+        # blocking-key total — absent, never an
         # invented zero. On a still older cinder the
         # section is
         # absent — not empty, not zeroed — and asking for
@@ -30364,36 +30389,41 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.155.0\r\n"
+            "# Server\r\ncinder_version:0.157.0\r\n"
             "# Clients\r\nconnected_clients:3\r\n"
             "blocked_clients:1\r\n"
             "tracking_clients:2\r\n"
             "watching_clients:2\r\n"
-            "total_watching_keys:4\r\n",
+            "total_watching_keys:4\r\n"
+            "total_blocking_keys:2\r\n",
             section="clients")
         self.assertEqual(
             newer, {"connected_clients": 3,
                     "blocked_clients": 1,
                     "tracking_clients": 2,
                     "watching_clients": 2,
-                    "total_watching_keys": 4})
+                    "total_watching_keys": 4,
+                    "total_blocking_keys": 2})
         self.assertEqual(
             list(newer),
             ["connected_clients", "blocked_clients",
              "tracking_clients", "watching_clients",
-             "total_watching_keys"])
+             "total_watching_keys",
+             "total_blocking_keys"])
         mid = _info_result(
             "# Clients\r\nconnected_clients:1\r\n"
             "blocked_clients:0\r\n", section="clients")
         self.assertNotIn("tracking_clients", mid)
         self.assertNotIn("watching_clients", mid)
         self.assertNotIn("total_watching_keys", mid)
+        self.assertNotIn("total_blocking_keys", mid)
         mid2 = _info_result(
             "# Clients\r\nconnected_clients:1\r\n"
             "blocked_clients:0\r\n"
             "tracking_clients:0\r\n", section="clients")
         self.assertNotIn("watching_clients", mid2)
         self.assertNotIn("total_watching_keys", mid2)
+        self.assertNotIn("total_blocking_keys", mid2)
         # A 0.155.0 section: watching_clients reported,
         # the watching-key total not yet — absent, not 0,
         # even though a client is watching.
@@ -30404,12 +30434,26 @@ class McpTests(unittest.TestCase):
             "watching_clients:1\r\n", section="clients")
         self.assertEqual(mid3["watching_clients"], 1)
         self.assertNotIn("total_watching_keys", mid3)
+        self.assertNotIn("total_blocking_keys", mid3)
+        # A 0.156.0 section: watching-key total reported,
+        # the blocking-key total not yet — absent, not 0,
+        # even though a client is blocked.
+        mid4 = _info_result(
+            "# Clients\r\nconnected_clients:2\r\n"
+            "blocked_clients:1\r\n"
+            "tracking_clients:0\r\n"
+            "watching_clients:0\r\n"
+            "total_watching_keys:0\r\n",
+            section="clients")
+        self.assertEqual(mid4["blocked_clients"], 1)
+        self.assertNotIn("total_blocking_keys", mid4)
         odd = _info_result(
             "# Clients\r\nconnected_clients:soon\r\n"
             "blocked_clients:0\r\n"
             "tracking_clients:many\r\n"
             "watching_clients:soon\r\n"
-            "total_watching_keys:several\r\n",
+            "total_watching_keys:several\r\n"
+            "total_blocking_keys:many\r\n",
             section="CLIENTS")
         self.assertEqual(odd["connected_clients"], "soon")
         self.assertEqual(odd["blocked_clients"], 0)
@@ -30417,6 +30461,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(odd["watching_clients"], "soon")
         self.assertEqual(
             odd["total_watching_keys"], "several")
+        self.assertEqual(
+            odd["total_blocking_keys"], "many")
         older = _info_result(
             "# Server\r\ncinder_version:0.152.0\r\n"
             "# Keyspace\r\nkeys:0\r\n")
@@ -30467,6 +30513,46 @@ class McpTests(unittest.TestCase):
         self.assertIn("1 watching,", text)
         self.assertNotIn("watching key", text)
 
+    def test_info_total_blocking_keys_audit(self):
+        # The write-safety audit names total_blocking_keys
+        # (cinder 0.157.0) as standing under
+        # kv_config_resetstat only when cinder reports it
+        # cleanly: absent (0.156.0 and older) or malformed,
+        # it is omitted, never zeroed, while the
+        # watching-key total still names.
+        from cinder_mcp.prompts import _audit_config_resetstat
+        def audit(clients_lines):
+            class Stub:
+                password = None
+                def command(self, *args):
+                    if args[0] == "INFO":
+                        return ("# Server\r\n"
+                                "total_commands_processed:5\r\n"
+                                "# Clients\r\n"
+                                "connected_clients:3\r\n"
+                                "blocked_clients:1\r\n"
+                                "tracking_clients:0\r\n"
+                                "watching_clients:1\r\n"
+                                "total_watching_keys:2\r\n"
+                                + clients_lines)
+                    return []
+            verdict, text = _audit_config_resetstat(
+                Stub(), {"op": "kv_config_resetstat"})
+            self.assertEqual(verdict, "caution")
+            return text
+        text = audit("total_blocking_keys:3\r\n")
+        self.assertIn("2 watching keys, 3 blocking keys",
+                      text)
+        text = audit("total_blocking_keys:1\r\n")
+        self.assertIn("2 watching keys, 1 blocking key,",
+                      text)
+        text = audit("")
+        self.assertIn("2 watching keys,", text)
+        self.assertNotIn("blocking key", text)
+        text = audit("total_blocking_keys:many\r\n")
+        self.assertIn("2 watching keys,", text)
+        self.assertNotIn("blocking key", text)
+
     def test_info_clients_fake_audit_and_reset(self):
         # Against the fake (cinder 0.153.0 surface): the
         # asking connection counts itself, a BLPOP-parked
@@ -30501,7 +30587,8 @@ class McpTests(unittest.TestCase):
             {"connected_clients": 1, "blocked_clients": 0,
              "tracking_clients": 0,
              "watching_clients": 0,
-             "total_watching_keys": 0})
+             "total_watching_keys": 0,
+             "total_blocking_keys": 0})
         both = tool("kv_info", {
             "sections": ["clients", "server", "clients"]}, 2)
         self.assertEqual(list(both), ["server", "clients"])
@@ -30515,6 +30602,7 @@ class McpTests(unittest.TestCase):
         self.assertIn("tracking_clients:0", raw)
         self.assertIn("watching_clients:0", raw)
         self.assertIn("total_watching_keys:0", raw)
+        self.assertIn("total_blocking_keys:0", raw)
         self.assertNotIn("# Server", raw)
         # A parked BLPOP is a second, blocked client.
         blocker = socket.create_connection(
@@ -30536,7 +30624,45 @@ class McpTests(unittest.TestCase):
                  "blocked_clients": 1,
                  "tracking_clients": 0,
                  "watching_clients": 0,
-                 "total_watching_keys": 0})
+                 "total_watching_keys": 0,
+                 "total_blocking_keys": 1})
+            # A second blocker on two distinct keys (one
+            # named twice, one shared with the first
+            # blocker): the duplicate counts once, the
+            # shared key counts for both clients.
+            blocker2 = socket.create_connection(
+                ("127.0.0.1", self.fake.port), timeout=5)
+            try:
+                blocker2.sendall(
+                    b"*5\r\n$5\r\nBLPOP\r\n"
+                    b"$13\r\nclients:other\r\n"
+                    b"$13\r\nclients:other\r\n"
+                    b"$13\r\nclients:empty\r\n"
+                    b"$1\r\n5\r\n")
+                deadline = time.time() + 5
+                while sum(1 for c in
+                          self.fake._clients.values()
+                          if c.get("blocked")) < 2:
+                    self.assertLess(time.time(), deadline)
+                    time.sleep(0.01)
+                wait_clients(2)
+                self.assertEqual(
+                    tool("kv_info",
+                         {"section": "clients"}, 16),
+                    {"connected_clients": 3,
+                     "blocked_clients": 2,
+                     "tracking_clients": 0,
+                     "watching_clients": 0,
+                     "total_watching_keys": 0,
+                     "total_blocking_keys": 3})
+                tool("kv_rpush",
+                     {"key": "clients:other",
+                      "elements": ["w"]}, 17)
+                self.assertIn(b"clients:other",
+                              blocker2.recv(4096))
+            finally:
+                blocker2.close()
+            wait_clients(1)
             tool("kv_rpush", {"key": "clients:empty",
                               "elements": ["v"]}, 5)
             self.assertIn(b"clients:empty",
@@ -30562,7 +30688,8 @@ class McpTests(unittest.TestCase):
                  "blocked_clients": 0,
                  "tracking_clients": 1,
                  "watching_clients": 0,
-                 "total_watching_keys": 0})
+                 "total_watching_keys": 0,
+                 "total_blocking_keys": 0})
             tracker.sendall(
                 b"*3\r\n$6\r\nCLIENT\r\n"
                 b"$8\r\nTRACKING\r\n$3\r\nOFF\r\n")
@@ -30574,7 +30701,8 @@ class McpTests(unittest.TestCase):
                  "blocked_clients": 0,
                  "tracking_clients": 0,
                  "watching_clients": 0,
-                 "total_watching_keys": 0})
+                 "total_watching_keys": 0,
+                 "total_blocking_keys": 0})
         finally:
             tracker.close()
         wait_drained()
@@ -30586,7 +30714,8 @@ class McpTests(unittest.TestCase):
             atomic["results"][1]["result"],
             {"connected_clients": 1, "blocked_clients": 0,
              "tracking_clients": 1, "watching_clients": 0,
-             "total_watching_keys": 0})
+             "total_watching_keys": 0,
+             "total_blocking_keys": 0})
         # A connection with a WATCH set is the watching
         # subset (cinder 0.155.0) and total_watching_keys
         # (0.156.0) sums the set sizes: a key named
@@ -30610,7 +30739,8 @@ class McpTests(unittest.TestCase):
                  "blocked_clients": 0,
                  "tracking_clients": 0,
                  "watching_clients": 1,
-                 "total_watching_keys": 2})
+                 "total_watching_keys": 2,
+                 "total_blocking_keys": 0})
             watcher2.sendall(
                 b"*2\r\n$5\r\nWATCH\r\n$1\r\nk\r\n")
             self.assertIn(b"+OK", watcher2.recv(4096))
@@ -30621,7 +30751,8 @@ class McpTests(unittest.TestCase):
                  "blocked_clients": 0,
                  "tracking_clients": 0,
                  "watching_clients": 2,
-                 "total_watching_keys": 3})
+                 "total_watching_keys": 3,
+                 "total_blocking_keys": 0})
             watcher2.sendall(b"*1\r\n$7\r\nUNWATCH\r\n")
             self.assertIn(b"+OK", watcher2.recv(4096))
             watcher.sendall(b"*1\r\n$7\r\nUNWATCH\r\n")
@@ -30633,7 +30764,8 @@ class McpTests(unittest.TestCase):
                  "blocked_clients": 0,
                  "tracking_clients": 0,
                  "watching_clients": 0,
-                 "total_watching_keys": 0})
+                 "total_watching_keys": 0,
+                 "total_blocking_keys": 0})
         finally:
             watcher.close()
             watcher2.close()
@@ -30650,7 +30782,8 @@ class McpTests(unittest.TestCase):
         self.assertIn("INFO clients state stands", text)
         self.assertIn("0 connected clients, 0 blocked, "
                       "0 tracking, 0 watching, "
-                      "0 watching keys", text)
+                      "0 watching keys, "
+                      "0 blocking keys", text)
         self.assertEqual(tool("kv_config_resetstat", {}, 8),
                          "OK")
         wait_drained()
@@ -30659,7 +30792,8 @@ class McpTests(unittest.TestCase):
             {"connected_clients": 1, "blocked_clients": 0,
              "tracking_clients": 0,
              "watching_clients": 0,
-             "total_watching_keys": 0})
+             "total_watching_keys": 0,
+             "total_blocking_keys": 0})
 
     def test_latency_percentiles_config_fake_and_audit(self):
         # latency-tracking-info-percentiles (live cinder
@@ -36581,7 +36715,8 @@ class McpTests(unittest.TestCase):
         lines (0.151.0), and the clients counts
         (0.153.0, tracking_clients 0.154.0,
         watching_clients 0.155.0,
-        total_watching_keys 0.156.0; lingering
+        total_watching_keys 0.156.0,
+        total_blocking_keys 0.157.0; lingering
         drain asynchronously) move with every
         command, lookup, connection, and error a scan
         issues, so they differ by batch size by
@@ -36602,7 +36737,7 @@ class McpTests(unittest.TestCase):
             r"total_net_input_bytes|total_net_output_bytes|"
             r"connected_clients|blocked_clients|"
             r"tracking_clients|watching_clients|"
-            r"total_watching_keys)"
+            r"total_watching_keys|total_blocking_keys)"
             r":\d+",
             r"\1:N", text)
 
@@ -53029,6 +53164,11 @@ class LiveCinderConfigTests(unittest.TestCase):
                 self.assertGreaterEqual(
                     info["clients"]["total_watching_keys"],
                     info["clients"]["watching_clients"])
+        if "total_blocking_keys" in info["clients"]:
+            self.assertIsInstance(
+                info["clients"]["total_blocking_keys"], int)
+            self.assertGreaterEqual(
+                info["clients"]["total_blocking_keys"], 0)
         if "tracking_clients" in info["clients"]:
             self.assertIsInstance(
                 info["clients"]["tracking_clients"], int)
