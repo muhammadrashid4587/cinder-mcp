@@ -6431,9 +6431,13 @@ def _audit_config_resetstat(client, op):
     failed_calls each commandstats line carries (cinder
     0.149.0) are named with the calls, an older cinder's
     line without the field counting none; rejected_calls
-    likewise, named only when cinder reports the field —
-    an older line without it gets no invented zero in
-    the audit line either —
+    (cinder 0.150.0) likewise, named only when cinder
+    reports the field — an older line without it gets no
+    invented zero in the audit line either — and a
+    rejected-only line (calls 0, refused at the NOAUTH
+    gate) counts as a held command with its rejections,
+    so a reset that would zero only rejections is still
+    caution, never a safe no-op —
     unlike the
     histograms, they also count while latency-tracking is
     off, so they are named from the INFO probe itself, not
@@ -6526,7 +6530,7 @@ def _audit_config_resetstat(client, op):
                 else:
                     rejected = count
                     rejected_seen = True
-        if calls:
+        if calls or rejected:
             stat_commands += 1
             stat_calls += calls
             stat_failed += failed
@@ -6566,7 +6570,7 @@ def _audit_config_resetstat(client, op):
             hist_commands += 1
             hist_calls += calls
     if not (commands or jobs or flushes or hist_calls
-            or stat_calls or error_count
+            or stat_calls or stat_rejected or error_count
             or hits or misses or expired or evicted
             or connections or net_input or net_output):
         return "safe", (

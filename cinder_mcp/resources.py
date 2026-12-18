@@ -57,7 +57,7 @@ RESOURCES = [
             "key count, keyspace hit/miss and expired/evicted "
             "counters, per-command commandstats (cinder 0.147.0, "
             "failed_calls since 0.149.0, "
-            "rejected_calls when cinder reports it) "
+            "rejected_calls since 0.150.0) "
             "and per-error-code errorstats (0.148.0), "
             "and AOF fsync policy. Appends this server's "
             "per-tool latency metrics for the current session. Pass "

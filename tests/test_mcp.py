@@ -416,14 +416,20 @@ class FakeCinder(threading.Thread):
         self.config_latency_tracking = True
         self.latency_histograms = {}
         # INFO commandstats state (cinder 0.147.0): per-command
-        # [calls, total usec, failed calls] keyed by upper-case
+        # [calls, total usec, failed calls, rejected calls]
+        # keyed by upper-case
         # top-level name, recorded by _dispatch_tracked after
         # dispatch for the same dispatched commands the
         # histograms record — but whether or not
         # latency-tracking is on, as in cinder; failed calls
         # (0.149.0) counts the dispatched calls whose reply was
         # a top-level error, a real zero on a command that has
-        # only succeeded. CONFIG RESETSTAT zeroes it with the
+        # only succeeded; rejected calls (0.150.0, live-
+        # verified) counts known-command calls refused at the
+        # NOAUTH gate (bare HELLO included), a rejected-only
+        # command still getting a calls=0 line, unknown names
+        # and NOPROTO/WRONGPASS recording nothing.
+        # CONFIG RESETSTAT zeroes it with the
         # histograms, its own CONFIG line restarting at the
         # reset call.
         self.command_stats = {}
@@ -804,6 +810,17 @@ class FakeCinder(threading.Thread):
     # The histogram test seeds buckets through the old name.
     _latency_histogram_record = _command_stats_record
 
+    def _command_stats_record_rejected(self, name):
+        # One call refused before execution at the NOAUTH
+        # gate (cinder 0.150.0): rejected_calls only — no
+        # calls/usec, no histogram bucket, no errorstats.
+        # Unknown names have no entry and record nothing.
+        name = name.upper()
+        if name not in self._HISTOGRAM_COMMANDS:
+            return
+        self.command_stats.setdefault(
+            name, [0, 0, 0, 0])[3] += 1
+
     def _dispatch_tracked(self, cmd):
         """Dispatch one command and record what it changed, so
         WATCH versions track real changes. A SET-family or counter
@@ -833,7 +850,13 @@ class FakeCinder(threading.Thread):
         self._latency_record(cmd, duration_us)
         self._command_stats_record(
             cmd, duration_us, reply.startswith("-"))
-        if reply.startswith("-"):
+        if reply.startswith("-") and cmd[0].upper() not in (
+                "AUTH", "HELLO"):
+            # AUTH/HELLO are answered outside dispatch in
+            # cinder, so WRONGPASS / NOPROTO / a bare HELLO's
+            # NOAUTH count nowhere in errorstats (live-
+            # verified against cinder 0.150.0), even though
+            # this fake routes them through _dispatch.
             code = reply[1:].split(None, 1)[0].strip()
             # Cinder answers WRONGTYPE as `-ERR WRONGTYPE ...`,
             # so its wire code (and errorstat) is ERR, verified
@@ -1227,6 +1250,9 @@ class FakeCinder(threading.Thread):
                     # The NOAUTH gate: a protected server answers
                     # everything but AUTH, HELLO, QUIT, and RESET
                     # this way until the connection authenticates.
+                    # The refusal counts in the command's
+                    # rejected_calls (cinder 0.150.0).
+                    self._command_stats_record_rejected(name)
                     self._reply(
                         conn,
                         "-NOAUTH Authentication required.\r\n")
@@ -1744,6 +1770,9 @@ class FakeCinder(threading.Thread):
                             "disabled.\r\n")
                 self._local.authed = True
             elif not getattr(self._local, "authed", True):
+                # Refused before execution, like the gate:
+                # HELLO's rejected_calls counts it (0.150.0).
+                self._command_stats_record_rejected("HELLO")
                 return "-NOAUTH Authentication required.\r\n"
             if setname is not None:
                 if not self._label_valid(setname):
@@ -1752,7 +1781,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.149.0")),
+                     ("version", self._bulk("0.150.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -8633,8 +8662,7 @@ class FakeCinder(threading.Thread):
         elif name == "INFO":
             # INFO [section ...] (cinder 0.146.0, commandstats
             # 0.147.0, errorstats 0.148.0, failed_calls
-            # 0.149.0, rejected_calls when cinder reports
-            # it): no argument, or
+            # 0.149.0, rejected_calls 0.150.0): no argument, or
             # all/default/everything anywhere in the ask,
             # answers every section; named sections answer
             # just those blocks in canonical server/keyspace/
@@ -8646,22 +8674,29 @@ class FakeCinder(threading.Thread):
             # does. Before 0.146.0 cinder ignored the
             # arguments and answered everything it had.
             # Commandstats lines are in COMMAND-table order,
-            # one per command with recorded calls; the INFO
-            # asking is not among them, the recorder running
-            # after dispatch.
+            # one per command with recorded calls or
+            # rejections (a rejected-only line reads calls=0,
+            # usec_per_call=0.00), in cinder 0.150.0's wire
+            # order rejected_calls before failed_calls; the
+            # INFO asking is not among them, the recorder
+            # running after dispatch.
             stat_lines = "".join(
                 "cmdstat_%s:calls=%d,usec=%d,"
-                "usec_per_call=%.2f,failed_calls=%d,"
-                "rejected_calls=%d\r\n" % (
+                "usec_per_call=%.2f,rejected_calls=%d,"
+                "failed_calls=%d\r\n" % (
                     cmd_name.lower(),
                     self.command_stats[cmd_name][0],
                     self.command_stats[cmd_name][1],
-                    self.command_stats[cmd_name][1]
-                    / self.command_stats[cmd_name][0],
-                    self.command_stats[cmd_name][2],
-                    self.command_stats[cmd_name][3])
+                    (self.command_stats[cmd_name][1]
+                     / self.command_stats[cmd_name][0]
+                     if self.command_stats[cmd_name][0]
+                     else 0.0),
+                    self.command_stats[cmd_name][3],
+                    self.command_stats[cmd_name][2])
                 for cmd_name in self._HISTOGRAM_COMMANDS
-                if cmd_name in self.command_stats)
+                if cmd_name in self.command_stats
+                and (self.command_stats[cmd_name][0]
+                     or self.command_stats[cmd_name][3]))
             error_lines = "".join(
                 "errorstat_%s:count=%d\r\n" % (code, count)
                 for code, count in sorted(
@@ -28073,7 +28108,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.149.0")
+        self.assertEqual(hello["version"], "0.150.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -30051,6 +30086,95 @@ class McpTests(unittest.TestCase):
             section="commandstats")
         self.assertNotIn("failed_calls", oldest["cmdstat_get"])
         self.assertNotIn("rejected_calls", oldest["cmdstat_get"])
+        # Live cinder 0.150.0's wire order is rejected_calls
+        # before failed_calls, and a command only ever
+        # refused at the NOAUTH gate still gets a line with
+        # calls=0 / usec_per_call=0.00 (bare HELLO included).
+        refused = _info_result(
+            "# Commandstats\r\n"
+            "cmdstat_get:calls=0,usec=0,"
+            "usec_per_call=0.00,rejected_calls=2,"
+            "failed_calls=0\r\n"
+            "cmdstat_hello:calls=0,usec=0,"
+            "usec_per_call=0.00,rejected_calls=1,"
+            "failed_calls=0\r\n",
+            section="commandstats")
+        self.assertEqual(refused["cmdstat_get"], {
+            "calls": 0, "usec": 0, "usec_per_call": 0.0,
+            "rejected_calls": 2, "failed_calls": 0})
+        self.assertEqual(
+            refused["cmdstat_hello"]["rejected_calls"], 1)
+
+    def test_info_rejected_calls_noauth_gate(self):
+        # rejected_calls (cinder 0.150.0, live-verified
+        # against a scratch build of the archived commit):
+        # on a --requirepass server, known-command calls
+        # refused at the NOAUTH gate count per command — a
+        # rejected-only command still gets a calls=0 line,
+        # bare HELLO included — while an unknown name,
+        # HELLO's NOPROTO and AUTH's WRONGPASS record
+        # nothing, and no rejection lands in errorstats.
+        self.fake.requirepass = "s3cret"
+        raw = _RawResp(self.fake.port)
+        try:
+            for args in (("GET", "k"), ("GET", "k"),
+                         ("SET", "k", "v"), ("BOGUSCMD", "x"),
+                         ("HELLO",), ("HELLO", "3"),
+                         ("AUTH", "wrong")):
+                kind, message = raw.cmd(*args)
+                self.assertEqual(kind, "ERR", args)
+        finally:
+            raw.close()
+        authed = MCPServer(RespClient(
+            "127.0.0.1", self.fake.port, password="s3cret"))
+        def tool(name, arguments, msg_id=1):
+            reply = authed.handle_message({
+                "jsonrpc": "2.0", "id": msg_id,
+                "method": "tools/call",
+                "params": {"name": name,
+                           "arguments": arguments}})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+        both = tool("kv_info", {
+            "sections": ["commandstats", "errorstats"]}, 2)
+        stats = both["commandstats"]
+        self.assertEqual(stats["cmdstat_get"]["calls"], 0)
+        self.assertEqual(
+            stats["cmdstat_get"]["rejected_calls"], 2)
+        self.assertEqual(
+            stats["cmdstat_get"]["usec_per_call"], 0.0)
+        self.assertEqual(
+            stats["cmdstat_set"]["rejected_calls"], 1)
+        self.assertEqual(stats["cmdstat_hello"]["calls"], 0)
+        self.assertEqual(
+            stats["cmdstat_hello"]["rejected_calls"], 1)
+        self.assertNotIn("cmdstat_boguscmd", stats)
+        self.assertEqual(both["errorstats"], {})
+        # The write-safety audit names the held rejections,
+        # rejected-only lines counting as held commands
+        # (the INFO read above is the fourth line, 1 call).
+        text = authed.handle_message({
+            "jsonrpc": "2.0", "id": 3, "method": "prompts/get",
+            "params": {"name": "write-safety", "arguments": {
+                "plan": json.dumps(
+                    [{"op": "kv_config_resetstat"}])}},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("commandstats for 4 commands "
+                      "(1 call, 0 failed, 4 rejected)", text)
+        self.assertIn("Caution (1)", text)
+        # RESETSTAT zeroes the rejections with the rest:
+        # only CONFIG's own restarted line remains.
+        self.assertEqual(
+            tool("kv_config_resetstat", {}, 4), "OK")
+        stats = tool("kv_info",
+                     {"section": "commandstats"}, 5)
+        self.assertEqual(list(stats), ["cmdstat_config"])
+        self.assertEqual(
+            stats["cmdstat_config"]["rejected_calls"], 0)
 
     def test_tools_call_info(self):
         def tool(name, arguments, msg_id=1):
@@ -51884,7 +52008,7 @@ class LiveCinderMemoryTests(unittest.TestCase):
                      "cinder binary not built")
 class LiveCinderConfigTests(unittest.TestCase):
     """The kv_config_* tools (and kv_info) against real
-    cinder (0.149.0 or later)
+    cinder (0.150.0 or later)
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
@@ -52094,13 +52218,13 @@ class LiveCinderConfigTests(unittest.TestCase):
             self._tool(self.server, "kv_get",
                        {"key": "statk"}, 27), "v")
         info = self._tool(self.server, "kv_info", {}, 28)
-        # At least 0.149.0 (commandstats failed_calls); the
+        # At least 0.150.0 (commandstats rejected_calls); the
         # live binary moves with cinder's own releases, so
         # no exact version is pinned here.
         self.assertGreaterEqual(
             tuple(int(part) for part in
                   info["server"]["cinder_version"].split(".")),
-            (0, 149, 0))
+            (0, 150, 0))
         # The connection/network counters (0.145.0) are
         # held too, this INFO's own connection and request
         # bytes included, its reply not yet written.
@@ -52136,13 +52260,20 @@ class LiveCinderConfigTests(unittest.TestCase):
             self.assertGreaterEqual(entry["count"], 1)
         for entry in info["commandstats"].values():
             self.assertIsInstance(entry["usec"], int)
+            # A rejected-only line reads calls=0 and
+            # usec_per_call=0.0 (cinder 0.150.0).
             self.assertAlmostEqual(
                 entry["usec_per_call"],
-                entry["usec"] / entry["calls"], delta=0.01)
+                entry["usec"] / entry["calls"]
+                if entry["calls"] else 0.0, delta=0.01)
             self.assertIsInstance(entry["failed_calls"], int)
             self.assertGreaterEqual(entry["failed_calls"], 0)
             self.assertLessEqual(
                 entry["failed_calls"], entry["calls"])
+            self.assertIsInstance(
+                entry["rejected_calls"], int)
+            self.assertGreaterEqual(
+                entry["rejected_calls"], 0)
         slowlog_before = self._tool(
             self.server, "kv_slowlog_len", {}, 21)
         self.assertEqual(
@@ -52342,6 +52473,37 @@ class LiveCinderConfigTests(unittest.TestCase):
         self.assertIn(
             "GET <pattern> [<pattern> ...]",
             self._tool(self.authed, "kv_config_help", {}, 5))
+        # rejected_calls (cinder 0.150.0) live: unauthenticated
+        # known-command calls refused at the NOAUTH gate count
+        # per command (bare HELLO included), an unknown name
+        # and HELLO's NOPROTO record nothing, and no rejection
+        # lands in errorstats. Deltas, since this protected
+        # instance is shared across the class.
+        def held():
+            both = self._tool(self.authed, "kv_info", {
+                "sections": ["commandstats", "errorstats"]}, 6)
+            return both["commandstats"], both["errorstats"]
+        before, errors_before = held()
+        def rejected(stats, name):
+            return stats.get(name, {}).get("rejected_calls", 0)
+        raw = _RawResp(self.PROTECTED_PORT)
+        try:
+            for args in (("GET", "rej:k"), ("GET", "rej:k"),
+                         ("HELLO",), ("HELLO", "3"),
+                         ("BOGUSCMD", "x")):
+                kind, _message = raw.cmd(*args)
+                self.assertEqual(kind, "ERR", args)
+        finally:
+            raw.close()
+        after, errors_after = held()
+        self.assertEqual(
+            rejected(after, "cmdstat_get")
+            - rejected(before, "cmdstat_get"), 2)
+        self.assertEqual(
+            rejected(after, "cmdstat_hello")
+            - rejected(before, "cmdstat_hello"), 1)
+        self.assertNotIn("cmdstat_boguscmd", after)
+        self.assertEqual(errors_after, errors_before)
 
 
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
