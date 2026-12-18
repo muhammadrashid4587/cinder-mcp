@@ -100,11 +100,15 @@ TOOLS = [
     },
     {
         "name": "kv_info",
-        "description": "Server information and statistics: INFO [section] (section filtering cinder 0.146.0), parsed into an object by section ({\"server\": {...}, \"keyspace\": {...}, \"replication\": {...}}), integer fields as integers and the rest as strings. Takes an optional `section` (\"server\", \"keyspace\" or \"replication\", any case) answering just that section's object; the section is sent to cinder (INFO <section>, cinder 0.146.0 filters server-side) and the reply is still extracted client-side, so an older cinder that ignores the argument and answers every section gives the same result. \"all\", \"default\" or \"everything\" answer the whole sectioned object, as in Redis. The keyspace section carries cinder 0.144.0's counters: `keyspace_hits` / `keyspace_misses` count the key lookups commands make (a handler's type check plus the operation on the same key is one lookup, as in Redis, so a SET of a new key is a miss and a GET of it a hit; a repeat lookup with the other outcome, like DEL of the same key twice, counts both), `expired_keys` counts keys removed because their TTL ran out, and `evicted_keys` counts keys the approximate-LRU max-entries eviction dropped; kv_config_resetstat zeroes all four with the other statistics. The server section carries cinder 0.145.0's connection/network counters beside `total_commands_processed`: `total_connections_received` counts sockets accept() took off the listener (the outbound replication link is dialed, not received, so it never counts), and `total_net_input_bytes` / `total_net_output_bytes` count bytes actually read from and written to client sockets — normal clients, replica connections, and this node's link to its primary alike, the same set Redis counts; MIGRATE's outbound socket is not a client and counts for neither. This call counts itself in all three as far as it can: its connection and its request bytes are in, its reply is not, since a reply is counted when written, not when composed; kv_config_resetstat zeroes all three too. A section cinder does not report, or a non-string section, fails as invalid params. A read, answering during a kv_client_pause WRITE pause. Batchable, plain and atomic",
+        "description": "Server information and statistics: INFO [section ...] (section filtering cinder 0.146.0, several sections at once as in Redis since 7.0), parsed into an object by section ({\"server\": {...}, \"keyspace\": {...}, \"replication\": {...}, \"commandstats\": {...}}), integer fields as integers and the rest as strings. Takes an optional `section` (\"server\", \"keyspace\", \"replication\" or \"commandstats\" since cinder 0.147.0, any case) answering just that section's object, or an optional `sections` list (non-empty, at most 16 non-empty strings; not both `section` and `sections`) answering an object holding just those sections — duplicates collapsed and sections answered in cinder's canonical server/keyspace/replication/commandstats order whatever order they were asked in, as cinder 0.146.0 answers them. The section names are sent to cinder (INFO <section> [...], filtered server-side) and the reply is still extracted client-side, so an older cinder that ignores the arguments and answers every section it has gives the same result (and asking it for `commandstats` fails as not reported, naming the sections it does report). \"all\", \"default\" or \"everything\" anywhere in the ask answer the whole sectioned object, as in Redis and cinder. The commandstats section (cinder 0.147.0) holds one `cmdstat_<command>` object per command with recorded calls, in cinder's COMMAND-table order: {\"calls\": n, \"usec\": n, \"usec_per_call\": x.xx} — calls and total execution microseconds for every command that runs through dispatch (execution only, a queued command counted at EXEC, success or error alike, top-level name only with no subcommand split), whether or not `latency-tracking` is on (that switch gates only the kv_latency_histogram buckets, as in Redis); commands handled outside dispatch (the per-client family, transaction control, a blocking command's wait) and unknown command names get no line, and Redis's rejected_calls/failed_calls are not tracked and are absent rather than zero. The recorder runs after dispatch, so this call is not in its own commandstats reply — it appears from the next one on — and kv_config_resetstat zeroes the section with the histograms, CONFIG's own line restarting at the reset call. The keyspace section carries cinder 0.144.0's counters: `keyspace_hits` / `keyspace_misses` count the key lookups commands make (a handler's type check plus the operation on the same key is one lookup, as in Redis, so a SET of a new key is a miss and a GET of it a hit; a repeat lookup with the other outcome, like DEL of the same key twice, counts both), `expired_keys` counts keys removed because their TTL ran out, and `evicted_keys` counts keys the approximate-LRU max-entries eviction dropped; kv_config_resetstat zeroes all four with the other statistics. The server section carries cinder 0.145.0's connection/network counters beside `total_commands_processed`: `total_connections_received` counts sockets accept() took off the listener (the outbound replication link is dialed, not received, so it never counts), and `total_net_input_bytes` / `total_net_output_bytes` count bytes actually read from and written to client sockets — normal clients, replica connections, and this node's link to its primary alike, the same set Redis counts; MIGRATE's outbound socket is not a client and counts for neither. This call counts itself in all three as far as it can: its connection and its request bytes are in, its reply is not, since a reply is counted when written, not when composed; kv_config_resetstat zeroes all three too. A section cinder does not report, both `section` and `sections`, or a malformed `section`/`sections` fails as invalid params and (for the malformed shapes) sends nothing. A read, answering during a kv_client_pause WRITE pause. Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "section": {"type": "string"},
+                "sections": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
             },
         },
     },
@@ -399,7 +403,7 @@ TOOLS = [
     },
     {
         "name": "kv_config_set",
-        "description": "Set cinder's server parameters at runtime: CONFIG SET parameter value [parameter value ...] (cinder 0.139.0). Takes a required `parameters` object of parameter names to values (strings, or integers for the numeric ones; at most 100 pairs, at least one) and answers OK. Only eight parameters are settable at runtime: `appendfsync` (`\"always\"` or `\"everysec\"`, any case; `\"no\"` is refused — cinder will not stop fsyncing the AOF), `requirepass` and `masterauth` (an empty string clears; a new `requirepass` gates new connections and kv_reset at once while already-authenticated connections stay authenticated, so setting one this bridge's CINDER_PASSWORD does not match locks later tool calls out with NOAUTH, and clearing one removes the password gate entirely), `max-entries` (a non-negative integer, 0 = unlimited; a lowered limit evicts from the next write on), and (cinder 0.140.0) `slowlog-log-slower-than` (integer microseconds, 0 = log everything, negative = disabled) and `slowlog-max-len` (non-negative, 0 = record nothing; lowering it drops the oldest slow log entries at once), and (cinder 0.141.0) `latency-monitor-threshold` (a non-negative integer number of milliseconds, 0 = disabled; while positive, commands taking at least that long are sampled for kv_latency_latest), and (cinder 0.142.0) `latency-tracking` (`\"yes\"` or `\"no\"`, any case, default `\"yes\"`; `\"no\"` stops kv_latency_histogram recording, the counts already gathered stay). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer cinder's error naming the startup flag; an unknown parameter (Redis's `maxmemory` included) is cinder's Unknown option error. Every pair is validated before any is applied, so one bad pair changes nothing. Per-node admin state: never AOF-logged or replicated, and it does not persist across a restart; held during a kv_client_pause WRITE pause like other writes. Parameter names and values are cinder's to judge — only a malformed `parameters` object fails as invalid params before anything is sent, and its values are never echoed in an error. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC)",
+        "description": "Set cinder's server parameters at runtime: CONFIG SET parameter value [parameter value ...] (cinder 0.139.0). Takes a required `parameters` object of parameter names to values (strings, or integers for the numeric ones; at most 100 pairs, at least one) and answers OK. Only eight parameters are settable at runtime: `appendfsync` (`\"always\"` or `\"everysec\"`, any case; `\"no\"` is refused — cinder will not stop fsyncing the AOF), `requirepass` and `masterauth` (an empty string clears; a new `requirepass` gates new connections and kv_reset at once while already-authenticated connections stay authenticated, so setting one this bridge's CINDER_PASSWORD does not match locks later tool calls out with NOAUTH, and clearing one removes the password gate entirely), `max-entries` (a non-negative integer, 0 = unlimited; a lowered limit evicts from the next write on), and (cinder 0.140.0) `slowlog-log-slower-than` (integer microseconds, 0 = log everything, negative = disabled) and `slowlog-max-len` (non-negative, 0 = record nothing; lowering it drops the oldest slow log entries at once), and (cinder 0.141.0) `latency-monitor-threshold` (a non-negative integer number of milliseconds, 0 = disabled; while positive, commands taking at least that long are sampled for kv_latency_latest), and (cinder 0.142.0) `latency-tracking` (`\"yes\"` or `\"no\"`, any case, default `\"yes\"`; `\"no\"` stops kv_latency_histogram recording, the counts already gathered stay, and kv_info commandstats keeps counting either way, as in Redis). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer cinder's error naming the startup flag; an unknown parameter (Redis's `maxmemory` included) is cinder's Unknown option error. Every pair is validated before any is applied, so one bad pair changes nothing. Per-node admin state: never AOF-logged or replicated, and it does not persist across a restart; held during a kv_client_pause WRITE pause like other writes. Parameter names and values are cinder's to judge — only a malformed `parameters` object fails as invalid params before anything is sent, and its values are never echoed in an error. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC)",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -410,7 +414,7 @@ TOOLS = [
     },
     {
         "name": "kv_config_resetstat",
-        "description": "Zero cinder's cumulative statistics: CONFIG RESETSTAT (cinder 0.143.0). Takes no arguments and answers OK. It zeroes exactly the statistics cinder actually keeps: INFO's total_commands_processed, the per-command latency histograms kv_latency_histogram reads, threadpool_jobs_completed, aof_flushes_completed, and (cinder 0.144.0) the keyspace counters kv_info reports — keyspace_hits, keyspace_misses, expired_keys and evicted_keys — and (cinder 0.145.0) the connection/network counters beside total_commands_processed: total_connections_received, total_net_input_bytes and total_net_output_bytes. Nothing else moves: the slow log and the latency monitor keep their entries and samples (they have their own kv_slowlog_reset / kv_latency_reset, as in Redis), and uptime, key count, replication offsets/backlog and last-save state are state, not statistics, so they stand. The reset counts itself away — the next INFO reads total_commands_processed:1, itself — while CONFIG's own histogram restarts at this call, since the histogram recorder runs after dispatch; its own request bytes are counted away with the rest and its OK is the first output bytes after it, so an INFO right after reads its own request as the input total (and, on a fresh connection, itself as the one connection received), a reply being counted when written, not when composed. Per-node admin state: never AOF-logged or replicated, not persisted. Held during a kv_client_pause WRITE pause like other writes. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC, clearing the histograms of commands queued before it)",
+        "description": "Zero cinder's cumulative statistics: CONFIG RESETSTAT (cinder 0.143.0). Takes no arguments and answers OK. It zeroes exactly the statistics cinder actually keeps: INFO's total_commands_processed, the per-command latency histograms kv_latency_histogram reads and (cinder 0.147.0) the INFO commandstats lines kv_info reports, threadpool_jobs_completed, aof_flushes_completed, and (cinder 0.144.0) the keyspace counters kv_info reports — keyspace_hits, keyspace_misses, expired_keys and evicted_keys — and (cinder 0.145.0) the connection/network counters beside total_commands_processed: total_connections_received, total_net_input_bytes and total_net_output_bytes. Nothing else moves: the slow log and the latency monitor keep their entries and samples (they have their own kv_slowlog_reset / kv_latency_reset, as in Redis), and uptime, key count, replication offsets/backlog and last-save state are state, not statistics, so they stand. The reset counts itself away — the next INFO reads total_commands_processed:1, itself — while CONFIG's own histogram and commandstats line restart at this call, since the recorder runs after dispatch; its own request bytes are counted away with the rest and its OK is the first output bytes after it, so an INFO right after reads its own request as the input total (and, on a fresh connection, itself as the one connection received), a reply being counted when written, not when composed. Per-node admin state: never AOF-logged or replicated, not persisted. Held during a kv_client_pause WRITE pause like other writes. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC, clearing the histograms and commandstats of commands queued before it)",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -511,7 +515,7 @@ TOOLS = [
     },
     {
         "name": "kv_latency_histogram",
-        "description": "Per-command latency histograms: LATENCY HISTOGRAM [command ...] (cinder 0.142.0). Takes an optional `commands` list (non-empty when given, at most 1000 non-empty strings, case-insensitive; omit it for every command with recorded calls, in cinder's COMMAND-table order) and answers a list of objects with `command` (lower-case, top-level name only — cinder does not split subcommands the way Redis splits `config|get`, so CONFIG is one histogram and `config|get` matches nothing), `calls`, and `histogram`: a list of `bucket_us` / `cumulative_count` objects, empty buckets left out. Buckets are powers of two microseconds (1, 2, 4, ... 2^30); a call lands in the smallest bucket at or above its execution duration (dispatch only, as for kv_slowlog_get: no network or reply time, a queued command timed when EXEC runs it, a replicated command counted on the replica, AOF replay never), the top bucket also catching anything slower, so the cumulative counts always end at `calls`. Recording is on by default: while kv_config_set's `latency-tracking` is `yes` every dispatched command adds to its histogram, success or error alike, LATENCY and SLOWLOG themselves included (this very call shows up from the next histogram on), whether or not it crossed the `latency-monitor-threshold`; turning tracking `no` stops recording and the counts already gathered stay, and kv_latency_reset does not clear them — kv_config_resetstat (cinder 0.143.0) is the reset; otherwise they live for the life of the process, per node, never AOF-logged or replicated. Commands handled outside dispatch (the per-client family CLIENT/AUTH/HELLO, transaction control, a blocking command's wait — though a blocking command queued in MULTI records its single try at EXEC) and unknown command names get no histogram. Named commands answer in the order asked, each once however often named; an unknown name or one with no calls is left out, so asking only for those answers []. A read: it changes nothing and answers during a kv_client_pause WRITE pause. A `commands` that is not a non-empty list of at most 1000 non-empty strings fails as invalid params and sends nothing. Batchable, plain and atomic",
+        "description": "Per-command latency histograms: LATENCY HISTOGRAM [command ...] (cinder 0.142.0). Takes an optional `commands` list (non-empty when given, at most 1000 non-empty strings, case-insensitive; omit it for every command with recorded calls, in cinder's COMMAND-table order) and answers a list of objects with `command` (lower-case, top-level name only — cinder does not split subcommands the way Redis splits `config|get`, so CONFIG is one histogram and `config|get` matches nothing), `calls`, and `histogram`: a list of `bucket_us` / `cumulative_count` objects, empty buckets left out. Buckets are powers of two microseconds (1, 2, 4, ... 2^30); a call lands in the smallest bucket at or above its execution duration (dispatch only, as for kv_slowlog_get: no network or reply time, a queued command timed when EXEC runs it, a replicated command counted on the replica, AOF replay never), the top bucket also catching anything slower, so the cumulative counts always end at `calls`. Recording is on by default: while kv_config_set's `latency-tracking` is `yes` every dispatched command adds to its histogram, success or error alike, LATENCY and SLOWLOG themselves included (this very call shows up from the next histogram on), whether or not it crossed the `latency-monitor-threshold`; turning tracking `no` stops recording and the counts already gathered stay (kv_info's commandstats section keeps counting calls and microseconds either way, as in Redis), and kv_latency_reset does not clear them — kv_config_resetstat (cinder 0.143.0) is the reset; otherwise they live for the life of the process, per node, never AOF-logged or replicated. Commands handled outside dispatch (the per-client family CLIENT/AUTH/HELLO, transaction control, a blocking command's wait — though a blocking command queued in MULTI records its single try at EXEC) and unknown command names get no histogram. Named commands answer in the order asked, each once however often named; an unknown name or one with no calls is left out, so asking only for those answers []. A read: it changes nothing and answers during a kv_client_pause WRITE pause. A `commands` that is not a non-empty list of at most 1000 non-empty strings fails as invalid params and sends nothing. Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3137,7 +3141,9 @@ def _call_batch_atomic(client, ops, watch=None):
             # does not report is recorded as this op's error,
             # in place — the rest still run.
             try:
-                value = _info_result(reply, op.get("section"))
+                value = _info_result(
+                    reply, op.get("section"),
+                    op.get("sections"))
             except ValueError as exc:
                 results.append(
                     {"op": op_name, "ok": False,
@@ -3825,17 +3831,19 @@ def _op_argv(name, args):
         # integer, 0 when no save has happened yet.
         return ["LASTSAVE"]
     if name == "kv_info":
-        # INFO [section] — one native command. Since cinder
-        # 0.146.0 the section filters server-side; older
-        # cinder ignores the argument and answers every
-        # section, and _info_result extracts the wanted one
-        # either way, so the tool answers the same on both.
-        # The section's shape is validated here so a bad one
-        # fails as invalid params and sends nothing.
-        section = _info_section_arg(args)
-        if section is None:
+        # INFO [section ...] — one native command. Since
+        # cinder 0.146.0 the sections filter server-side
+        # (several at once, duplicates collapsed, answered
+        # in canonical order); older cinder ignores the
+        # arguments and answers every section it has, and
+        # _info_result extracts the wanted ones either way,
+        # so the tool answers the same on both. The shape
+        # is validated here so a bad one fails as invalid
+        # params and sends nothing.
+        sections = _info_sections_arg(args)
+        if sections is None:
             return ["INFO"]
-        return ["INFO", section]
+        return ["INFO"] + sections
     if name == "kv_bgsave":
         # BGSAVE takes no arguments; cinder starts a background
         # save and replies at once with the simple string
@@ -9825,44 +9833,112 @@ def _hello_result(reply):
     return {flat[i]: flat[i + 1] for i in range(0, len(flat) - 1, 2)}
 
 
-def _info_section_arg(args):
-    """Validate a kv_info call's optional section: None, or a
-    non-empty string naming one INFO section (any case). The
-    name itself is judged against the reply by _info_result,
-    since the sections present are cinder's to report."""
+# The most INFO sections one kv_info call names. Cinder
+# emits four (server, keyspace, replication, commandstats
+# since 0.147.0) plus the all/default/everything aliases, so
+# 16 is generous headroom for duplicates and a future section
+# or two without letting a call spray section names.
+MAX_INFO_SECTIONS = 16
+
+INFO_SECTION_ALIASES = ("all", "default", "everything")
+
+
+def _info_sections_arg(args):
+    """Validate a kv_info call's section ask: None for the
+    whole output, else the lower-cased section names to send
+    as INFO <section> [...], duplicates collapsed in ask
+    order (cinder 0.146.0 collapses them too and answers in
+    canonical order; sending each once keeps the request
+    bytes honest). `section` (one name) and `sections` (a
+    list) are mutually exclusive. The names themselves are
+    judged against the reply by _info_result, since the
+    sections present are cinder's to report."""
     section = args.get("section")
-    if section is None:
-        return None
-    if not isinstance(section, str) or not section.strip():
+    sections = args.get("sections")
+    if section is not None and sections is not None:
         raise ValueError(
-            "kv_info section must be a non-empty string")
-    return section.strip().lower()
+            "kv_info takes section or sections, not both")
+    if sections is not None:
+        if (not isinstance(sections, list)
+                or not sections
+                or len(sections) > MAX_INFO_SECTIONS
+                or any(not isinstance(name, str)
+                       or not name.strip()
+                       for name in sections)):
+            raise ValueError(
+                "kv_info sections must be a non-empty list "
+                "of at most %d non-empty strings"
+                % MAX_INFO_SECTIONS)
+        names = [name.strip().lower() for name in sections]
+    elif section is not None:
+        if not isinstance(section, str) or not section.strip():
+            raise ValueError(
+                "kv_info section must be a non-empty string")
+        names = [section.strip().lower()]
+    else:
+        return None
+    return list(dict.fromkeys(names))
 
 
-def _info_result(reply, section=None):
+def _cmdstat_value(value):
+    """One commandstats line's value —
+    calls=<n>,usec=<n>,usec_per_call=<x.xx> (cinder
+    0.147.0) — as {"calls": int, "usec": int,
+    "usec_per_call": float}. A value that does not parse
+    that way stays the string cinder sent, so a future
+    field cinder adds is reported, not dropped or
+    mangled."""
+    parsed = {}
+    for pair in value.split(","):
+        key, sep, raw = pair.partition("=")
+        if not sep or not key.strip():
+            return value
+        raw = raw.strip()
+        try:
+            parsed[key.strip()] = int(raw)
+            continue
+        except ValueError:
+            pass
+        try:
+            parsed[key.strip()] = float(raw)
+        except ValueError:
+            return value
+    if "calls" not in parsed:
+        return value
+    return parsed
+
+
+def _info_result(reply, section=None, sections=None):
     """Shape an INFO reply — "# Section" headers over
     field:value lines — into {section: {field: value}},
     section names lower-cased, integer values as integers
     and the rest (cinder_version, role, aof_fsync_policy,
-    a replica's slaveN line, ...) as strings. With a
-    section, answer just that section's object — the
-    section was sent server-side (cinder 0.146.0), and
-    extracting here keeps an older cinder that ignored it
-    and answered everything giving the same result;
-    "all" / "default" / "everything" answer the whole
-    object. A section cinder does not report fails as
-    invalid params, whether the reply was every section
-    (older cinder) or empty (0.146.0 filtering an unknown
-    name down to nothing, as Redis does). The
-    keyspace section's keyspace_hits / keyspace_misses /
+    a replica's slaveN line, ...) as strings. The
+    commandstats section's cmdstat_<command> lines (cinder
+    0.147.0) parse into {"calls", "usec", "usec_per_call"}
+    objects. With `section`, answer just that section's
+    object; with `sections`, an object holding just those
+    sections, in the reply's order (cinder 0.146.0 answers
+    canonical server/keyspace/replication/commandstats
+    order whatever order they were asked in, duplicates
+    collapsed, unknown names contributing nothing). The
+    names were sent server-side, and extracting here keeps
+    an older cinder that ignored them and answered
+    everything it has giving the same result. An
+    "all" / "default" / "everything" anywhere in the ask
+    answers the whole object, as in Redis and cinder. A
+    named section cinder does not report fails as invalid
+    params, whether the reply held the other sections
+    (older cinder, or a mixed ask 0.146.0 filtered) or was
+    empty (an all-unknown ask filtered down to nothing).
+    The keyspace section's keyspace_hits / keyspace_misses /
     expired_keys / evicted_keys counters (cinder 0.144.0)
     and the server section's total_connections_received /
     total_net_input_bytes / total_net_output_bytes counters
     (cinder 0.145.0) come through as the integers cinder
     reports."""
-    wanted = None
-    if section is not None:
-        wanted = _info_section_arg({"section": section})
+    wanted = _info_sections_arg(
+        {"section": section, "sections": sections})
     info = {}
     current = None
     for line in (reply or "").splitlines():
@@ -9876,25 +9952,34 @@ def _info_result(reply, section=None):
         field, sep, value = line.partition(":")
         if not sep or current is None:
             continue
-        try:
-            value = int(value)
-        except ValueError:
-            pass
-        info[current][field.strip()] = value
-    if wanted is not None:
-        if wanted in ("all", "default", "everything"):
-            return info
-        if wanted not in info:
-            if info:
-                raise ValueError(
-                    "kv_info section %r is not reported by "
-                    "cinder (sections: %s)"
-                    % (section, ", ".join(sorted(info))))
+        field = field.strip()
+        value = value.strip()
+        if field.startswith("cmdstat_"):
+            value = _cmdstat_value(value)
+        else:
+            try:
+                value = int(value)
+            except ValueError:
+                pass
+        info[current][field] = value
+    if wanted is None:
+        return info
+    if any(name in INFO_SECTION_ALIASES for name in wanted):
+        return info
+    missing = [name for name in wanted if name not in info]
+    if missing:
+        if info:
             raise ValueError(
-                "kv_info section %r is not reported by cinder"
-                % (section,))
-        return info[wanted]
-    return info
+                "kv_info section %r is not reported by "
+                "cinder (sections in reply: %s)"
+                % (missing[0], ", ".join(sorted(info))))
+        raise ValueError(
+            "kv_info section %r is not reported by cinder"
+            % (missing[0],))
+    if section is not None:
+        return info[wanted[0]]
+    return {name: info[name] for name in info
+            if name in wanted}
 
 
 # The connection types CLIENT LIST's TYPE filter accepts
@@ -10582,7 +10667,7 @@ def _call_single(client, name, args):
     if name == "kv_info":
         return _info_result(
             client.command(*_op_argv(name, args)),
-            args.get("section"))
+            args.get("section"), args.get("sections"))
     if name == "kv_hello":
         return _hello_result(
             client.command(*_op_argv(name, args)))

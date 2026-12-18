@@ -3,10 +3,12 @@
 Resources are read-only URIs an MCP client can fetch, as opposed to
 tools which are actions. Each resource maps to a cinder command whose
 output is returned as text. cinder://info samples cinder's INFO output
-— `cinder://info?section=<name>` returns just one `# Section` block,
-asking cinder for that section (INFO <section>, server-side since
-cinder 0.146.0) and extracting it client-side too, so an older
-cinder that ignores the argument answers the same; cinder://key/<key> exposes one key's value and type as
+— `cinder://info?section=<name>` returns just one `# Section` block
+(repeat the parameter, or comma-separate names, for several blocks
+at once, as cinder 0.146.0's INFO [section ...] accepts), asking
+cinder for those sections server-side and extracting them
+client-side too, so an older cinder that ignores the arguments
+answers the same; cinder://key/<key> exposes one key's value and type as
 JSON;
 cinder://stream/<key> exposes one stream's summary and newest
 entries as JSON; cinder://pending/<key>/<group> exposes one
@@ -53,12 +55,16 @@ RESOURCES = [
             "Cinder server info: version, uptime, commands processed, "
             "connections received and network byte counters, "
             "key count, keyspace hit/miss and expired/evicted "
-            "counters, and AOF fsync policy. Appends this server's "
+            "counters, per-command commandstats (cinder 0.147.0), "
+            "and AOF fsync policy. Appends this server's "
             "per-tool latency metrics for the current session. Pass "
-            "?section=<name> (server, keyspace or replication) for "
-            "just one section instead of the whole output, filtered "
-            "server-side since cinder 0.146.0 — the section read "
-            "carries no metrics appendix."
+            "?section=<name> (server, keyspace, replication or "
+            "commandstats; repeat it or comma-separate names for "
+            "several sections at once, answered in cinder's "
+            "canonical order) for just those sections instead of "
+            "the whole output, filtered server-side since cinder "
+            "0.146.0 — the section read carries no metrics "
+            "appendix."
         ),
         "mimeType": "text/plain",
     },
@@ -157,33 +163,39 @@ def read_resource(client, uri, metrics=None, watch=None):
     is created when none is given, so a bare read still works but
     only ever baselines."""
     if uri == INFO_URI or uri.startswith(INFO_URI + "?"):
-        section = _info_section(uri)
-        if section is not None:
-            # Ask cinder for just this section (server-side
-            # since 0.146.0); an older cinder ignores the
-            # argument and answers everything, and the
-            # extraction below picks the block out either
-            # way. No metrics appendix — that belongs to
-            # the full read.
-            wanted = section.strip().lower()
-            text = client.command("INFO", wanted)
+        sections = _info_sections(uri)
+        if sections is not None:
+            # Ask cinder for just these sections (server-side
+            # since 0.146.0, several at once); an older
+            # cinder ignores the arguments and answers
+            # everything it has, and the extraction below
+            # picks the blocks out either way, in the
+            # reply's (canonical) order. No metrics appendix
+            # — that belongs to the full read.
+            wanted = [name.strip().lower()
+                      for name in sections]
+            text = client.command("INFO", *wanted)
             if text is None:
                 raise ValueError("cinder returned no INFO output")
-            if wanted in ("all", "default", "everything"):
+            if any(name in ("all", "default", "everything")
+                   for name in wanted):
                 return {"uri": uri, "mimeType": "text/plain",
                         "text": text.rstrip("\r\n") + "\r\n"}
             try:
                 return {"uri": uri, "mimeType": "text/plain",
-                        "text": _extract_info_section(text, section)}
+                        "text": _extract_info_sections(
+                            text, sections)}
             except ValueError:
-                if text.strip():
-                    raise
-                # 0.146.0 filtered an unknown section down
-                # to an empty reply; one bare INFO names
-                # the sections there are in the error.
+                # A name cinder does not emit contributed
+                # nothing to the filtered reply (an
+                # all-unknown ask answers empty), so the
+                # reply alone cannot name every section
+                # there is; one bare INFO on the error path
+                # names them all in the error.
                 whole = client.command("INFO") or ""
                 return {"uri": uri, "mimeType": "text/plain",
-                        "text": _extract_info_section(whole, section)}
+                        "text": _extract_info_sections(
+                            whole, sections)}
         text = client.command("INFO")
         if text is None:
             raise ValueError("cinder returned no INFO output")
@@ -234,46 +246,73 @@ def _changes_since(uri):
     return since
 
 
-def _info_section(uri):
-    """The ?section=<name> of a cinder://info URI, or None for a plain
-    read. The name is matched case-insensitively against the `# Name`
-    headers in cinder's INFO output; an empty value fails."""
+def _info_sections(uri):
+    """The ?section=<name> values of a cinder://info URI, or
+    None for a plain read. The parameter may repeat and each
+    value may comma-separate names, so
+    ?section=keyspace&section=server and
+    ?section=keyspace,server both ask for two sections, as
+    cinder 0.146.0's INFO [section ...] accepts several at
+    once. Names are matched case-insensitively against the
+    `# Name` headers in cinder's INFO output; an empty name
+    fails, and at most 16 names may be asked for (cinder
+    emits four sections plus the all/default/everything
+    aliases)."""
     query = urlparse(uri).query
     raw = parse_qs(query).get("section")
     if not raw:
         return None
-    section = raw[0].strip()
-    if not section:
-        raise ValueError("cinder://info section must not be empty")
-    return section
-
-
-def _extract_info_section(text, section):
-    """One `# Section` block of cinder's INFO output, header and body,
-    as cinder printed it. The section is asked for server-side
-    (cinder 0.146.0), but an older cinder answers the whole
-    output whatever it is given, so the block is picked out
-    here either way. Section names are matched
-    case-insensitively against the headers actually present, so a
-    cinder that grows a section grows what can be read; a name that
-    matches nothing fails, naming the sections there are."""
     sections = []
+    for value in raw:
+        for name in value.split(","):
+            name = name.strip()
+            if not name:
+                raise ValueError(
+                    "cinder://info section must not be empty")
+            sections.append(name)
+    if len(sections) > 16:
+        raise ValueError(
+            "cinder://info takes at most 16 sections")
+    return sections
+
+
+def _extract_info_sections(text, sections):
+    """The named `# Section` blocks of cinder's INFO output,
+    headers and bodies, as cinder printed them, in the
+    reply's order (cinder 0.146.0 answers canonical
+    server/keyspace/replication/commandstats order whatever
+    order they were asked in, duplicates collapsed). The
+    sections are asked for server-side, but an older cinder
+    answers the whole output whatever it is given, so the
+    blocks are picked out here either way. Section names
+    are matched case-insensitively against the headers
+    actually present, so a cinder that grows a section
+    grows what can be read; a name that matches nothing
+    fails, naming the sections there are."""
+    blocks = []
     current = None
     for line in text.splitlines():
         if line.startswith("# "):
             current = (line[2:].strip(), [line])
-            sections.append(current)
+            blocks.append(current)
         elif current is not None:
             current[1].append(line)
-    if not sections:
+    if not blocks:
         raise ValueError("cinder INFO output has no sections")
-    wanted = section.lower()
-    for name, lines in sections:
-        if name.lower() == wanted:
-            return "\r\n".join(lines).rstrip("\r\n") + "\r\n"
-    raise ValueError(
-        "cinder://info has no section %r (sections: %s)"
-        % (section, ", ".join(name for name, _ in sections)))
+    wanted = {name.lower() for name in sections}
+    present = {name.lower() for name, _ in blocks}
+    missing = [name for name in sections
+               if name.lower() not in present]
+    if missing:
+        raise ValueError(
+            "cinder://info has no section %r (sections: %s)"
+            % (missing[0],
+               ", ".join(name for name, _ in blocks)))
+    picked = [lines for name, lines in blocks
+              if name.lower() in wanted]
+    return "\r\n".join(
+        "\r\n".join(lines).rstrip("\r\n")
+        for lines in picked) + "\r\n"
 
 
 def _read_key_resource(client, uri):
