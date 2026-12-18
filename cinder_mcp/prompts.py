@@ -6514,7 +6514,8 @@ def _audit_config_resetstat(client, op):
     total_watching_keys since 0.156.0,
     total_blocking_keys since 0.157.0,
     total_blocking_keys_on_nokey since 0.158.0,
-    live-verified) are
+    live-verified, clients_in_timeout_table since
+    0.159.0) are
     live state, not statistics, so the reset leaves them
     alone; when the probe reports them the audit names
     them as standing (the probe's own connection
@@ -6525,8 +6526,9 @@ def _audit_config_resetstat(client, op):
     — a missing or malformed tracking_clients /
     watching_clients / total_watching_keys /
     total_blocking_keys /
-    total_blocking_keys_on_nokey is omitted, not
-    zeroed. The
+    total_blocking_keys_on_nokey /
+    clients_in_timeout_table is omitted, not zeroed.
+    The
     connection/network counters
     (total_connections_received, total_net_input_bytes,
     total_net_output_bytes; cinder 0.145.0) do: the INFO
@@ -6651,11 +6653,13 @@ def _audit_config_resetstat(client, op):
     # probe (cinder 0.153.0; tracking_clients 0.154.0,
     # watching_clients 0.155.0, total_watching_keys
     # 0.156.0, total_blocking_keys 0.157.0,
-    # total_blocking_keys_on_nokey 0.158.0):
+    # total_blocking_keys_on_nokey 0.158.0,
+    # clients_in_timeout_table 0.159.0):
     # connected/blocked/tracking/watching normal
-    # clients and the total keys they watch and are
+    # clients, the total keys they watch and are
     # blocked on (and the subset of those on missing
-    # keys), state the reset
+    # keys), and how many blocked clients sit in the
+    # timeout table, state the reset
     # does not zero. The probe's own connection is one of
     # the connected; it is not blocked, tracking or
     # watching. Absent or malformed fields (older cinder)
@@ -6679,7 +6683,10 @@ def _audit_config_resetstat(client, op):
                  "blocking keys"),
                 ("total_blocking_keys_on_nokey",
                  "blocking key on a missing key",
-                 "blocking keys on missing keys")):
+                 "blocking keys on missing keys"),
+                ("clients_in_timeout_table",
+                 "client in timeout table",
+                 "clients in timeout table")):
             if field in fields:
                 try:
                     count = int(fields[field])
