@@ -424,6 +424,14 @@ class FakeCinder(threading.Thread):
         # histograms, its own CONFIG line restarting at the
         # reset call.
         self.command_stats = {}
+        # INFO errorstats state (cinder 0.148.0): per-error-
+        # code counts keyed by the code as answered (ERR,
+        # WRONGTYPE, ...), recorded by _dispatch_tracked
+        # when a dispatched command answers an error reply,
+        # in first-seen order. CONFIG RESETSTAT zeroes it
+        # with the rest. Errors answered outside dispatch
+        # (NOAUTH, a malformed request) are not modeled.
+        self.error_stats = {}
         # CONFIG RESETSTAT state (cinder 0.143.0): the
         # cumulative counters INFO reports. _dispatch_tracked
         # counts every dispatched command (so INFO sees
@@ -815,6 +823,11 @@ class FakeCinder(threading.Thread):
         self._slowlog_record(cmd, duration_us)
         self._latency_record(cmd, duration_us)
         self._command_stats_record(cmd, duration_us)
+        if reply.startswith("-"):
+            code = reply[1:].split(None, 1)[0].strip()
+            if code:
+                self.error_stats[code] = \
+                    self.error_stats.get(code, 0) + 1
         if not reply.startswith("-"):
             name = cmd[0].upper()
             if name in ("SETEX", "GETSET", "APPEND", "INCR",
@@ -1723,7 +1736,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.147.0")),
+                     ("version", self._bulk("0.148.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4021,6 +4034,7 @@ class FakeCinder(threading.Thread):
                 self.stats_commands_processed = 0
                 self.latency_histograms = {}
                 self.command_stats = {}
+                self.error_stats = {}
                 self.stats_threadpool_jobs = 0
                 self.stats_aof_flushes = 0
                 self.stats_keyspace_hits = 0
@@ -8602,11 +8616,12 @@ class FakeCinder(threading.Thread):
             return ":%d\r\n" % (0 if value is None else len(value))
         elif name == "INFO":
             # INFO [section ...] (cinder 0.146.0, commandstats
-            # 0.147.0): no argument, or all/default/everything
-            # anywhere in the ask, answers every section;
-            # named sections answer just those blocks in
-            # canonical server/keyspace/replication/
-            # commandstats order whatever order they were
+            # 0.147.0, errorstats 0.148.0): no argument, or
+            # all/default/everything anywhere in the ask,
+            # answers every section; named sections answer
+            # just those blocks in canonical server/keyspace/
+            # replication/commandstats/errorstats order
+            # whatever order they were
             # asked in, duplicates collapsed; a name cinder
             # does not emit contributes nothing, so an
             # all-unknown ask answers an empty bulk, as Redis
@@ -8626,6 +8641,9 @@ class FakeCinder(threading.Thread):
                     / self.command_stats[cmd_name][0])
                 for cmd_name in self._HISTOGRAM_COMMANDS
                 if cmd_name in self.command_stats)
+            error_lines = "".join(
+                "errorstat_%s:count=%d\r\n" % (code, count)
+                for code, count in self.error_stats.items())
             sections = {
                 "server": (
                     "# Server\r\n"
@@ -8660,6 +8678,7 @@ class FakeCinder(threading.Thread):
                     "role:master\r\n"
                     "connected_replicas:0\r\n"),
                 "commandstats": "# Commandstats\r\n" + stat_lines,
+                "errorstats": "# Errorstats\r\n" + error_lines,
             }
             wanted = [arg.lower() for arg in args]
             if not wanted or any(
@@ -28032,7 +28051,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.147.0")
+        self.assertEqual(hello["version"], "0.148.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -30010,17 +30029,19 @@ class McpTests(unittest.TestCase):
             "keys": 0, "keyspace_hits": 0,
             "keyspace_misses": 0, "expired_keys": 0,
             "evicted_keys": 0})
-        # All four sections in cinder's canonical order
-        # (commandstats since 0.147.0), and the commandstats
-        # section is empty: the recorder runs after dispatch,
-        # so this INFO is not in its own reply.
+        # All five sections in cinder's canonical order
+        # (commandstats since 0.147.0, errorstats since
+        # 0.148.0), and both stat sections are empty: the
+        # recorder runs after dispatch, so this INFO is not
+        # in its own reply, and it is not an error.
         self.assertEqual(
             list(info),
             ["server", "keyspace", "replication",
-             "commandstats"])
+             "commandstats", "errorstats"])
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
+        self.assertEqual(info["errorstats"], {})
         # Lookups count as cinder counts them: a SET of a new
         # key is a miss, a GET of it a hit, a GET of a missing
         # key a miss, EXISTS / MGET one lookup per key.
@@ -30089,7 +30110,7 @@ class McpTests(unittest.TestCase):
             self.assertEqual(
                 list(whole),
                 ["server", "keyspace", "replication",
-                 "commandstats"], alias)
+                 "commandstats", "errorstats"], alias)
         # Commandstats (cinder 0.147.0) and several sections
         # at once (0.146.0): after a reset, a SET and two
         # GETs (one a miss) are the whole history besides
@@ -30150,7 +30171,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             list(whole),
             ["server", "keyspace", "replication",
-             "commandstats"])
+             "commandstats", "errorstats"])
         for msg_id, sections in (
                 (57, ["server", "bogus"]),
                 (58, ["bogus", "also-bad"])):
@@ -30180,6 +30201,40 @@ class McpTests(unittest.TestCase):
         self.assertIn("must be a non-empty string",
                       reply["error"]["message"])
         self.assertEqual(self.fake.commands, [])
+        # Errorstats (cinder 0.148.0): after a reset, two
+        # WRONGTYPE replies and one ERR (COPY onto itself)
+        # are the whole section, parsed into count objects
+        # in first-seen order; asking for it beside
+        # commandstats answers canonical order however
+        # asked, and RESETSTAT zeroes it with the rest.
+        tool("kv_config_resetstat", {}, 70)
+        tool("kv_hset", {"key": "eh",
+                         "fields": {"f": "v"}}, 71)
+        for msg_id in (72, 73):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_get", "arguments": {"key": "eh"}})
+            self.assertIn("WRONGTYPE",
+                          reply["error"]["message"])
+        reply = self._call("tools/call", 74, {
+            "name": "kv_copy",
+            "arguments": {"source": "eh",
+                          "destination": "eh"}})
+        self.assertIn("error", reply)
+        both = tool("kv_info", {
+            "sections": ["ERRORSTATS", "commandstats"]}, 75)
+        self.assertEqual(list(both),
+                         ["commandstats", "errorstats"])
+        self.assertEqual(both["errorstats"], {
+            "errorstat_WRONGTYPE": {"count": 2},
+            "errorstat_ERR": {"count": 1}})
+        self.assertEqual(
+            tool("kv_info", {"section": "errorstats"}, 76),
+            both["errorstats"])
+        tool("kv_config_resetstat", {}, 77)
+        self.assertEqual(
+            tool("kv_info", {"section": "errorstats"}, 78),
+            {})
+        tool("kv_del", {"keys": ["eh"]}, 79)
         # Plain and atomic batches shape the INFO text the
         # same way; a queued SET before a queued INFO is a
         # miss the INFO then reports.
@@ -30359,6 +30414,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_commands_processed = 0
         self.fake.latency_histograms = {}
         self.fake.command_stats = {}
+        self.fake.error_stats = {}
         self.fake.stats_keyspace_hits = 0
         self.fake.stats_keyspace_misses = 0
         self.fake.stats_expired_keys = 0
@@ -30371,6 +30427,7 @@ class McpTests(unittest.TestCase):
             "arguments": {"key": "k", "value": "v"}})
         self.fake.stats_threadpool_jobs = 2
         self.fake.stats_aof_flushes = 3
+        self.fake.error_stats = {"WRONGTYPE": 2, "ERR": 1}
         self.fake.stats_expired_keys = 1
         self.fake.stats_evicted_keys = 2
         self.fake.commands.clear()
@@ -30389,6 +30446,10 @@ class McpTests(unittest.TestCase):
         # whole of it and nothing is subtracted.
         self.assertIn("commandstats for 1 command "
                       "(1 call)", text)
+        # Errorstats named from the same probe, the
+        # succeeding probes adding no error of their own.
+        self.assertIn("errorstats for 2 error codes "
+                      "(3 errors)", text)
         self.assertIn("2 finished thread-pool jobs and "
                       "3 completed AOF syncs", text)
         # The SET was one keyspace miss and no hit; the
@@ -30407,6 +30468,8 @@ class McpTests(unittest.TestCase):
                          ["INFO", "LATENCY"])
         self.assertEqual(self.fake.stats_threadpool_jobs, 2)
         self.assertEqual(self.fake.stats_aof_flushes, 3)
+        self.assertEqual(self.fake.error_stats,
+                         {"WRONGTYPE": 2, "ERR": 1})
         self.assertEqual(self.fake.stats_expired_keys, 1)
         self.assertEqual(self.fake.stats_evicted_keys, 2)
         self.assertIn("SET", self.fake.latency_histograms)
@@ -35174,6 +35237,7 @@ class McpTests(unittest.TestCase):
         self.assertIn("error", reply)
         self.assertIn("bogus", reply["error"]["message"])
         self.assertIn("Commandstats", reply["error"]["message"])
+        self.assertIn("Errorstats", reply["error"]["message"])
         reply = self._call("resources/read", 4, {
             "uri": "cinder://info?section=server,"})
         self.assertIn("error", reply)
@@ -35573,15 +35637,18 @@ class McpTests(unittest.TestCase):
         total_commands_processed (cinder 0.143.0), the
         keyspace hit/miss and expired/evicted counters
         (0.144.0), the connection/network counters
-        (0.145.0), and the commandstats lines (0.147.0)
-        move with every command, lookup, and connection a
-        scan issues, so they differ by batch size by
+        (0.145.0), the commandstats lines (0.147.0), and
+        the errorstats lines (0.148.0) move with every
+        command, lookup, connection, and error a scan
+        issues, so they differ by batch size by
         construction — as they would against real cinder —
         and are not part of what the batch-size comparisons
-        prove. The cmdstat lines go whole: which commands
-        have lines at all depends on what ran before."""
-        text = re.sub(r"cmdstat_[^\r\n]*(\r\n|\n)", "",
-                      text)
+        prove. The cmdstat/errorstat lines go whole: which
+        commands/codes have lines at all depends on what
+        ran before."""
+        text = text.replace("\r\n", "\n")
+        text = re.sub(r"(cmdstat|errorstat)_[^\r\n]*"
+                      r"(\r\n|\n)", "", text)
         return re.sub(
             r"(total_commands_processed|keyspace_hits|"
             r"keyspace_misses|expired_keys|evicted_keys|"
@@ -43937,7 +44004,8 @@ class LiveCinderMigrationTests(unittest.TestCase):
         older cinder ignores them and answers the whole
         output) and extracted client-side either way. Each
         section read answers just its own block (server,
-        keyspace, replication, commandstats since 0.147.0),
+        keyspace, replication, commandstats since 0.147.0,
+        errorstats since 0.148.0),
         with no metrics appendix, several sections answer in
         canonical order, and an unknown section fails as
         invalid params naming the sections there are. The
@@ -43960,7 +44028,9 @@ class LiveCinderMigrationTests(unittest.TestCase):
                 ("server", version[0], "keys:"),
                 ("keyspace", "keys:", "cinder_version:"),
                 ("replication", "role:master", "cinder_version:"),
-                ("commandstats", "cmdstat_", "cinder_version:")):
+                ("commandstats", "cmdstat_", "cinder_version:"),
+                ("errorstats", "# Errorstats",
+                 "cinder_version:")):
             reply = self._call(
                 "resources/read", 1,
                 {"uri": "cinder://info?section=%s" % section})
@@ -51728,7 +51798,7 @@ class LiveCinderMemoryTests(unittest.TestCase):
                      "cinder binary not built")
 class LiveCinderConfigTests(unittest.TestCase):
     """The kv_config_* tools (and kv_info) against real
-    cinder 0.147.0
+    cinder (0.148.0 or later)
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
@@ -51743,7 +51813,8 @@ class LiveCinderConfigTests(unittest.TestCase):
     counters, the keyspace hit/miss and expired/
     evicted counters kv_info reports, the connection/
     network counters beside them, and the INFO
-    commandstats lines, several INFO sections at once in
+    commandstats and errorstats lines, several INFO
+    sections at once in
     canonical order, commandstats counting while
     latency-tracking is off) while the slow log
     stands, REWRITE's honest
@@ -51937,8 +52008,13 @@ class LiveCinderConfigTests(unittest.TestCase):
             self._tool(self.server, "kv_get",
                        {"key": "statk"}, 27), "v")
         info = self._tool(self.server, "kv_info", {}, 28)
-        self.assertEqual(
-            info["server"]["cinder_version"], "0.147.0")
+        # At least 0.148.0 (errorstats); the live binary
+        # moves with cinder's own releases, so no exact
+        # version is pinned here.
+        self.assertGreaterEqual(
+            tuple(int(part) for part in
+                  info["server"]["cinder_version"].split(".")),
+            (0, 148, 0))
         # The connection/network counters (0.145.0) are
         # held too, this INFO's own connection and request
         # bytes included, its reply not yet written.
@@ -51955,7 +52031,8 @@ class LiveCinderConfigTests(unittest.TestCase):
         self.assertIn("expired_keys", info["keyspace"])
         self.assertIn("evicted_keys", info["keyspace"])
         self.assertIn("role", info["replication"])
-        # Commandstats (0.147.0) is the fourth section, in
+        # Commandstats (0.147.0) and errorstats (0.148.0)
+        # are the fourth and fifth sections, in
         # canonical order, with the SET/GET above recorded
         # as parsed call/usec objects; this INFO is not in
         # its own reply, the recorder running after dispatch
@@ -51963,11 +52040,14 @@ class LiveCinderConfigTests(unittest.TestCase):
         self.assertEqual(
             list(info),
             ["server", "keyspace", "replication",
-             "commandstats"])
+             "commandstats", "errorstats"])
         self.assertGreaterEqual(
             info["commandstats"]["cmdstat_set"]["calls"], 1)
         self.assertGreaterEqual(
             info["commandstats"]["cmdstat_get"]["calls"], 1)
+        for entry in info["errorstats"].values():
+            self.assertIsInstance(entry["count"], int)
+            self.assertGreaterEqual(entry["count"], 1)
         for entry in info["commandstats"].values():
             self.assertIsInstance(entry["usec"], int)
             self.assertAlmostEqual(

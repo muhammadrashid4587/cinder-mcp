@@ -6425,7 +6425,10 @@ def _audit_config_resetstat(client, op):
     The commandstats lines (cinder 0.147.0) need none
     either: the recorder runs after dispatch, so the INFO
     probe's own cmdstat_info line is not in its reply and
-    every line shown predates the audit — unlike the
+    every line shown predates the audit; the errorstats
+    lines (cinder 0.148.0) need none either, the probes
+    succeeding and so adding no error of their own —
+    unlike the
     histograms, they also count while latency-tracking is
     off, so they are named from the INFO probe itself, not
     inferred from the HISTOGRAM probe. The
@@ -6505,6 +6508,24 @@ def _audit_config_resetstat(client, op):
                 if calls:
                     stat_commands += 1
                     stat_calls += calls
+    # Errorstats held before the audit, from the same
+    # probe: errorstat_<CODE>:count=<n> lines (0.148.0);
+    # the succeeding probes add none of their own.
+    error_codes = 0
+    error_count = 0
+    for key, value in fields.items():
+        if not key.startswith("errorstat_"):
+            continue
+        for pair in value.split(","):
+            name, _sep, raw = pair.partition("=")
+            if name.strip() == "count":
+                try:
+                    count = int(raw)
+                except ValueError:
+                    count = 0
+                if count:
+                    error_codes += 1
+                    error_count += count
     histogram = client.command("LATENCY", "HISTOGRAM") or []
     hist_commands = 0
     hist_calls = 0
@@ -6520,7 +6541,7 @@ def _audit_config_resetstat(client, op):
             hist_commands += 1
             hist_calls += calls
     if not (commands or jobs or flushes or hist_calls
-            or stat_calls
+            or stat_calls or error_count
             or hits or misses or expired or evicted
             or connections or net_input or net_output):
         return "safe", (
@@ -6531,7 +6552,8 @@ def _audit_config_resetstat(client, op):
         "now for good (nothing is persisted): %d commands "
         "processed, latency histograms for %d command%s "
         "(%d call%s), commandstats for %d command%s "
-        "(%d call%s), %d finished thread-pool job%s and "
+        "(%d call%s), errorstats for %d error code%s "
+        "(%d error%s), %d finished thread-pool job%s and "
         "%d completed AOF sync%s, %d keyspace hit%s, "
         "%d keyspace miss%s, %d expired key%s, "
         "%d evicted key%s, %d connection%s received, "
@@ -6544,7 +6566,9 @@ def _audit_config_resetstat(client, op):
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,
            "" if stat_commands == 1 else "s", stat_calls,
-           "" if stat_calls == 1 else "s", jobs,
+           "" if stat_calls == 1 else "s", error_codes,
+           "" if error_codes == 1 else "s", error_count,
+           "" if error_count == 1 else "s", jobs,
            "" if jobs == 1 else "s", flushes,
            "" if flushes == 1 else "s", hits,
            "" if hits == 1 else "s", misses,

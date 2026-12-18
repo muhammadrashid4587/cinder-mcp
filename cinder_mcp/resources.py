@@ -55,11 +55,12 @@ RESOURCES = [
             "Cinder server info: version, uptime, commands processed, "
             "connections received and network byte counters, "
             "key count, keyspace hit/miss and expired/evicted "
-            "counters, per-command commandstats (cinder 0.147.0), "
+            "counters, per-command commandstats (cinder 0.147.0) "
+            "and per-error-code errorstats (0.148.0), "
             "and AOF fsync policy. Appends this server's "
             "per-tool latency metrics for the current session. Pass "
-            "?section=<name> (server, keyspace, replication or "
-            "commandstats; repeat it or comma-separate names for "
+            "?section=<name> (server, keyspace, replication, "
+            "commandstats or errorstats; repeat it or comma-separate names for "
             "several sections at once, answered in cinder's "
             "canonical order) for just those sections instead of "
             "the whole output, filtered server-side since cinder "
@@ -256,7 +257,7 @@ def _info_sections(uri):
     once. Names are matched case-insensitively against the
     `# Name` headers in cinder's INFO output; an empty name
     fails, and at most 16 names may be asked for (cinder
-    emits four sections plus the all/default/everything
+    emits five sections plus the all/default/everything
     aliases)."""
     query = urlparse(uri).query
     raw = parse_qs(query).get("section")
@@ -280,7 +281,8 @@ def _extract_info_sections(text, sections):
     """The named `# Section` blocks of cinder's INFO output,
     headers and bodies, as cinder printed them, in the
     reply's order (cinder 0.146.0 answers canonical
-    server/keyspace/replication/commandstats order whatever
+    server/keyspace/replication/commandstats/errorstats
+    order whatever
     order they were asked in, duplicates collapsed). The
     sections are asked for server-side, but an older cinder
     answers the whole output whatever it is given, so the
