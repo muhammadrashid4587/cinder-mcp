@@ -65,7 +65,7 @@ RESOURCES = [
             "watching_clients since 0.155.0, "
             "total_watching_keys since 0.156.0, "
             "total_blocking_keys since 0.157.0, "
-            "total_blocking_keys_on_nokey since 0.158.0), "
+            "total_blocking_keys_on_nokey since 0.158.0, live-verified), "
             "and AOF fsync policy. Appends this server's "
             "per-tool latency metrics for the current session. Pass "
             "?section=<name> (server, clients, keyspace, "
