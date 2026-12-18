@@ -192,7 +192,8 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_xtrim",
 )
 WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
-                         "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_randomkey",
+                         "kv_dbsize", "kv_lastsave", "kv_info", "kv_bgsave",
+                         "kv_randomkey",
                          "kv_select", "kv_reset", "kv_auth", "kv_hello",
                          "kv_client_id", "kv_client_info",
                          "kv_client_list", "kv_client_setname",
@@ -6417,7 +6418,11 @@ def _audit_config_resetstat(client, op):
     and in its own histogram, plus an AUTH first on a
     credentialed bridge), so those are subtracted back
     out: what remains is the history that predates the
-    audit. None of it is a safe no-op; any of it is
+    audit. The keyspace counters (keyspace_hits/misses,
+    expired_keys, evicted_keys; cinder 0.144.0) need no
+    such subtraction: the INFO / HISTOGRAM probes look up
+    no key, so every count they show predates the audit.
+    None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
     the counters and histograms are gone for good, nothing
@@ -6441,6 +6446,10 @@ def _audit_config_resetstat(client, op):
         - probe_commands)
     jobs = counter("threadpool_jobs_completed")
     flushes = counter("aof_flushes_completed")
+    hits = counter("keyspace_hits")
+    misses = counter("keyspace_misses")
+    expired = counter("expired_keys")
+    evicted = counter("evicted_keys")
     histogram = client.command("LATENCY", "HISTOGRAM") or []
     hist_commands = 0
     hist_calls = 0
@@ -6455,7 +6464,8 @@ def _audit_config_resetstat(client, op):
         if calls:
             hist_commands += 1
             hist_calls += calls
-    if not (commands or jobs or flushes or hist_calls):
+    if not (commands or jobs or flushes or hist_calls
+            or hits or misses or expired or evicted):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
@@ -6464,7 +6474,9 @@ def _audit_config_resetstat(client, op):
         "now for good (nothing is persisted): %d commands "
         "processed, latency histograms for %d command%s "
         "(%d call%s), %d finished thread-pool job%s and "
-        "%d completed AOF sync%s, this audit's own probes "
+        "%d completed AOF sync%s, %d keyspace hit%s, "
+        "%d keyspace miss%s, %d expired key%s and "
+        "%d evicted key%s, this audit's own probes "
         "excluded; no key changes, and the slow log and "
         "latency samples stand (they have their own "
         "RESETs)"
@@ -6472,7 +6484,11 @@ def _audit_config_resetstat(client, op):
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", jobs,
            "" if jobs == 1 else "s", flushes,
-           "" if flushes == 1 else "s"))
+           "" if flushes == 1 else "s", hits,
+           "" if hits == 1 else "s", misses,
+           "" if misses == 1 else "es", expired,
+           "" if expired == 1 else "s", evicted,
+           "" if evicted == 1 else "s"))
 
 
 def _audit_slowlog_reset(client, op):

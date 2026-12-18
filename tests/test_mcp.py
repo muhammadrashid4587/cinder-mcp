@@ -427,6 +427,21 @@ class FakeCinder(threading.Thread):
         self.stats_commands_processed = 0
         self.stats_threadpool_jobs = 0
         self.stats_aof_flushes = 0
+        # INFO keyspace counters (cinder 0.144.0): hits and
+        # misses count the key lookups a dispatched command
+        # makes through _get, a back-to-back repeat of the
+        # same key with the same outcome counting once, as
+        # in cinder; expired_keys counts keys _get (or a
+        # hash emptied by its last field expiring) removes
+        # for a passed TTL. Eviction is not modeled — the
+        # fake never drops a key for max-entries — so tests
+        # seed stats_evicted_keys directly, like the
+        # thread-pool / AOF counters. RESETSTAT zeroes all
+        # four with the rest.
+        self.stats_keyspace_hits = 0
+        self.stats_keyspace_misses = 0
+        self.stats_expired_keys = 0
+        self.stats_evicted_keys = 0
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -746,8 +761,16 @@ class FakeCinder(threading.Thread):
         bumps nothing: it changed nothing."""
         before = self._fingerprint()
         self.stats_commands_processed += 1
+        # Keyspace lookup counting runs only while a command
+        # dispatches, with the back-to-back dedupe starting
+        # fresh per command, as in cinder (0.144.0).
+        self._local.stats_counting = True
+        self._local.stats_last = None
         started = time.perf_counter()
-        reply = self._dispatch(cmd)
+        try:
+            reply = self._dispatch(cmd)
+        finally:
+            self._local.stats_counting = False
         duration_us = int(
             (time.perf_counter() - started) * 1000000)
         self._slowlog_record(cmd, duration_us)
@@ -771,9 +794,25 @@ class FakeCinder(threading.Thread):
         self._note_changes(before, self._fingerprint())
         return reply
 
+    def _count_lookup(self, key, hit):
+        """Count one key lookup toward INFO's keyspace_hits /
+        keyspace_misses (cinder 0.144.0), only while a
+        command dispatches; a back-to-back repeat of the
+        same key with the same outcome counts once."""
+        if not getattr(self._local, "stats_counting", False):
+            return
+        if getattr(self._local, "stats_last", None) == (key, hit):
+            return
+        self._local.stats_last = (key, hit)
+        if hit:
+            self.stats_keyspace_hits += 1
+        else:
+            self.stats_keyspace_misses += 1
+
     def _get(self, key, touch=True):
         entry = self.store.get(key)
         if entry is None:
+            self._count_lookup(key, False)
             # The key is gone, so any field TTLs recorded for it
             # are stale: a hash recreated under the same name
             # starts with no expiries, as in real cinder. Its
@@ -787,6 +826,8 @@ class FakeCinder(threading.Thread):
             del self.store[key]
             self.hexpires.pop(key, None)
             self.last_access.pop(key, None)
+            self.stats_expired_keys += 1
+            self._count_lookup(key, False)
             return None
         if isinstance(value, dict):
             # A hash read reaps its expired fields first, as real
@@ -794,6 +835,10 @@ class FakeCinder(threading.Thread):
             self._reap_fields(key)
             entry = self.store.get(key)
             if entry is None:
+                # Emptied by its last field expiring:
+                # _reap_fields counted the expired key; the
+                # lookup itself is a miss.
+                self._count_lookup(key, False)
                 return None
             value = entry[0]
         else:
@@ -808,6 +853,7 @@ class FakeCinder(threading.Thread):
             # (cinder 0.136.0), which keeps this connection's
             # accesses from moving the stamp.
             self.last_access[key] = time.time()
+        self._count_lookup(key, True)
         return value
 
     def _apply_expire(self, key, new_deadline, condition):
@@ -857,12 +903,19 @@ class FakeCinder(threading.Thread):
         if not fexp:
             return
         now = time.time()
+        reaped = False
         for field in [f for f in fexp
                       if f not in value or fexp[f] <= now]:
+            if field in value and fexp[field] <= now:
+                reaped = True
             value.pop(field, None)
             del fexp[field]
         if not value:
             del self.store[key]
+            if reaped:
+                # A hash emptied by its last field expiring
+                # is a key removed by expiry (0.144.0).
+                self.stats_expired_keys += 1
             self.hexpires.pop(key, None)
         elif not fexp:
             self.hexpires.pop(key, None)
@@ -1631,7 +1684,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.143.0")),
+                     ("version", self._bulk("0.144.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -3735,8 +3788,10 @@ class FakeCinder(threading.Thread):
                     "processed, the",
                     "    per-command latency histograms, "
                     "finished",
-                    "    thread-pool jobs and completed "
-                    "AOF syncs.",
+                    "    thread-pool jobs, completed "
+                    "AOF syncs and the",
+                    "    keyspace hit/miss and "
+                    "expired/evicted counters.",
                     "    The slow log and latency monitor "
                     "keep their",
                     "    own RESETs and are not cleared.",
@@ -3928,6 +3983,11 @@ class FakeCinder(threading.Thread):
                 self.latency_histograms = {}
                 self.stats_threadpool_jobs = 0
                 self.stats_aof_flushes = 0
+                self.stats_keyspace_hits = 0
+                self.stats_keyspace_misses = 0
+                self.stats_expired_keys = 0
+                self.stats_evicted_keys = 0
+                self._local.stats_last = None
                 return "+OK\r\n"
             if len(args) == 1 and args[0].upper() == "REWRITE":
                 return ("-ERR CONFIG REWRITE is not "
@@ -7063,8 +7123,15 @@ class FakeCinder(threading.Thread):
         elif name == "DEL":
             # Cinder counts each distinct key once: DEL k k on an
             # existing key answers 1, not 2.
-            n = sum(1 for k in set(args) if self._get(k) is not None)
+            # Each argument is looked up in turn, so DEL k k
+            # counts a hit then a miss (0.144.0), while the
+            # reply still counts the key once.
+            n = 0
+            counted = set()
             for k in args:
+                if self._get(k) is not None and k not in counted:
+                    counted.add(k)
+                    n += 1
                 self.store.pop(k, None)
             return ":%d\r\n" % n
         elif name == "UNLINK":
@@ -7073,8 +7140,12 @@ class FakeCinder(threading.Thread):
                         "command\r\n")
             # Cinder deletes synchronously, exactly like DEL: same
             # replies, a key named twice counted once.
-            n = sum(1 for k in set(args) if self._get(k) is not None)
+            n = 0
+            counted = set()
             for k in args:
+                if self._get(k) is not None and k not in counted:
+                    counted.add(k)
+                    n += 1
                 self.store.pop(k, None)
             return ":%d\r\n" % n
         elif name == "KEYS":
@@ -8495,11 +8566,19 @@ class FakeCinder(threading.Thread):
                 "threadpool_jobs_completed:%d\r\n"
                 "aof_flushes_completed:%d\r\n"
                 "# Keyspace\r\n"
-                "keys:%d\r\n" % (
+                "keys:%d\r\n"
+                "keyspace_hits:%d\r\n"
+                "keyspace_misses:%d\r\n"
+                "expired_keys:%d\r\n"
+                "evicted_keys:%d\r\n" % (
                     self.stats_commands_processed,
                     self.stats_threadpool_jobs,
                     self.stats_aof_flushes,
-                    len(self.store))
+                    len(self.store),
+                    self.stats_keyspace_hits,
+                    self.stats_keyspace_misses,
+                    self.stats_expired_keys,
+                    self.stats_evicted_keys)
             )
             return self._bulk(info)
         return "-ERR unknown command\r\n"
@@ -8666,7 +8745,8 @@ class McpTests(unittest.TestCase):
         names = [t["name"] for t in listed["result"]["tools"]]
         self.assertEqual(
             names, ["kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
-                    "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb",
+                    "kv_dbsize", "kv_lastsave", "kv_info", "kv_bgsave",
+                    "kv_flushdb",
                     "kv_flushall", "kv_randomkey", "kv_select", "kv_reset",
                     "kv_auth", "kv_hello",
                     "kv_client_id", "kv_client_info",
@@ -27863,7 +27943,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.143.0")
+        self.assertEqual(hello["version"], "0.144.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -29603,7 +29683,8 @@ class McpTests(unittest.TestCase):
                 (2, "kv_config_set",
                  {"parameters": {"max-entries": 5}}),
                 (3, "kv_config_resetstat", {}),
-                (4, "kv_config_help", {})):
+                (4, "kv_config_help", {}),
+                (5, "kv_info", {})):
             reply = self._call("tools/call", msg_id, {
                 "name": name, "arguments": arguments})
             self.assertIn("NOAUTH", reply["error"]["message"],
@@ -29805,6 +29886,112 @@ class McpTests(unittest.TestCase):
         self.assertEqual(config["requirepass"], "")
         self.assertEqual(config["masterauth"], "")
 
+    def test_tools_call_info(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # INFO parsed by section, integers as integers; the
+        # keyspace counters (cinder 0.144.0) start at zero and
+        # INFO itself looks up no key.
+        self.fake.commands.clear()
+        info = tool("kv_info", {})
+        self.assertEqual(self.fake.commands, ["INFO"])
+        self.assertEqual(info["server"]["cinder_version"],
+                         "0.4.0")
+        self.assertEqual(
+            info["server"]["total_commands_processed"], 1)
+        self.assertEqual(info["keyspace"], {
+            "keys": 0, "keyspace_hits": 0,
+            "keyspace_misses": 0, "expired_keys": 0,
+            "evicted_keys": 0})
+        # Lookups count as cinder counts them: a SET of a new
+        # key is a miss, a GET of it a hit, a GET of a missing
+        # key a miss, EXISTS / MGET one lookup per key.
+        tool("kv_set", {"key": "k", "value": "v"}, 2)
+        self.assertEqual(tool("kv_get", {"key": "k"}, 3), "v")
+        self.assertIsNone(tool("kv_get", {"key": "nope"}, 4))
+        self.assertEqual(
+            tool("kv_exists", {"keys": ["k", "nope"]}, 5), 1)
+        self.assertEqual(
+            tool("kv_mget", {"keys": ["k", "nope"]}, 6),
+            ["v", None])
+        keyspace = tool("kv_info", {"section": "KEYSPACE"}, 7)
+        self.assertEqual(keyspace["keys"], 1)
+        self.assertEqual(keyspace["keyspace_hits"], 3)
+        self.assertEqual(keyspace["keyspace_misses"], 4)
+        self.assertEqual(keyspace["expired_keys"], 0)
+        # An expired key reaped on access counts expired and
+        # a miss; DEL of the same key twice counts a hit
+        # then a miss, answering 1.
+        tool("kv_set", {"key": "e", "value": "x", "px": 1}, 8)
+        time.sleep(0.02)
+        self.assertIsNone(tool("kv_get", {"key": "e"}, 9))
+        self.assertEqual(
+            tool("kv_del", {"keys": ["k", "k"]}, 10), 1)
+        # Eviction is seeded, as the fake never evicts.
+        self.fake.stats_evicted_keys = 2
+        keyspace = tool("kv_info", {"section": "keyspace"}, 11)
+        self.assertEqual(keyspace["keyspace_hits"], 4)
+        self.assertEqual(keyspace["keyspace_misses"], 7)
+        self.assertEqual(keyspace["expired_keys"], 1)
+        self.assertEqual(keyspace["evicted_keys"], 2)
+        # RESETSTAT zeroes all four with the rest; the next
+        # INFO reads them at zero (it looks up no key).
+        self.assertEqual(
+            tool("kv_config_resetstat", {}, 12), "OK")
+        keyspace = tool("kv_info", {"section": "keyspace"}, 13)
+        self.assertEqual(keyspace, {
+            "keys": 0, "keyspace_hits": 0,
+            "keyspace_misses": 0, "expired_keys": 0,
+            "evicted_keys": 0})
+        # A section cinder does not report, and a non-string
+        # section, fail as invalid params; the non-string
+        # sends nothing.
+        reply = self._call("tools/call", 14, {
+            "name": "kv_info",
+            "arguments": {"section": "stats"}})
+        self.assertIn("is not reported by cinder",
+                      reply["error"]["message"])
+        self.fake.commands.clear()
+        reply = self._call("tools/call", 15, {
+            "name": "kv_info", "arguments": {"section": 3}})
+        self.assertIn("must be a non-empty string",
+                      reply["error"]["message"])
+        self.assertEqual(self.fake.commands, [])
+        # Plain and atomic batches shape the INFO text the
+        # same way; a queued SET before a queued INFO is a
+        # miss the INFO then reports.
+        for msg_id, atomic in ((16, False), (17, True)):
+            batch = tool("kv_batch", {
+                "atomic": atomic, "ops": [
+                    {"op": "kv_set", "key": "bk",
+                     "value": "v"},
+                    {"op": "kv_info", "section": "keyspace"},
+                ]}, msg_id)
+            self.assertEqual(batch["ok"], 2)
+            self.assertEqual(
+                batch["results"][1]["result"]["keys"], 1)
+            self.assertGreaterEqual(
+                batch["results"][1]["result"]
+                ["keyspace_misses"], 1)
+            tool("kv_del", {"key": "bk"}, msg_id + 10)
+            tool("kv_config_resetstat", {}, msg_id + 20)
+        # A read in the write-safety audit, not unaudited.
+        text = self._call("prompts/get", 40, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(
+                [{"op": "kv_info"}])},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("op 0: kv_info is a read, not a write",
+                      text)
+
     def test_tools_call_config_resetstat(self):
         def tool(name, arguments, msg_id=1):
             reply = self._call("tools/call", msg_id, {
@@ -29828,6 +30015,9 @@ class McpTests(unittest.TestCase):
         self.assertEqual(tool("kv_slowlog_len", {}, 5), 2)
         self.fake.stats_threadpool_jobs = 2
         self.fake.stats_aof_flushes = 3
+        self.fake.stats_evicted_keys = 4
+        self.assertGreater(self.fake.stats_keyspace_hits, 0)
+        self.assertGreater(self.fake.stats_keyspace_misses, 0)
         self.fake.latency_samples = [(1700000000, 5)]
         self.fake.latency_max_ms = 5
         self.fake.latency_seen = True
@@ -29851,6 +30041,10 @@ class McpTests(unittest.TestCase):
              for entry in after], [("config", 1)])
         self.assertEqual(self.fake.stats_threadpool_jobs, 0)
         self.assertEqual(self.fake.stats_aof_flushes, 0)
+        self.assertEqual(self.fake.stats_keyspace_hits, 0)
+        self.assertEqual(self.fake.stats_keyspace_misses, 0)
+        self.assertEqual(self.fake.stats_expired_keys, 0)
+        self.assertEqual(self.fake.stats_evicted_keys, 0)
         # The entries held before stand; the count grew
         # only by the threshold-0 recording of the two
         # HISTOGRAM reads and the RESETSTAT itself.
@@ -29916,11 +30110,17 @@ class McpTests(unittest.TestCase):
         # so the counts below are the SET's alone.)
         self.fake.stats_commands_processed = 0
         self.fake.latency_histograms = {}
+        self.fake.stats_keyspace_hits = 0
+        self.fake.stats_keyspace_misses = 0
+        self.fake.stats_expired_keys = 0
+        self.fake.stats_evicted_keys = 0
         self._call("tools/call", 2, {
             "name": "kv_set",
             "arguments": {"key": "k", "value": "v"}})
         self.fake.stats_threadpool_jobs = 2
         self.fake.stats_aof_flushes = 3
+        self.fake.stats_expired_keys = 1
+        self.fake.stats_evicted_keys = 2
         self.fake.commands.clear()
         text = self._call("prompts/get", 3, {
             "name": "write-safety",
@@ -29933,6 +30133,12 @@ class McpTests(unittest.TestCase):
                       "(1 call)", text)
         self.assertIn("2 finished thread-pool jobs and "
                       "3 completed AOF syncs", text)
+        # The SET was one keyspace miss and no hit; the
+        # audit's own INFO / HISTOGRAM probes look up no
+        # key, so nothing is subtracted from these.
+        self.assertIn("0 keyspace hits, 1 keyspace miss, "
+                      "1 expired key and 2 evicted keys",
+                      text)
         self.assertIn("the slow log and latency samples "
                       "stand", text)
         self.assertIn("Caution (1)", text)
@@ -29940,6 +30146,8 @@ class McpTests(unittest.TestCase):
                          ["INFO", "LATENCY"])
         self.assertEqual(self.fake.stats_threadpool_jobs, 2)
         self.assertEqual(self.fake.stats_aof_flushes, 3)
+        self.assertEqual(self.fake.stats_expired_keys, 1)
+        self.assertEqual(self.fake.stats_evicted_keys, 2)
         self.assertIn("SET", self.fake.latency_histograms)
 
     def test_tools_call_slowlog_get_len_reset_help(self):
@@ -35055,15 +35263,19 @@ class McpTests(unittest.TestCase):
 
     @staticmethod
     def _without_info_counter(text):
-        """Prompt text with INFO's total_commands_processed
-        blanked: the counter (cinder 0.143.0 statistics)
-        moves with every command a scan issues, so it
-        differs by batch size by construction — as it
-        would against real cinder — and is not part of
-        what the batch-size comparisons prove."""
+        """Prompt text with INFO's moving counters blanked:
+        total_commands_processed (cinder 0.143.0) and the
+        keyspace hit/miss and expired/evicted counters
+        (0.144.0) move with every command and lookup a
+        scan issues, so they differ by batch size by
+        construction — as they would against real cinder
+        — and are not part of what the batch-size
+        comparisons prove."""
         return re.sub(
-            r"total_commands_processed:\d+",
-            "total_commands_processed:N", text)
+            r"(total_commands_processed|keyspace_hits|"
+            r"keyspace_misses|expired_keys|evicted_keys)"
+            r":\d+",
+            r"\1:N", text)
 
     def test_prompts_ttl_audit_same_result_at_any_batch_size(self):
         # TTLs are spaced 1000s apart, far from any bucket or
@@ -51175,7 +51387,8 @@ class LiveCinderMemoryTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderConfigTests(unittest.TestCase):
-    """The kv_config_* tools against real cinder 0.143.0
+    """The kv_config_* tools (and kv_info) against real
+    cinder 0.144.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
@@ -51187,7 +51400,9 @@ class LiveCinderConfigTests(unittest.TestCase):
     bad values answering cinder's errors), CONFIG HELP's
     lines, RESETSTAT zeroing the statistics (commands
     processed, latency histograms, thread-pool and AOF
-    counters) while the slow log stands, REWRITE's honest
+    counters, and the keyspace hit/miss and expired/
+    evicted counters kv_info reports) while the slow log
+    stands, REWRITE's honest
     not-supported error, a requirepass set at runtime gating new
     connections at once, atomic composition, and the NOAUTH
     gate. Runs on scratch ports 7814 (nopass) and 7815
@@ -51367,11 +51582,26 @@ class LiveCinderConfigTests(unittest.TestCase):
             raw.close()
         # RESETSTAT zeroes the statistics: histograms
         # restart at the CONFIG call itself, the key and
-        # the slow log stand.
+        # the slow log stand. kv_info first proves the
+        # keyspace counters (0.144.0) are held: this SET
+        # and GET move them.
         self.assertEqual(
             self._tool(self.server, "kv_set",
                        {"key": "statk", "value": "v"}, 20),
             "OK")
+        self.assertEqual(
+            self._tool(self.server, "kv_get",
+                       {"key": "statk"}, 27), "v")
+        info = self._tool(self.server, "kv_info", {}, 28)
+        self.assertEqual(
+            info["server"]["cinder_version"], "0.144.0")
+        self.assertGreater(
+            info["keyspace"]["keyspace_hits"], 0)
+        self.assertGreater(
+            info["keyspace"]["keyspace_misses"], 0)
+        self.assertIn("expired_keys", info["keyspace"])
+        self.assertIn("evicted_keys", info["keyspace"])
+        self.assertIn("role", info["replication"])
         slowlog_before = self._tool(
             self.server, "kv_slowlog_len", {}, 21)
         self.assertEqual(
@@ -51385,6 +51615,16 @@ class LiveCinderConfigTests(unittest.TestCase):
         self.assertGreaterEqual(
             self._tool(self.server, "kv_slowlog_len", {}, 24),
             slowlog_before)
+        # The keyspace counters zeroed with the rest: only
+        # the HISTOGRAM / SLOWLOG reads since the reset ran,
+        # and neither looks up a key.
+        keyspace = self._tool(
+            self.server, "kv_info",
+            {"section": "keyspace"}, 29)
+        self.assertEqual(keyspace["keyspace_hits"], 0)
+        self.assertEqual(keyspace["keyspace_misses"], 0)
+        self.assertEqual(keyspace["expired_keys"], 0)
+        self.assertEqual(keyspace["evicted_keys"], 0)
         self.assertEqual(
             self._tool(self.server, "kv_get",
                        {"key": "statk"}, 25), "v")

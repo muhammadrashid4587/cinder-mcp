@@ -99,6 +99,16 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_info",
+        "description": "Server information and statistics: INFO, parsed into an object by section ({\"server\": {...}, \"keyspace\": {...}, \"replication\": {...}}), integer fields as integers and the rest as strings. Takes an optional `section` (\"server\", \"keyspace\" or \"replication\", any case) answering just that section's object; the filtering is client-side, since cinder's INFO takes no section argument and ignores any argument it is given. The keyspace section carries cinder 0.144.0's counters: `keyspace_hits` / `keyspace_misses` count the key lookups commands make (a handler's type check plus the operation on the same key is one lookup, as in Redis, so a SET of a new key is a miss and a GET of it a hit; a repeat lookup with the other outcome, like DEL of the same key twice, counts both), `expired_keys` counts keys removed because their TTL ran out, and `evicted_keys` counts keys the approximate-LRU max-entries eviction dropped; kv_config_resetstat zeroes all four with the other statistics. A section cinder does not report, or a non-string section, fails as invalid params. A read, answering during a kv_client_pause WRITE pause. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "section": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "kv_bgsave",
         "description": "Start a background save of the database: BGSAVE. Takes no arguments. Returns \"Background saving started\" at once — the save runs in the background, so check kv_lastsave afterwards to see when it landed. Unlike SAVE it never blocks the server, so it is safe to call on a live database.",
         "inputSchema": {
@@ -400,7 +410,7 @@ TOOLS = [
     },
     {
         "name": "kv_config_resetstat",
-        "description": "Zero cinder's cumulative statistics: CONFIG RESETSTAT (cinder 0.143.0). Takes no arguments and answers OK. It zeroes exactly the statistics cinder actually keeps: INFO's total_commands_processed, the per-command latency histograms kv_latency_histogram reads, threadpool_jobs_completed and aof_flushes_completed. Nothing else moves: the slow log and the latency monitor keep their entries and samples (they have their own kv_slowlog_reset / kv_latency_reset, as in Redis), and uptime, key count, replication offsets/backlog and last-save state are state, not statistics, so they stand; counters cinder does not keep (keyspace hits/misses, expired/evicted keys, connections received, network bytes) are not invented and so are not reset either. The reset counts itself away — the next INFO reads total_commands_processed:1, itself — while CONFIG's own histogram restarts at this call, since the histogram recorder runs after dispatch. Per-node admin state: never AOF-logged or replicated, not persisted. Held during a kv_client_pause WRITE pause like other writes. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC, clearing the histograms of commands queued before it)",
+        "description": "Zero cinder's cumulative statistics: CONFIG RESETSTAT (cinder 0.143.0). Takes no arguments and answers OK. It zeroes exactly the statistics cinder actually keeps: INFO's total_commands_processed, the per-command latency histograms kv_latency_histogram reads, threadpool_jobs_completed, aof_flushes_completed, and (cinder 0.144.0) the keyspace counters kv_info reports — keyspace_hits, keyspace_misses, expired_keys and evicted_keys. Nothing else moves: the slow log and the latency monitor keep their entries and samples (they have their own kv_slowlog_reset / kv_latency_reset, as in Redis), and uptime, key count, replication offsets/backlog and last-save state are state, not statistics, so they stand; counters cinder does not keep yet (connections received, network bytes) are not invented and so are not reset either. The reset counts itself away — the next INFO reads total_commands_processed:1, itself — while CONFIG's own histogram restarts at this call, since the histogram recorder runs after dispatch. Per-node admin state: never AOF-logged or replicated, not persisted. Held during a kv_client_pause WRITE pause like other writes. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC, clearing the histograms of commands queued before it)",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -2696,7 +2706,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_kill, kv_client_pause, kv_client_unpause, kv_client_tracking, kv_client_trackinginfo, kv_client_getredir, kv_client_caching, kv_client_no_evict, kv_client_no_touch, kv_client_reply, kv_client_unblock, kv_client_help, kv_memory_usage, kv_memory_help, kv_config_get, kv_config_set, kv_config_resetstat, kv_config_help, kv_slowlog_get, kv_slowlog_len, kv_slowlog_reset, kv_slowlog_help, kv_latency_latest, kv_latency_history, kv_latency_graph, kv_latency_doctor, kv_latency_reset, kv_latency_histogram, kv_latency_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_info, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_kill, kv_client_pause, kv_client_unpause, kv_client_tracking, kv_client_trackinginfo, kv_client_getredir, kv_client_caching, kv_client_no_evict, kv_client_no_touch, kv_client_reply, kv_client_unblock, kv_client_help, kv_memory_usage, kv_memory_help, kv_config_get, kv_config_set, kv_config_resetstat, kv_config_help, kv_slowlog_get, kv_slowlog_len, kv_slowlog_reset, kv_slowlog_help, kv_latency_latest, kv_latency_history, kv_latency_graph, kv_latency_doctor, kv_latency_reset, kv_latency_histogram, kv_latency_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2827,7 +2837,7 @@ def call_tool(client, name, args):
 # the summary).
 BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys", "kv_keys_scan",
-    "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
+    "kv_dbsize", "kv_lastsave", "kv_info", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_reset", "kv_auth", "kv_hello",
     "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_kill", "kv_client_pause", "kv_client_unpause", "kv_client_tracking", "kv_client_trackinginfo", "kv_client_getredir", "kv_client_caching", "kv_client_no_evict", "kv_client_no_touch", "kv_client_reply", "kv_client_unblock", "kv_client_help",
     "kv_memory_usage", "kv_memory_help",
@@ -2981,7 +2991,7 @@ def _call_batch(client, args):
 # non-zero index fails at EXEC time, recorded in place.
 ATOMIC_BATCHABLE_TOOLS = {
     "kv_get", "kv_set", "kv_del", "kv_keys",
-    "kv_dbsize", "kv_lastsave", "kv_bgsave", "kv_flushdb", "kv_flushall",
+    "kv_dbsize", "kv_lastsave", "kv_info", "kv_bgsave", "kv_flushdb", "kv_flushall",
     "kv_randomkey", "kv_select", "kv_auth", "kv_hello",
     "kv_client_id", "kv_client_info", "kv_client_list", "kv_client_setname", "kv_client_getname", "kv_client_setinfo", "kv_client_kill", "kv_client_pause", "kv_client_unpause", "kv_client_tracking", "kv_client_trackinginfo", "kv_client_getredir", "kv_client_caching", "kv_client_no_evict", "kv_client_no_touch", "kv_client_reply", "kv_client_unblock", "kv_client_help",
     "kv_memory_usage", "kv_memory_help",
@@ -3120,6 +3130,19 @@ def _call_batch_atomic(client, ops, watch=None):
             # the transaction; shape it into the handshake object
             # like the standalone tool does.
             value = _hello_result(reply)
+        elif op_name == "kv_info":
+            # INFO came back as its sectioned text inside the
+            # transaction; parse it into the section object
+            # like the standalone tool does. A section cinder
+            # does not report is recorded as this op's error,
+            # in place — the rest still run.
+            try:
+                value = _info_result(reply, op.get("section"))
+            except ValueError as exc:
+                results.append(
+                    {"op": op_name, "ok": False,
+                     "error": str(exc)})
+                continue
         elif op_name == "kv_client_info":
             # CLIENT INFO came back as the key=value line inside
             # the transaction; parse it into an object like the
@@ -3801,6 +3824,15 @@ def _op_argv(name, args):
         # Unix time of the last successful SAVE or BGSAVE as an
         # integer, 0 when no save has happened yet.
         return ["LASTSAVE"]
+    if name == "kv_info":
+        # INFO — one native command, no arguments sent:
+        # cinder's INFO takes no section argument and ignores
+        # any argument given, so the optional section is
+        # filtered client-side from the reply by _info_result.
+        # The section's shape is validated here so a bad one
+        # fails as invalid params and sends nothing.
+        _info_section_arg(args)
+        return ["INFO"]
     if name == "kv_bgsave":
         # BGSAVE takes no arguments; cinder starts a background
         # save and replies at once with the simple string
@@ -4045,7 +4077,9 @@ def _op_argv(name, args):
         # CONFIG RESETSTAT — one native command (cinder
         # 0.143.0), no arguments; zeroes the statistics
         # cinder keeps (commands processed, latency
-        # histograms, thread-pool and AOF counters), not
+        # histograms, thread-pool and AOF counters, and
+        # since 0.144.0 the keyspace hit/miss and
+        # expired/evicted counters), not
         # the slow log or latency samples.
         return ["CONFIG", "RESETSTAT"]
     if name == "kv_config_help":
@@ -9787,6 +9821,62 @@ def _hello_result(reply):
     return {flat[i]: flat[i + 1] for i in range(0, len(flat) - 1, 2)}
 
 
+def _info_section_arg(args):
+    """Validate a kv_info call's optional section: None, or a
+    non-empty string naming one INFO section (any case). The
+    name itself is judged against the reply by _info_result,
+    since the sections present are cinder's to report."""
+    section = args.get("section")
+    if section is None:
+        return None
+    if not isinstance(section, str) or not section.strip():
+        raise ValueError(
+            "kv_info section must be a non-empty string")
+    return section.strip().lower()
+
+
+def _info_result(reply, section=None):
+    """Shape an INFO reply — "# Section" headers over
+    field:value lines — into {section: {field: value}},
+    section names lower-cased, integer values as integers
+    and the rest (cinder_version, role, aof_fsync_policy,
+    a replica's slaveN line, ...) as strings. With a
+    section, answer just that section's object; a section
+    cinder does not report fails as invalid params. The
+    keyspace section's keyspace_hits / keyspace_misses /
+    expired_keys / evicted_keys counters (cinder 0.144.0)
+    come through as the integers cinder reports."""
+    wanted = None
+    if section is not None:
+        wanted = _info_section_arg({"section": section})
+    info = {}
+    current = None
+    for line in (reply or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            current = line.lstrip("#").strip().lower()
+            info.setdefault(current, {})
+            continue
+        field, sep, value = line.partition(":")
+        if not sep or current is None:
+            continue
+        try:
+            value = int(value)
+        except ValueError:
+            pass
+        info[current][field.strip()] = value
+    if wanted is not None:
+        if wanted not in info:
+            raise ValueError(
+                "kv_info section %r is not reported by "
+                "cinder (sections: %s)"
+                % (section, ", ".join(sorted(info)) or "none"))
+        return info[wanted]
+    return info
+
+
 # The connection types CLIENT LIST's TYPE filter accepts
 # (cinder 0.133.0); pubsub matches nothing, cinder has no
 # pub/sub, but the token is Redis's and cinder accepts it.
@@ -10469,6 +10559,10 @@ def _call_single(client, name, args):
         return _call_xinfo_groups(client, args)
     if name == "kv_xinfo_consumers":
         return _call_xinfo_consumers(client, args)
+    if name == "kv_info":
+        return _info_result(
+            client.command(*_op_argv(name, args)),
+            args.get("section"))
     if name == "kv_hello":
         return _hello_result(
             client.command(*_op_argv(name, args)))

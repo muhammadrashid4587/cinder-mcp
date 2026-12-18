@@ -50,7 +50,8 @@ RESOURCES = [
         "name": "Server info",
         "description": (
             "Cinder server info: version, uptime, commands processed, "
-            "key count, and AOF fsync policy. Appends this server's "
+            "key count, keyspace hit/miss and expired/evicted "
+            "counters, and AOF fsync policy. Appends this server's "
             "per-tool latency metrics for the current session. Pass "
             "?section=<name> (server, keyspace or replication) for "
             "just one section instead of the whole output — the "
