@@ -6511,7 +6511,7 @@ def _audit_config_resetstat(client, op):
     clients counts (connected_clients/blocked_clients,
     cinder 0.153.0, tracking_clients since 0.154.0,
     watching_clients since 0.155.0,
-    total_watching_keys on the next cinder) are
+    total_watching_keys since 0.156.0) are
     live state, not statistics, so the reset leaves them
     alone; when the probe reports them the audit names
     them as standing (the probe's own connection
@@ -6644,8 +6644,8 @@ def _audit_config_resetstat(client, op):
         if key.startswith("latency_percentiles_usec_"))
     # Clients state held before the audit, from the same
     # probe (cinder 0.153.0; tracking_clients 0.154.0,
-    # watching_clients 0.155.0, total_watching_keys on
-    # the next cinder): connected/blocked/
+    # watching_clients 0.155.0, total_watching_keys
+    # 0.156.0): connected/blocked/
     # tracking/watching normal clients and the total
     # keys they watch, state the reset
     # does not zero. The probe's own connection is one of

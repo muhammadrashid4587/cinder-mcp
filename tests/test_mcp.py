@@ -1797,7 +1797,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.155.0")),
+                     ("version", self._bulk("0.156.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -8795,8 +8795,7 @@ class FakeCinder(threading.Thread):
                         self.stats_aof_flushes)),
                 # Clients (0.153.0; tracking_clients
                 # 0.154.0, watching_clients 0.155.0,
-                # total_watching_keys on the next cinder,
-                # modeled ahead of that release):
+                # total_watching_keys 0.156.0):
                 # live normal-client counts off
                 # the connection table — every registered
                 # connection here is a normal client (the
@@ -28234,7 +28233,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.155.0")
+        self.assertEqual(hello["version"], "0.156.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -30352,7 +30351,7 @@ class McpTests(unittest.TestCase):
     def test_info_clients_present_and_absent(self):
         # clients (cinder 0.153.0; tracking_clients
         # 0.154.0, watching_clients 0.155.0,
-        # total_watching_keys on the next cinder): the
+        # total_watching_keys 0.156.0): the
         # counts parse as ints, in wire order; a value
         # that does not parse stays the string sent. A
         # 0.153.0 section has no tracking/watching counts,
@@ -30590,7 +30589,7 @@ class McpTests(unittest.TestCase):
              "total_watching_keys": 0})
         # A connection with a WATCH set is the watching
         # subset (cinder 0.155.0) and total_watching_keys
-        # (next cinder) sums the set sizes: a key named
+        # (0.156.0) sums the set sizes: a key named
         # twice in one WATCH counts once, the same key
         # watched by a second client counts again;
         # UNWATCH drops both counts.
@@ -36582,7 +36581,7 @@ class McpTests(unittest.TestCase):
         lines (0.151.0), and the clients counts
         (0.153.0, tracking_clients 0.154.0,
         watching_clients 0.155.0,
-        total_watching_keys next cinder; lingering
+        total_watching_keys 0.156.0; lingering
         drain asynchronously) move with every
         command, lookup, connection, and error a scan
         issues, so they differ by batch size by

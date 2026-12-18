@@ -63,7 +63,7 @@ RESOURCES = [
             "(0.151.0), live connected/blocked client "
             "counts (0.153.0; tracking_clients since 0.154.0, "
             "watching_clients since 0.155.0, "
-            "total_watching_keys on the next cinder), "
+            "total_watching_keys since 0.156.0), "
             "and AOF fsync policy. Appends this server's "
             "per-tool latency metrics for the current session. Pass "
             "?section=<name> (server, clients, keyspace, "
