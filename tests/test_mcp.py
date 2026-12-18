@@ -18,6 +18,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -410,9 +411,22 @@ class FakeCinder(threading.Thread):
         # is on, LATENCY / SLOWLOG included, the
         # per-client family, transaction control, a
         # blocking wait, and unknown names excepted, as
-        # in cinder; RESET and tracking-off never clear.
+        # in cinder; LATENCY RESET and tracking-off never
+        # clear, CONFIG RESETSTAT (0.143.0) does.
         self.config_latency_tracking = True
         self.latency_histograms = {}
+        # CONFIG RESETSTAT state (cinder 0.143.0): the
+        # cumulative counters INFO reports. _dispatch_tracked
+        # counts every dispatched command (so INFO sees
+        # itself, and RESETSTAT zeroes its own count away
+        # while its histogram entry lands after, as in
+        # cinder); the thread-pool / AOF counters are not
+        # modeled as completing — tests seed them directly
+        # and RESETSTAT zeroes them. The slow log and
+        # latency samples are not cleared.
+        self.stats_commands_processed = 0
+        self.stats_threadpool_jobs = 0
+        self.stats_aof_flushes = 0
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -731,6 +745,7 @@ class FakeCinder(threading.Thread):
         fingerprint alone and bumps nothing. A failed command
         bumps nothing: it changed nothing."""
         before = self._fingerprint()
+        self.stats_commands_processed += 1
         started = time.perf_counter()
         reply = self._dispatch(cmd)
         duration_us = int(
@@ -1280,8 +1295,9 @@ class FakeCinder(threading.Thread):
                     for arg in cmd[2:])
             if name == "CONFIG":
                 # CONFIG GET / HELP are reads and answer
-                # during a WRITE pause; CONFIG SET is held
-                # like other writes (cinder 0.139.0).
+                # during a WRITE pause; CONFIG SET and
+                # RESETSTAT are held like other writes
+                # (cinder 0.139.0, RESETSTAT 0.143.0).
                 return not (len(cmd) > 1 and str(cmd[1]).upper()
                             in ("GET", "HELP"))
             if name == "SLOWLOG":
@@ -1615,7 +1631,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.141.0")),
+                     ("version", self._bulk("0.143.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -3682,8 +3698,9 @@ class FakeCinder(threading.Thread):
             # masterauth / max-entries with every pair
             # validated before any is applied, the startup-
             # fixed parameters and unknown ones answering
-            # cinder's errors. RESETSTAT / REWRITE are the
-            # honest not-supported errors. NOAUTH-gated by
+            # cinder's errors. RESETSTAT (0.143.0) zeroes
+            # the statistics; REWRITE is the honest
+            # not-supported error. NOAUTH-gated by
             # _handle like everything but AUTH / HELLO /
             # QUIT / RESET, queued inside MULTI and run here
             # at EXEC.
@@ -3714,8 +3731,15 @@ class FakeCinder(threading.Thread):
                     "    Every pair is validated before any "
                     "is applied.",
                     "RESETSTAT",
-                    "    Not supported: cinder's counters "
-                    "have no single reset.",
+                    "    Zero the statistics: commands "
+                    "processed, the",
+                    "    per-command latency histograms, "
+                    "finished",
+                    "    thread-pool jobs and completed "
+                    "AOF syncs.",
+                    "    The slow log and latency monitor "
+                    "keep their",
+                    "    own RESETs and are not cleared.",
                     "REWRITE",
                     "    Not supported: cinder has no config "
                     "file to rewrite.",
@@ -3894,10 +3918,17 @@ class FakeCinder(threading.Thread):
                 return "+OK\r\n"
             if len(args) == 1 and args[0].upper() == \
                     "RESETSTAT":
-                return ("-ERR CONFIG RESETSTAT is not "
-                        "supported: cinder's counters are "
-                        "kept per subsystem with no single "
-                        "reset\r\n")
+                # Zero exactly the statistics cinder keeps
+                # (0.143.0); the slow log, latency samples
+                # and every key stand. This command's own
+                # count is zeroed away here — _dispatch_tracked
+                # counted it before dispatch — while its
+                # histogram entry is recorded after.
+                self.stats_commands_processed = 0
+                self.latency_histograms = {}
+                self.stats_threadpool_jobs = 0
+                self.stats_aof_flushes = 0
+                return "+OK\r\n"
             if len(args) == 1 and args[0].upper() == "REWRITE":
                 return ("-ERR CONFIG REWRITE is not "
                         "supported: cinder has no config "
@@ -8460,9 +8491,15 @@ class FakeCinder(threading.Thread):
                 "# Server\r\n"
                 "cinder_version:0.4.0\r\n"
                 "uptime_in_seconds:42\r\n"
-                "total_commands_processed:7\r\n"
+                "total_commands_processed:%d\r\n"
+                "threadpool_jobs_completed:%d\r\n"
+                "aof_flushes_completed:%d\r\n"
                 "# Keyspace\r\n"
-                "keys:%d\r\n" % len(self.store)
+                "keys:%d\r\n" % (
+                    self.stats_commands_processed,
+                    self.stats_threadpool_jobs,
+                    self.stats_aof_flushes,
+                    len(self.store))
             )
             return self._bulk(info)
         return "-ERR unknown command\r\n"
@@ -8644,7 +8681,7 @@ class McpTests(unittest.TestCase):
                     "kv_client_help",
                     "kv_memory_usage", "kv_memory_help",
                     "kv_config_get", "kv_config_set",
-                    "kv_config_help",
+                    "kv_config_resetstat", "kv_config_help",
                     "kv_slowlog_get", "kv_slowlog_len",
                     "kv_slowlog_reset", "kv_slowlog_help",
                     "kv_latency_latest", "kv_latency_history",
@@ -27826,7 +27863,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.141.0")
+        self.assertEqual(hello["version"], "0.143.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -29493,7 +29530,7 @@ class McpTests(unittest.TestCase):
             tool("kv_config_get",
                  {"patterns": ["masterauth"]}, 13),
             {"masterauth": ""})
-        # HELP lists GET/SET and the not-supported tail.
+        # HELP lists GET/SET/RESETSTAT and the REWRITE tail.
         help_lines = tool("kv_config_help", {}, 14)
         self.assertEqual(
             help_lines[1], "GET <pattern> [<pattern> ...]")
@@ -29565,7 +29602,8 @@ class McpTests(unittest.TestCase):
                 (1, "kv_config_get", {}),
                 (2, "kv_config_set",
                  {"parameters": {"max-entries": 5}}),
-                (3, "kv_config_help", {})):
+                (3, "kv_config_resetstat", {}),
+                (4, "kv_config_help", {})):
             reply = self._call("tools/call", msg_id, {
                 "name": name, "arguments": arguments})
             self.assertIn("NOAUTH", reply["error"]["message"],
@@ -29766,6 +29804,143 @@ class McpTests(unittest.TestCase):
         self.assertEqual(config["max-entries"], "0")
         self.assertEqual(config["requirepass"], "")
         self.assertEqual(config["masterauth"], "")
+
+    def test_tools_call_config_resetstat(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Build up every statistic RESETSTAT zeroes, plus
+        # the slow log and latency samples it must keep.
+        tool("kv_set", {"key": "probe", "value": "hello"})
+        self.assertEqual(
+            tool("kv_get", {"key": "probe"}, 2), "hello")
+        tool("kv_config_set",
+             {"parameters": {
+                 "slowlog-log-slower-than": 0}}, 3)
+        tool("kv_set", {"key": "probe2", "value": "x"}, 4)
+        self.assertEqual(tool("kv_slowlog_len", {}, 5), 2)
+        self.fake.stats_threadpool_jobs = 2
+        self.fake.stats_aof_flushes = 3
+        self.fake.latency_samples = [(1700000000, 5)]
+        self.fake.latency_max_ms = 5
+        self.fake.latency_seen = True
+        before = {entry["command"]: entry["calls"]
+                  for entry in
+                  tool("kv_latency_histogram", {}, 6)}
+        self.assertEqual(before["set"], 2)
+        self.assertEqual(before["get"], 1)
+        self.assertIn("config", before)
+        # One native CONFIG RESETSTAT, answering OK.
+        self.fake.commands.clear()
+        self.assertEqual(
+            tool("kv_config_resetstat", {}, 7), "OK")
+        self.assertEqual(self.fake.commands, ["CONFIG"])
+        # Histograms restart at the RESETSTAT call itself;
+        # thread-pool and AOF counters are zero; the slow
+        # log, latency samples and keys stand.
+        after = tool("kv_latency_histogram", {}, 8)
+        self.assertEqual(
+            [(entry["command"], entry["calls"])
+             for entry in after], [("config", 1)])
+        self.assertEqual(self.fake.stats_threadpool_jobs, 0)
+        self.assertEqual(self.fake.stats_aof_flushes, 0)
+        # The entries held before stand; the count grew
+        # only by the threshold-0 recording of the two
+        # HISTOGRAM reads and the RESETSTAT itself.
+        self.assertEqual(tool("kv_slowlog_len", {}, 9), 5)
+        latest = tool("kv_latency_latest", {}, 10)
+        self.assertEqual(latest[0]["event"], "command")
+        self.assertEqual(latest[0]["latest_ms"], 5)
+        # total_commands_processed counted itself away:
+        # only the three reads since the reset count.
+        self.assertEqual(
+            self.fake.stats_commands_processed, 3)
+        self.assertEqual(
+            tool("kv_get", {"key": "probe"}, 11), "hello")
+        # HELP now describes RESETSTAT as implemented and
+        # REWRITE as the only not-supported tail.
+        help_lines = tool("kv_config_help", {}, 12)
+        self.assertIn("RESETSTAT", help_lines)
+        self.assertIn(
+            "    Zero the statistics: commands processed, the",
+            help_lines)
+        self.assertIn(
+            "    Not supported: cinder has no config "
+            "file to rewrite.", help_lines)
+        # Plain and atomic batches: a SET queued before the
+        # reset is cleared from the histograms, the GET
+        # after it is not.
+        for msg_id, atomic in ((13, False), (14, True)):
+            batch = tool("kv_batch", {
+                "atomic": atomic, "ops": [
+                    {"op": "kv_set", "key": "batchk",
+                     "value": "v"},
+                    {"op": "kv_config_resetstat"},
+                    {"op": "kv_get", "key": "batchk"},
+                ]}, msg_id)
+            self.assertEqual(batch["ok"], 3)
+            self.assertEqual(
+                [r["result"] for r in batch["results"]],
+                ["OK", "OK", "v"])
+            hist = {entry["command"]: entry["calls"]
+                    for entry in tool(
+                        "kv_latency_histogram", {},
+                        msg_id + 10)}
+            self.assertNotIn("set", hist)
+            self.assertEqual(hist["config"], 1)
+            self.assertEqual(hist["get"], 1)
+
+    def test_prompts_get_write_safety_config_resetstat(self):
+        # Fresh server: nothing held beyond the audit's own
+        # INFO / HISTOGRAM probes, so the reset is a safe
+        # no-op, and the audit never sends it.
+        plan = [{"op": "kv_config_resetstat"}]
+        text = self._call("prompts/get", 1, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("op 0: kv_config_resetstat — no-op, "
+                      "no statistics are held now beyond "
+                      "this audit's own probes", text)
+        self.assertIn("Safe (1)", text)
+        # With history held it is caution, probed live with
+        # the probe counts excluded, and changes nothing.
+        # (Clear the first audit's own probe history first
+        # so the counts below are the SET's alone.)
+        self.fake.stats_commands_processed = 0
+        self.fake.latency_histograms = {}
+        self._call("tools/call", 2, {
+            "name": "kv_set",
+            "arguments": {"key": "k", "value": "v"}})
+        self.fake.stats_threadpool_jobs = 2
+        self.fake.stats_aof_flushes = 3
+        self.fake.commands.clear()
+        text = self._call("prompts/get", 3, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("op 0: kv_config_resetstat — zeroes "
+                      "the statistics held now for good",
+                      text)
+        self.assertIn("latency histograms for 1 command "
+                      "(1 call)", text)
+        self.assertIn("2 finished thread-pool jobs and "
+                      "3 completed AOF syncs", text)
+        self.assertIn("the slow log and latency samples "
+                      "stand", text)
+        self.assertIn("Caution (1)", text)
+        self.assertEqual(self.fake.commands,
+                         ["INFO", "LATENCY"])
+        self.assertEqual(self.fake.stats_threadpool_jobs, 2)
+        self.assertEqual(self.fake.stats_aof_flushes, 3)
+        self.assertIn("SET", self.fake.latency_histograms)
 
     def test_tools_call_slowlog_get_len_reset_help(self):
         def tool(name, arguments, msg_id=1):
@@ -34878,6 +35053,18 @@ class McpTests(unittest.TestCase):
         self.assertNotIn("error", reply)
         return reply["result"]["messages"][0]["content"]["text"]
 
+    @staticmethod
+    def _without_info_counter(text):
+        """Prompt text with INFO's total_commands_processed
+        blanked: the counter (cinder 0.143.0 statistics)
+        moves with every command a scan issues, so it
+        differs by batch size by construction — as it
+        would against real cinder — and is not part of
+        what the batch-size comparisons prove."""
+        return re.sub(
+            r"total_commands_processed:\d+",
+            "total_commands_processed:N", text)
+
     def test_prompts_ttl_audit_same_result_at_any_batch_size(self):
         # TTLs are spaced 1000s apart, far from any bucket or
         # rendering boundary, so a second of clock drift between
@@ -34942,7 +35129,9 @@ class McpTests(unittest.TestCase):
         self.assertIn("Total keys scanned: 120", baseline)
         for size in (1, 2, 7):
             self.assertEqual(
-                self._prompt_text("cleanup-plan", batch_size=size), baseline,
+                self._without_info_counter(
+                    self._prompt_text("cleanup-plan", batch_size=size)),
+                self._without_info_counter(baseline),
                 "batch_size=%d" % size,
             )
 
@@ -35099,7 +35288,9 @@ class McpTests(unittest.TestCase):
         self.assertIn("- l:4 (5 elements)", baseline)
         for size in (1, 2, 7):
             self.assertEqual(
-                self._prompt_text("keyspace-health", batch_size=size), baseline,
+                self._without_info_counter(
+                    self._prompt_text("keyspace-health", batch_size=size)),
+                self._without_info_counter(baseline),
                 "batch_size=%d" % size,
             )
 
@@ -50984,18 +51175,20 @@ class LiveCinderMemoryTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderConfigTests(unittest.TestCase):
-    """The kv_config_* tools against real cinder 0.141.0
+    """The kv_config_* tools against real cinder 0.143.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
     the commands themselves: CONFIG GET answering only the
     parameters cinder has (glob patterns, each once, no
-    maxmemory), CONFIG SET moving the six runtime
+    maxmemory), CONFIG SET moving the eight runtime
     parameters with every pair validated before any is
     applied (fixed-at-startup and unknown parameters and
     bad values answering cinder's errors), CONFIG HELP's
-    lines, the honest not-supported errors for RESETSTAT /
-    REWRITE, a requirepass set at runtime gating new
+    lines, RESETSTAT zeroing the statistics (commands
+    processed, latency histograms, thread-pool and AOF
+    counters) while the slow log stands, REWRITE's honest
+    not-supported error, a requirepass set at runtime gating new
     connections at once, atomic composition, and the NOAUTH
     gate. Runs on scratch ports 7814 (nopass) and 7815
     (protected) with throwaway data dirs under ~/tmp.
@@ -51158,16 +51351,45 @@ class LiveCinderConfigTests(unittest.TestCase):
             help_lines[1], "GET <pattern> [<pattern> ...]")
         self.assertIn("RESETSTAT", help_lines)
         self.assertIn("REWRITE", help_lines)
-        # The unsupported subcommands are honest errors in
-        # cinder itself, not pretend successes.
+        # REWRITE is an honest error in cinder itself, not
+        # a pretend success, and RESETSTAT takes no extra
+        # argument.
         raw = _RawResp(self.PORT)
         try:
-            for subcommand in ("RESETSTAT", "REWRITE"):
-                kind, message = raw.cmd("CONFIG", subcommand)
-                self.assertEqual(kind, "ERR")
-                self.assertIn("is not supported", message)
+            kind, message = raw.cmd("CONFIG", "REWRITE")
+            self.assertEqual(kind, "ERR")
+            self.assertIn("is not supported", message)
+            kind, message = raw.cmd(
+                "CONFIG", "RESETSTAT", "extra")
+            self.assertEqual(kind, "ERR")
+            self.assertIn("Unknown subcommand", message)
         finally:
             raw.close()
+        # RESETSTAT zeroes the statistics: histograms
+        # restart at the CONFIG call itself, the key and
+        # the slow log stand.
+        self.assertEqual(
+            self._tool(self.server, "kv_set",
+                       {"key": "statk", "value": "v"}, 20),
+            "OK")
+        slowlog_before = self._tool(
+            self.server, "kv_slowlog_len", {}, 21)
+        self.assertEqual(
+            self._tool(self.server, "kv_config_resetstat",
+                       {}, 22), "OK")
+        hist = self._tool(
+            self.server, "kv_latency_histogram", {}, 23)
+        self.assertEqual(
+            [(entry["command"], entry["calls"])
+             for entry in hist], [("config", 1)])
+        self.assertGreaterEqual(
+            self._tool(self.server, "kv_slowlog_len", {}, 24),
+            slowlog_before)
+        self.assertEqual(
+            self._tool(self.server, "kv_get",
+                       {"key": "statk"}, 25), "v")
+        self._tool(self.server, "kv_del",
+                   {"key": "statk"}, 26)
         # Atomic composition: queued SET/GET/HELP answer as
         # EXEC elements, the GET seeing the queued SET.
         atomic = self._tool(self.server, "kv_batch", {
@@ -51240,7 +51462,8 @@ class LiveCinderConfigTests(unittest.TestCase):
                 (1, "kv_config_get", {}),
                 (2, "kv_config_set",
                  {"parameters": {"max-entries": 5}}),
-                (3, "kv_config_help", {})):
+                (3, "kv_config_resetstat", {}),
+                (4, "kv_config_help", {})):
             reply = self._call(
                 self.protected_server, name, arguments, msg_id)
             self.assertIn("NOAUTH",
@@ -51258,7 +51481,7 @@ class LiveCinderConfigTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderSlowlogTests(unittest.TestCase):
-    """The kv_slowlog_* tools against real cinder 0.141.0
+    """The kv_slowlog_* tools against real cinder 0.143.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this
@@ -51544,7 +51767,7 @@ class LiveCinderSlowlogTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderLatencyTests(unittest.TestCase):
-    """The kv_latency_* tools against real cinder 0.141.0
+    """The kv_latency_* tools against real cinder 0.143.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this

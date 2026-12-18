@@ -178,6 +178,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_client_tracking", "kv_client_caching",
     "kv_client_no_evict", "kv_client_no_touch",
     "kv_client_reply", "kv_client_unblock", "kv_config_set",
+    "kv_config_resetstat",
     "kv_slowlog_reset", "kv_latency_reset",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
@@ -6407,6 +6408,73 @@ def _audit_config_set(client, op):
     return verdict, line
 
 
+def _audit_config_resetstat(client, op):
+    """Audit one kv_config_resetstat op: it zeroes the
+    statistics cinder keeps, so the live counters are
+    probed read-only with INFO and LATENCY HISTOGRAM — the
+    audit never sends the RESETSTAT it judges. The probes
+    count themselves (INFO in total_commands_processed
+    and in its own histogram, plus an AUTH first on a
+    credentialed bridge), so those are subtracted back
+    out: what remains is the history that predates the
+    audit. None of it is a safe no-op; any of it is
+    caution, not risky: no key changes, the slow log and
+    latency samples keep their own RESETs and stand, but
+    the counters and histograms are gone for good, nothing
+    being persisted. The probe is a snapshot: commands
+    can land between the audit and the run."""
+    info = client.command("INFO") or ""
+    fields = {}
+    for line in info.splitlines():
+        if ":" in line and not line.startswith("#"):
+            key, _sep, value = line.partition(":")
+            fields[key.strip()] = value.strip()
+    def counter(name):
+        try:
+            return int(fields.get(name, "0"))
+        except ValueError:
+            return 0
+    probe_commands = 2 if getattr(
+        client, "password", None) else 1
+    commands = max(
+        0, counter("total_commands_processed")
+        - probe_commands)
+    jobs = counter("threadpool_jobs_completed")
+    flushes = counter("aof_flushes_completed")
+    histogram = client.command("LATENCY", "HISTOGRAM") or []
+    hist_commands = 0
+    hist_calls = 0
+    for i in range(0, len(histogram) - 1, 2):
+        entry = histogram[i + 1] or []
+        calls = 0
+        for j in range(0, len(entry) - 1, 2):
+            if entry[j] == "calls":
+                calls = entry[j + 1]
+        if str(histogram[i]).lower() == "info":
+            calls = max(0, calls - 1)
+        if calls:
+            hist_commands += 1
+            hist_calls += calls
+    if not (commands or jobs or flushes or hist_calls):
+        return "safe", (
+            "kv_config_resetstat — no-op, no statistics "
+            "are held now beyond this audit's own probes")
+    return "caution", (
+        "kv_config_resetstat — zeroes the statistics held "
+        "now for good (nothing is persisted): %d commands "
+        "processed, latency histograms for %d command%s "
+        "(%d call%s), %d finished thread-pool job%s and "
+        "%d completed AOF sync%s, this audit's own probes "
+        "excluded; no key changes, and the slow log and "
+        "latency samples stand (they have their own "
+        "RESETs)"
+        % (commands, hist_commands,
+           "" if hist_commands == 1 else "s", hist_calls,
+           "" if hist_calls == 1 else "s", jobs,
+           "" if jobs == 1 else "s", flushes,
+           "" if flushes == 1 else "s"))
+
+
 def _audit_slowlog_reset(client, op):
     """Audit one kv_slowlog_reset op: it drops the slow
     log's entries, so the live length is probed read-only
@@ -6488,7 +6556,8 @@ def _audit_latency_reset(client, op):
         "sample%s held now for %s for good (nothing is "
         "persisted); no key changes and the "
         "latency-monitor-threshold and the "
-        "kv_latency_histogram counts are untouched"
+        "kv_latency_histogram counts are untouched "
+        "(kv_config_resetstat clears those)"
         % (samples, "" if samples == 1 else "s", names))
     if unknown:
         line += ("; %s count%s for nothing"
@@ -6688,6 +6757,11 @@ def _audit_write_op(client, op):
         # against the live configuration (never printing a
         # password value).
         return _audit_config_set(client, op)
+    if name == "kv_config_resetstat":
+        # CONFIG RESETSTAT zeroes the cumulative
+        # statistics, audited against the live INFO
+        # counters and latency histograms.
+        return _audit_config_resetstat(client, op)
     if name == "kv_slowlog_reset":
         # SLOWLOG RESET drops the slow log's entries,
         # audited against its live length.
