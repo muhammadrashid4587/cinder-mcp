@@ -402,6 +402,17 @@ class FakeCinder(threading.Thread):
         self.latency_samples = []
         self.latency_max_ms = 0
         self.latency_seen = False
+        # LATENCY HISTOGRAM state (cinder 0.142.0):
+        # latency-tracking on by default, per-command
+        # [calls, {bucket_us: count}] histograms keyed by
+        # upper-case top-level name. _dispatch_tracked
+        # records every dispatched command while tracking
+        # is on, LATENCY / SLOWLOG included, the
+        # per-client family, transaction control, a
+        # blocking wait, and unknown names excepted, as
+        # in cinder; RESET and tracking-off never clear.
+        self.config_latency_tracking = True
+        self.latency_histograms = {}
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -627,6 +638,87 @@ class FakeCinder(threading.Thread):
         self.latency_max_ms = max(self.latency_max_ms, ms)
         self.latency_seen = True
 
+    # Cinder's COMMAND-table order, for the no-argument
+    # LATENCY HISTOGRAM answer (0.142.0).
+    _HISTOGRAM_COMMANDS = (
+        "PING", "ECHO", "QUIT", "SHUTDOWN", "SET", "GET",
+        "MSET", "MGET", "GETDEL", "GETEX", "SETNX",
+        "SETEX", "GETSET", "APPEND", "STRLEN", "GETRANGE",
+        "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT",
+        "BITOP", "BITFIELD", "DEL", "EXISTS", "TYPE",
+        "RENAME", "RENAMENX", "COPY", "DUMP", "RESTORE",
+        "MIGRATE", "UNLINK", "OBJECT", "MEMORY", "EXPIRE",
+        "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL",
+        "PERSIST", "INCR", "DECR", "INCRBY", "DECRBY",
+        "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
+        "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX",
+        "LTRIM", "LPOS", "LREM", "LMOVE", "BLMOVE",
+        "RPOPLPUSH", "BRPOPLPUSH", "LMPOP", "BLMPOP",
+        "BLPOP", "BRPOP", "SADD", "SREM", "SMEMBERS",
+        "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER",
+        "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER",
+        "SINTERSTORE", "SINTERCARD", "SUNION",
+        "SUNIONSTORE", "SMOVE", "PFADD", "PFCOUNT",
+        "PFMERGE", "GEOADD", "GEODIST", "GEOPOS",
+        "GEOHASH", "GEOSEARCH", "GEOSEARCHSTORE",
+        "GEORADIUS", "GEORADIUSBYMEMBER", "GEORADIUS_RO",
+        "GEORADIUSBYMEMBER_RO", "HSET", "HGET", "HDEL",
+        "HEXISTS", "HLEN", "HSTRLEN", "HGETALL", "HMSET",
+        "HMGET", "HSETNX", "HINCRBY", "HKEYS", "HVALS",
+        "HRANDFIELD", "HINCRBYFLOAT", "HSCAN", "HEXPIRE",
+        "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT", "HTTL",
+        "HPTTL", "HPERSIST", "XADD", "XTRIM", "XRANGE",
+        "XREVRANGE", "XLEN", "XREAD", "XGROUP",
+        "XREADGROUP", "XACK", "XDEL", "XPENDING",
+        "XCLAIM", "XAUTOCLAIM", "XINFO", "ZADD", "ZSCORE",
+        "ZMSCORE", "ZDIFF", "ZUNION", "ZINTER",
+        "ZINTERCARD", "ZUNIONSTORE", "ZINTERSTORE",
+        "ZDIFFSTORE", "ZCARD", "ZRANGE", "ZREVRANGE",
+        "ZRANGEBYSCORE", "ZREVRANGEBYSCORE", "ZRANGEBYLEX",
+        "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZCOUNT", "ZREM",
+        "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK",
+        "ZREMRANGEBYLEX", "ZRANK", "ZREVRANK", "ZINCRBY",
+        "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZMPOP",
+        "BZPOPMIN", "BZPOPMAX", "ZRANDMEMBER", "ZSCAN",
+        "KEYS", "SCAN", "FLUSHALL", "FLUSHDB",
+        "RANDOMKEY", "SORT", "SORT_RO", "DBSIZE", "INFO",
+        "COMMAND", "SAVE", "BGSAVE", "LASTSAVE", "MULTI",
+        "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT",
+        "RESET", "AUTH", "HELLO", "CLIENT", "CONFIG",
+        "SLOWLOG", "LATENCY", "SYNC", "PSYNC",
+        "REPLICAOF")
+
+    def _latency_histogram_record(self, cmd, duration_us):
+        # Record one dispatched command in its histogram
+        # (cinder 0.142.0): powers-of-two microsecond
+        # buckets 1..2^30, smallest bucket at or above
+        # the duration, top bucket catching slower.
+        if not self.config_latency_tracking:
+            return
+        name = cmd[0].upper()
+        if name not in self._HISTOGRAM_COMMANDS:
+            return
+        if name in ("CLIENT", "AUTH", "HELLO", "MULTI",
+                    "EXEC", "DISCARD", "WATCH", "UNWATCH",
+                    "RESET", "QUIT", "SHUTDOWN", "SYNC",
+                    "PSYNC", "REPLICAOF"):
+            return
+        blocking = name in (
+            "BLPOP", "BRPOP", "BLMPOP", "BZMPOP",
+            "BZPOPMIN", "BZPOPMAX", "BLMOVE", "BRPOPLPUSH")
+        if name in ("XREAD", "XREADGROUP"):
+            blocking = _xread_has_block(cmd)
+        if blocking and not getattr(
+                self._local, "in_exec", False):
+            return
+        bucket = 1
+        while bucket < (1 << 30) and duration_us > bucket:
+            bucket <<= 1
+        entry = self.latency_histograms.setdefault(
+            name, [0, {}])
+        entry[0] += 1
+        entry[1][bucket] = entry[1].get(bucket, 0) + 1
+
     def _dispatch_tracked(self, cmd):
         """Dispatch one command and record what it changed, so
         WATCH versions track real changes. A SET-family or counter
@@ -645,6 +737,7 @@ class FakeCinder(threading.Thread):
             (time.perf_counter() - started) * 1000000)
         self._slowlog_record(cmd, duration_us)
         self._latency_record(cmd, duration_us)
+        self._latency_histogram_record(cmd, duration_us)
         if not reply.startswith("-"):
             name = cmd[0].upper()
             if name in ("SETEX", "GETSET", "APPEND", "INCR",
@@ -1199,13 +1292,14 @@ class FakeCinder(threading.Thread):
                             in ("GET", "LEN", "HELP"))
             if name == "LATENCY":
                 # LATENCY LATEST / HISTORY / GRAPH /
-                # DOCTOR / HELP are reads and answer
-                # during a WRITE pause; RESET (and the
-                # unsupported HISTOGRAM) is held like
-                # other writes (cinder 0.141.0).
+                # DOCTOR / HISTOGRAM / HELP are reads and
+                # answer during a WRITE pause; RESET is
+                # held like other writes (cinder
+                # 0.141.0, HISTOGRAM 0.142.0).
                 return not (len(cmd) > 1 and str(cmd[1]).upper()
                             in ("LATEST", "HISTORY", "GRAPH",
-                                "DOCTOR", "HELP"))
+                                "DOCTOR", "HISTOGRAM",
+                                "HELP"))
             if name in self._WRITE_PAUSE_READONLY:
                 return False
         return True
@@ -3608,11 +3702,13 @@ class FakeCinder(threading.Thread):
                     "appendfsync, requirepass,",
                     "    masterauth, max-entries, "
                     "slowlog-log-slower-than,",
-                    "    slowlog-max-len and "
-                    "latency-monitor-threshold. port,",
-                    "    dir, databases, appendonly, "
-                    "repl-backlog-size and",
-                    "    threads are fixed at",
+                    "    slowlog-max-len, "
+                    "latency-monitor-threshold and",
+                    "    latency-tracking. port, dir, "
+                    "databases,",
+                    "    appendonly, repl-backlog-size and "
+                    "threads are",
+                    "    fixed at",
                     "    startup and answer an error naming "
                     "the startup flag.",
                     "    Every pair is validated before any "
@@ -3650,6 +3746,9 @@ class FakeCinder(threading.Thread):
                      str(self.config_slowlog_max_len)),
                     ("latency-monitor-threshold",
                      str(self.config_latency_threshold)),
+                    ("latency-tracking",
+                     "yes" if self.config_latency_tracking
+                     else "no"),
                 ]
                 matched = [
                     (param, value) for param, value in params
@@ -3752,6 +3851,13 @@ class FakeCinder(threading.Thread):
                                 "want a non-negative integer "
                                 "number of milliseconds (0 = "
                                 "disabled)\r\n" % value)
+                    elif lowered == "latency-tracking":
+                        if value.lower() not in ("yes", "no"):
+                            return (
+                                "-ERR Invalid argument '%s' "
+                                "for CONFIG SET "
+                                "'latency-tracking': want "
+                                "yes or no\r\n" % value)
                     elif lowered not in ("requirepass",
                                          "masterauth"):
                         return ("-ERR Unknown option or "
@@ -3780,6 +3886,9 @@ class FakeCinder(threading.Thread):
                             "latency-monitor-threshold":
                         self.config_latency_threshold = \
                             int(value)
+                    elif lowered == "latency-tracking":
+                        self.config_latency_tracking = \
+                            value.lower() == "yes"
                     else:
                         self.config_masterauth = value
                 return "+OK\r\n"
@@ -3878,15 +3987,17 @@ class FakeCinder(threading.Thread):
                     "Try SLOWLOG HELP.\r\n")
         elif name == "LATENCY":
             # LATENCY LATEST / HISTORY event / GRAPH event
-            # / DOCTOR / RESET [event ...] / HELP (cinder
-            # 0.141.0): "command" is the only event, sampled
-            # by _dispatch_tracked while the threshold is
-            # positive; an unknown event is an empty
-            # HISTORY and a GRAPH error, RESET counts an
-            # event once it has ever sampled (each time it
-            # is named), and HISTOGRAM is the honest
-            # not-supported error. NOAUTH-gated by _handle,
-            # queued inside MULTI and run here at EXEC.
+            # / DOCTOR / RESET [event ...] / HISTOGRAM
+            # [command ...] / HELP (cinder 0.141.0,
+            # HISTOGRAM 0.142.0): "command" is the only
+            # event, sampled by _dispatch_tracked while
+            # the threshold is positive; an unknown event
+            # is an empty HISTORY and a GRAPH error, RESET
+            # counts an event once it has ever sampled
+            # (each time it is named) and never clears
+            # the per-command histograms. NOAUTH-gated by
+            # _handle, queued inside MULTI and run here
+            # at EXEC.
             if len(args) == 1 and args[0].upper() == "HELP":
                 help_lines = [
                     "LATENCY <subcommand> [<arg> ...]. "
@@ -3916,16 +4027,26 @@ class FakeCinder(threading.Thread):
                     "how many",
                     "    events were reset.",
                     "HISTOGRAM [<command> ...]",
-                    "    Not supported: cinder keeps no "
-                    "per-command",
-                    "    latency histograms yet.",
+                    "    Return the per-command latency "
+                    "histograms, as",
+                    "    command name / calls / cumulative "
+                    "microsecond",
+                    "    buckets. With no argument, every "
+                    "command with",
+                    "    recorded calls; an unknown "
+                    "command, or one with",
+                    "    none, is left out.",
                     "HELP",
                     "    Return this help.",
                     "Samples are recorded while the CONFIG "
                     "parameter",
                     "latency-monitor-threshold is positive; "
                     "the only",
-                    'event cinder measures is "command".',
+                    'event cinder measures is "command". '
+                    "Histograms",
+                    "are recorded while latency-tracking "
+                    "is yes (the",
+                    "default).",
                 ]
                 return "*%d\r\n" % len(help_lines) + "".join(
                     self._bulk(line) for line in help_lines)
@@ -4005,10 +4126,45 @@ class FakeCinder(threading.Thread):
                         reset += 1
                 return ":%d\r\n" % reset
             if args and args[0].upper() == "HISTOGRAM":
-                return ("-ERR LATENCY HISTOGRAM is not "
-                        "supported: cinder keeps no "
-                        "per-command latency histograms "
-                        "yet\r\n")
+                # The flat Redis map: [name, ["calls", n,
+                # "histogram", [bucket, cumulative, ...]],
+                # ...], empty buckets left out, names
+                # lower-case. No argument: every command
+                # with calls, COMMAND-table order; named:
+                # asked order, each once, unknown / no
+                # calls left out. This call is recorded
+                # after it answers, by _dispatch_tracked.
+                if len(args) == 1:
+                    selected = [
+                        name for name in
+                        self._HISTOGRAM_COMMANDS
+                        if self.latency_histograms.get(
+                            name, [0])[0] > 0]
+                else:
+                    selected = []
+                    for asked in args[1:]:
+                        name = asked.upper()
+                        if name in selected:
+                            continue
+                        if self.latency_histograms.get(
+                                name, [0])[0] > 0:
+                            selected.append(name)
+                out = "*%d\r\n" % (2 * len(selected))
+                for name in selected:
+                    calls, buckets = \
+                        self.latency_histograms[name]
+                    out += self._bulk(name.lower())
+                    out += "*4\r\n" + self._bulk("calls")
+                    out += ":%d\r\n" % calls
+                    out += self._bulk("histogram")
+                    nonempty = sorted(buckets)
+                    out += "*%d\r\n" % (2 * len(nonempty))
+                    cumulative = 0
+                    for bucket in nonempty:
+                        cumulative += buckets[bucket]
+                        out += ":%d\r\n:%d\r\n" % (
+                            bucket, cumulative)
+                return out
             if not args:
                 return ("-ERR wrong number of arguments "
                         "for 'latency' command\r\n")
@@ -8493,7 +8649,8 @@ class McpTests(unittest.TestCase):
                     "kv_slowlog_reset", "kv_slowlog_help",
                     "kv_latency_latest", "kv_latency_history",
                     "kv_latency_graph", "kv_latency_doctor",
-                    "kv_latency_reset", "kv_latency_help",
+                    "kv_latency_reset", "kv_latency_histogram",
+                    "kv_latency_help",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
@@ -27724,7 +27881,7 @@ class McpTests(unittest.TestCase):
         authed = MCPServer(RespClient(
             "127.0.0.1", self.fake.port, password="s3cret"))
         reply = authed.handle_message({
-            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
             "params": {"name": "kv_set",
                        "arguments": {"key": "a", "value": "1"}}})
         self.assertEqual(reply["result"]["content"][0]["text"], "OK")
@@ -29258,13 +29415,16 @@ class McpTests(unittest.TestCase):
              "appendfsync", "requirepass", "masterauth",
              "max-entries", "repl-backlog-size", "threads",
              "slowlog-log-slower-than", "slowlog-max-len",
-             "latency-monitor-threshold"])
+             "latency-monitor-threshold",
+             "latency-tracking"])
         self.assertEqual(everything["databases"], "1")
         self.assertEqual(
             everything["slowlog-log-slower-than"], "10000")
         self.assertEqual(everything["slowlog-max-len"], "128")
         self.assertEqual(
             everything["latency-monitor-threshold"], "0")
+        self.assertEqual(everything["latency-tracking"],
+                         "yes")
         self.assertEqual(everything["appendonly"], "yes")
         self.assertEqual(everything["appendfsync"], "always")
         self.assertEqual(everything["requirepass"], "")
@@ -29989,7 +30149,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             tool("kv_config_get",
                  {"patterns": ["latency*"]}),
-            {"latency-monitor-threshold": "0"})
+            {"latency-monitor-threshold": "0",
+             "latency-tracking": "yes"})
         self.fake.commands.clear()
         self.assertEqual(tool("kv_latency_latest", {}, 2), [])
         self.assertEqual(self.fake.commands, ["LATENCY"])
@@ -30018,8 +30179,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             tool("kv_latency_reset",
                  {"events": ["fork"]}, 9), 0)
-        # HELP lists the family and the honest HISTOGRAM
-        # tail.
+        # HELP lists the whole family, HISTOGRAM
+        # included since cinder 0.142.0.
         help_lines = tool("kv_latency_help", {}, 10)
         self.assertEqual(help_lines[1], "LATEST")
         self.assertIn("HISTORY <event>", help_lines)
@@ -30028,9 +30189,7 @@ class McpTests(unittest.TestCase):
         self.assertIn("RESET [<event> ...]", help_lines)
         self.assertIn("HISTOGRAM [<command> ...]",
                       help_lines)
-        self.assertEqual(
-            help_lines[-1],
-            'event cinder measures is "command".')
+        self.assertEqual(help_lines[-1], "default).")
         # Recording, modeled directly so the counts are
         # exact (the live test proves real sampling): a
         # disabled monitor samples nothing, a command
@@ -30048,7 +30207,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             tool("kv_config_get",
                  {"patterns": ["latency*"]}, 13),
-            {"latency-monitor-threshold": "5"})
+            {"latency-monitor-threshold": "5",
+             "latency-tracking": "yes"})
         self.fake.latency_samples = []
         self.fake.latency_max_ms = 0
         self.fake.latency_seen = False
@@ -30178,7 +30338,8 @@ class McpTests(unittest.TestCase):
                  {"event": "command"}),
                 (4, "kv_latency_doctor", {}),
                 (5, "kv_latency_reset", {}),
-                (6, "kv_latency_help", {})):
+                (6, "kv_latency_histogram", {}),
+                (7, "kv_latency_help", {})):
             reply = self._call("tools/call", msg_id, {
                 "name": name, "arguments": arguments})
             self.assertIn("NOAUTH", reply["error"]["message"],
@@ -30382,7 +30543,180 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             tool("kv_config_get",
                  {"patterns": ["latency*"]}, 3),
-            {"latency-monitor-threshold": "5"})
+            {"latency-monitor-threshold": "5",
+             "latency-tracking": "yes"})
+
+    def test_tools_call_latency_histogram(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Recording modeled directly so buckets are exact
+        # (the live test proves real timing): tracking on
+        # by default, powers-of-two microsecond buckets,
+        # smallest bucket at or above the duration, the
+        # top bucket catching anything slower.
+        self.fake.latency_histograms = {}
+        self.fake._latency_histogram_record(
+            ["SET", "k", "v"], 3)
+        self.fake._latency_histogram_record(
+            ["SET", "k", "v"], 4)
+        self.fake._latency_histogram_record(["GET", "k"], 5)
+        self.fake._latency_histogram_record(
+            ["GET", "k"], (1 << 31))
+        # Unknown names, the per-client family, and a
+        # blocking wait get no histogram; LATENCY and
+        # SLOWLOG themselves do.
+        self.fake._latency_histogram_record(["FOO"], 5)
+        self.fake._latency_histogram_record(
+            ["CLIENT", "LIST"], 5)
+        self.fake._latency_histogram_record(
+            ["BLPOP", "k", "0"], 5)
+        self.fake._latency_histogram_record(
+            ["LATENCY", "LATEST"], 5)
+        self.fake._latency_histogram_record(
+            ["SLOWLOG", "LEN"], 5)
+        # Named: asked order, each once, unknown and
+        # subcommand-split names left out, shaped objects.
+        self.assertEqual(
+            tool("kv_latency_histogram",
+                 {"commands": ["get", "SET", "nosuch",
+                               "GET", "config|get",
+                               "client", "blpop"]}),
+            [{"command": "get", "calls": 2,
+              "histogram": [
+                  {"bucket_us": 8, "cumulative_count": 1},
+                  {"bucket_us": 1 << 30,
+                   "cumulative_count": 2}]},
+             {"command": "set", "calls": 2,
+              "histogram": [
+                  {"bucket_us": 4,
+                   "cumulative_count": 2}]}])
+        self.assertEqual(
+            tool("kv_latency_histogram",
+                 {"commands": ["nosuch"]}, 2), [])
+        # No argument: every command with calls, in
+        # COMMAND-table order (set before get, latency
+        # and slowlog near the end). The histogram calls
+        # above recorded themselves after answering, so
+        # latency now holds those too.
+        everything = tool("kv_latency_histogram", {}, 3)
+        self.assertEqual(
+            [entry["command"] for entry in everything],
+            ["set", "get", "slowlog", "latency"])
+        for entry in everything:
+            self.assertEqual(
+                entry["histogram"][-1]["cumulative_count"],
+                entry["calls"], entry)
+        latency = everything[-1]
+        self.assertGreaterEqual(latency["calls"], 3)
+        # RESET does not clear histograms.
+        tool("kv_latency_reset", {}, 4)
+        self.assertEqual(
+            tool("kv_latency_histogram",
+                 {"commands": ["set"]}, 5)[0]["calls"], 2)
+        # Tracking off freezes the counts where they are;
+        # the counts already gathered stay, and cinder's
+        # refusal for a bad value stays cinder's.
+        self.assertEqual(
+            tool("kv_config_set",
+                 {"parameters": {
+                     "latency-tracking": "NO"}}, 6), "OK")
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["latency-tracking"]}, 7),
+            {"latency-tracking": "no"})
+        self.fake._latency_histogram_record(
+            ["SET", "k", "v"], 3)
+        tool("kv_set", {"key": "k", "value": "v"}, 8)
+        self.assertEqual(
+            tool("kv_latency_histogram",
+                 {"commands": ["set"]}, 9)[0]["calls"], 2)
+        reply = self._call("tools/call", 10, {
+            "name": "kv_config_set",
+            "arguments": {"parameters": {
+                "latency-tracking": "maybe"}}})
+        self.assertIn("want yes or no",
+                      reply["error"]["message"])
+        self.assertEqual(
+            tool("kv_config_set",
+                 {"parameters": {
+                     "latency-tracking": "yes"}}, 11),
+            "OK")
+        tool("kv_set", {"key": "k", "value": "v"}, 12)
+        self.assertEqual(
+            tool("kv_latency_histogram",
+                 {"commands": ["set"]}, 13)[0]["calls"], 3)
+        # Plain and atomic batches shape it the same.
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_latency_histogram",
+             "commands": ["set"]}]}, 14)
+        self.assertEqual(plain["ok"], 1)
+        self.assertEqual(
+            plain["results"][0]["result"][0]["calls"], 3)
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_set", "key": "a", "value": "1"},
+            {"op": "kv_latency_histogram",
+             "commands": ["set"]}]}, 15)
+        self.assertEqual(atomic["ok"], 2)
+        # The queued SET landed at EXEC before the
+        # histogram read it.
+        self.assertEqual(
+            atomic["results"][1]["result"][0]["calls"], 4)
+        # Bad commands fail as invalid params, send nothing.
+        self.fake.commands.clear()
+        for msg_id, arguments in (
+                (16, {"commands": []}),
+                (17, {"commands": "set"}),
+                (18, {"commands": [""]}),
+                (19, {"commands": [1]}),
+                (20, {"commands": ["x"] * 1001})):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_latency_histogram",
+                "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             arguments)
+        self.assertEqual(self.fake.commands, [])
+
+    def test_prompts_get_write_safety_latency_histogram(self):
+        # kv_latency_histogram is a read; latency-tracking
+        # in a kv_config_set is caution turning off, safe
+        # turning on / no-op, risky for a refused value.
+        plan = [
+            {"op": "kv_latency_histogram"},
+            {"op": "kv_config_set",
+             "parameters": {"latency-tracking": "no"}},
+            {"op": "kv_config_set",
+             "parameters": {"latency-tracking": "yes"}},
+            {"op": "kv_config_set",
+             "parameters": {"latency-tracking": "maybe"}},
+        ]
+        text = self._call("prompts/get", 1, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("op 0: kv_latency_histogram is a "
+                      "read, not a write", text)
+        self.assertIn("op 1: kv_config_set — "
+                      "latency-tracking yes -> no stops",
+                      text)
+        self.assertIn("op 2: kv_config_set — "
+                      "latency-tracking already yes, no-op",
+                      text)
+        self.assertIn("op 3: kv_config_set — "
+                      "latency-tracking 'maybe' is refused",
+                      text)
+        self.assertIn("Risky (1)", text)
+        self.assertIn("Caution (1)", text)
+        self.assertIn("Safe (1)", text)
+        # The audit changed nothing.
+        self.assertTrue(self.fake.config_latency_tracking)
 
     def test_tools_call_sort(self):
         def tool(name, arguments, msg_id=1):
@@ -50755,7 +51089,8 @@ class LiveCinderConfigTests(unittest.TestCase):
              "appendfsync", "requirepass", "masterauth",
              "max-entries", "repl-backlog-size", "threads",
              "slowlog-log-slower-than", "slowlog-max-len",
-             "latency-monitor-threshold"])
+             "latency-monitor-threshold",
+             "latency-tracking"])
         self.assertEqual(everything["port"], str(self.PORT))
         self.assertEqual(everything["databases"], "1")
         self.assertEqual(everything["appendonly"], "yes")
@@ -51222,8 +51557,10 @@ class LiveCinderLatencyTests(unittest.TestCase):
     CONFIG parameter moving at runtime (disable stops
     sampling, cinder's refusal errors), atomic
     composition with the no-samples GRAPH error recorded
-    in place, the raw honest errors (HISTOGRAM included),
-    and the NOAUTH gate. Runs on scratch ports 7818
+    in place, per-command HISTOGRAM buckets recorded by
+    default and frozen by latency-tracking no (RESET
+    never clearing them), the raw honest errors, and
+    the NOAUTH gate. Runs on scratch ports 7818
     (nopass) and 7819 (protected) with throwaway data
     dirs under ~/tmp.
     """
@@ -51316,7 +51653,8 @@ class LiveCinderLatencyTests(unittest.TestCase):
             self.assertEqual(
                 self._tool(self.server, "kv_config_get",
                            {"patterns": ["latency*"]}),
-                {"latency-monitor-threshold": "0"})
+                {"latency-monitor-threshold": "0",
+                 "latency-tracking": "yes"})
             self.assertEqual(
                 self._tool(self.server, "kv_latency_latest",
                            {}, 2), [])
@@ -51438,11 +51776,73 @@ class LiveCinderLatencyTests(unittest.TestCase):
                     "want a non-negative integer number "
                     "of milliseconds",
                     reply["error"]["message"], value)
+            # HISTOGRAM, live: recording was on by
+            # default through everything above; one SET
+            # and GET now, then buckets cumulative up to
+            # calls, asked order and dedupe holding,
+            # unknown names left out.
+            self._tool(self.server, "kv_set",
+                       {"key": "histkey", "value": "v"}, 110)
+            self.assertEqual(
+                self._tool(self.server, "kv_get",
+                           {"key": "histkey"}, 110), "v")
+            hist = self._tool(
+                self.server, "kv_latency_histogram",
+                {"commands": ["get", "SET", "nosuch",
+                              "GET", "config|get"]}, 111)
+            self.assertEqual(
+                [entry["command"] for entry in hist],
+                ["get", "set"])
+            for entry in hist:
+                self.assertGreaterEqual(entry["calls"], 1)
+                self.assertEqual(
+                    entry["histogram"][-1]
+                    ["cumulative_count"], entry["calls"])
+                for bucket in entry["histogram"]:
+                    self.assertEqual(
+                        bucket["bucket_us"]
+                        & (bucket["bucket_us"] - 1), 0)
+            set_calls = hist[1]["calls"]
+            # RESET never clears histograms; tracking no
+            # freezes them; a bad value is cinder's error.
+            self._tool(self.server, "kv_latency_reset",
+                       {}, 112)
+            self.assertEqual(
+                self._tool(
+                    self.server, "kv_latency_histogram",
+                    {"commands": ["set"]}, 113)[0]["calls"],
+                set_calls)
+            self._tool(self.server, "kv_config_set",
+                       {"parameters": {
+                           "latency-tracking": "no"}}, 114)
+            self._tool(self.server, "kv_set",
+                       {"key": "frozen", "value": "1"}, 115)
+            self.assertEqual(
+                self._tool(
+                    self.server, "kv_latency_histogram",
+                    {"commands": ["set"]}, 116)[0]["calls"],
+                set_calls)
+            reply = self._call(
+                self.server, "kv_config_set",
+                {"parameters": {
+                    "latency-tracking": "maybe"}}, 117)
+            self.assertIn("want yes or no",
+                          reply["error"]["message"])
+            self._tool(self.server, "kv_config_set",
+                       {"parameters": {
+                           "latency-tracking": "yes"}}, 118)
+            self._tool(self.server, "kv_set",
+                       {"key": "frozen", "value": "2"}, 119)
+            self.assertEqual(
+                self._tool(
+                    self.server, "kv_latency_histogram",
+                    {"commands": ["set"]}, 120)[0]["calls"],
+                set_calls + 1)
+            self._tool(self.server, "kv_del",
+                       {"key": "frozen"}, 121)
             raw = _RawResp(self.PORT)
             try:
                 for args, fragment in (
-                        (("LATENCY", "HISTOGRAM"),
-                         "not supported"),
                         (("LATENCY", "BOGUS"),
                          "Unknown subcommand"),
                         (("LATENCY",),
@@ -51461,7 +51861,9 @@ class LiveCinderLatencyTests(unittest.TestCase):
                 self._tool(self.server, "kv_config_set",
                            {"parameters": {
                                "latency-monitor-threshold":
-                                   0}}, 199)
+                                   0,
+                               "latency-tracking": "yes"}},
+                           199)
                 self._tool(self.server, "kv_del",
                            {"key": "latkey"}, 200)
                 self._tool(self.server, "kv_latency_reset",
@@ -51478,7 +51880,8 @@ class LiveCinderLatencyTests(unittest.TestCase):
                  {"event": "command"}),
                 (4, "kv_latency_doctor", {}),
                 (5, "kv_latency_reset", {}),
-                (6, "kv_latency_help", {})):
+                (6, "kv_latency_histogram", {}),
+                (7, "kv_latency_help", {})):
             reply = self._call(
                 self.protected_server, name, arguments,
                 msg_id)
@@ -51487,10 +51890,10 @@ class LiveCinderLatencyTests(unittest.TestCase):
                           (name, arguments))
         self.assertEqual(
             self._tool(self.authed, "kv_latency_latest", {},
-                       7), [])
+                       8), [])
         self.assertIn(
             "LATEST",
-            self._tool(self.authed, "kv_latency_help", {}, 8))
+            self._tool(self.authed, "kv_latency_help", {}, 9))
 
 
 if __name__ == "__main__":

@@ -206,6 +206,7 @@ WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
                          "kv_latency_history",
                          "kv_latency_graph",
                          "kv_latency_doctor",
+                         "kv_latency_histogram",
                          "kv_latency_help",
                          "kv_sort_ro", "kv_dump",
                          "kv_ttl", "kv_pttl",
@@ -6027,14 +6028,15 @@ def _audit_client_unblock(client, op):
            else "as its own timeout would"))
 
 
-# The parameters cinder 0.141.0 knows, split by whether
+# The parameters cinder 0.142.0 knows, split by whether
 # CONFIG SET can move them at runtime. The audit judges a
 # kv_config_set against these and the live values, mirroring
 # cinder's own validation, without ever sending the SET.
 _CONFIG_SETTABLE = ("appendfsync", "requirepass", "masterauth",
                     "max-entries", "slowlog-log-slower-than",
                     "slowlog-max-len",
-                    "latency-monitor-threshold")
+                    "latency-monitor-threshold",
+                    "latency-tracking")
 _CONFIG_FIXED = ("port", "dir", "databases", "appendonly",
                  "repl-backlog-size", "threads")
 
@@ -6076,7 +6078,12 @@ def _audit_config_set(client, op):
     sampled — is caution: the samples hold no arguments,
     so unlike the slow log the loss is observability only.
     Enabling it or lowering the threshold samples more and
-    is safe. The probe is a snapshot: the
+    is safe. Turning latency-tracking off is caution the
+    same way: per-command histograms stop recording (the
+    counts already gathered stay, and kv_latency_reset
+    never clears them); turning it on or a no-op is safe,
+    and a value other than yes/no is risky would-fail.
+    The probe is a snapshot: the
     configuration and the key count can move between the
     audit and the run."""
     try:
@@ -6326,6 +6333,35 @@ def _audit_config_set(client, op):
                     "%d and %d ms stop being sampled"
                     % (held, wanted, held, wanted))
             continue
+        if name == "latency-tracking":
+            wanted = value.lower()
+            held = now.lower() if now.lower() in ("yes", "no") \
+                else "yes"
+            if wanted not in ("yes", "no"):
+                verdict = "risky"
+                would_fail = True
+                fragments.append(
+                    "latency-tracking %r is refused: want "
+                    "yes or no" % value)
+            elif wanted == held:
+                fragments.append(
+                    "latency-tracking already %s, no-op"
+                    % held)
+            elif wanted == "no":
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "latency-tracking yes -> no stops "
+                    "per-command latency histograms "
+                    "recording: kv_latency_histogram "
+                    "counts freeze where they are (the "
+                    "counts already gathered stay)")
+            else:
+                fragments.append(
+                    "latency-tracking no -> yes resumes "
+                    "per-command latency histogram "
+                    "recording")
+            continue
         # requirepass / masterauth: judge the move, never
         # print either value.
         if value == now:
@@ -6451,7 +6487,8 @@ def _audit_latency_reset(client, op):
         "kv_latency_reset — drops the %d latency "
         "sample%s held now for %s for good (nothing is "
         "persisted); no key changes and the "
-        "latency-monitor-threshold is untouched"
+        "latency-monitor-threshold and the "
+        "kv_latency_histogram counts are untouched"
         % (samples, "" if samples == 1 else "s", names))
     if unknown:
         line += ("; %s count%s for nothing"

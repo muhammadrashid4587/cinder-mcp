@@ -378,7 +378,7 @@ TOOLS = [
     },
     {
         "name": "kv_config_get",
-        "description": "Read cinder's server parameters: CONFIG GET pattern [pattern ...] (cinder 0.139.0). Takes an optional `patterns` list of glob patterns (`*` and `?` only, case-insensitive; at most 1000), defaulting to `[\"*\"]` for every parameter, and answers an object of name to value for the parameters cinder actually has: `port`, `dir`, `databases` (always \"1\"), `appendonly` (always \"yes\"), `appendfsync`, `requirepass`, `masterauth`, `max-entries` (cinder's key-count limit, not Redis's byte-denominated `maxmemory`, which cinder does not have and never lists), `repl-backlog-size`, `threads`, and (cinder 0.140.0) `slowlog-log-slower-than` / `slowlog-max-len`, the kv_slowlog_* threshold and capacity, and (cinder 0.141.0) `latency-monitor-threshold`, the kv_latency_* sampling threshold in milliseconds (0 = disabled). Each parameter appears once however the patterns overlap, an unmatched pattern contributes nothing (so no match answers an empty object), and a parameter cinder does not implement is absent rather than reported with an invented value. Honest warning: like Redis, cinder answers `requirepass` and `masterauth` in plain text, so a `*` read returns the configured passwords — narrow the patterns when that matters. Values are strings, as cinder sends them. A read: it changes nothing, and answers during a kv_client_pause WRITE pause. A `patterns` that is not a non-empty list of at most 1000 strings fails as invalid params and sends nothing. Batchable, plain and atomic",
+        "description": "Read cinder's server parameters: CONFIG GET pattern [pattern ...] (cinder 0.139.0). Takes an optional `patterns` list of glob patterns (`*` and `?` only, case-insensitive; at most 1000), defaulting to `[\"*\"]` for every parameter, and answers an object of name to value for the parameters cinder actually has: `port`, `dir`, `databases` (always \"1\"), `appendonly` (always \"yes\"), `appendfsync`, `requirepass`, `masterauth`, `max-entries` (cinder's key-count limit, not Redis's byte-denominated `maxmemory`, which cinder does not have and never lists), `repl-backlog-size`, `threads`, and (cinder 0.140.0) `slowlog-log-slower-than` / `slowlog-max-len`, the kv_slowlog_* threshold and capacity, and (cinder 0.141.0) `latency-monitor-threshold`, the kv_latency_* sampling threshold in milliseconds (0 = disabled), and (cinder 0.142.0) `latency-tracking` (`\"yes\"` by default; while yes, every dispatched command feeds kv_latency_histogram). Each parameter appears once however the patterns overlap, an unmatched pattern contributes nothing (so no match answers an empty object), and a parameter cinder does not implement is absent rather than reported with an invented value. Honest warning: like Redis, cinder answers `requirepass` and `masterauth` in plain text, so a `*` read returns the configured passwords — narrow the patterns when that matters. Values are strings, as cinder sends them. A read: it changes nothing, and answers during a kv_client_pause WRITE pause. A `patterns` that is not a non-empty list of at most 1000 strings fails as invalid params and sends nothing. Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -389,7 +389,7 @@ TOOLS = [
     },
     {
         "name": "kv_config_set",
-        "description": "Set cinder's server parameters at runtime: CONFIG SET parameter value [parameter value ...] (cinder 0.139.0). Takes a required `parameters` object of parameter names to values (strings, or integers for the numeric ones; at most 100 pairs, at least one) and answers OK. Only seven parameters are settable at runtime: `appendfsync` (`\"always\"` or `\"everysec\"`, any case; `\"no\"` is refused — cinder will not stop fsyncing the AOF), `requirepass` and `masterauth` (an empty string clears; a new `requirepass` gates new connections and kv_reset at once while already-authenticated connections stay authenticated, so setting one this bridge's CINDER_PASSWORD does not match locks later tool calls out with NOAUTH, and clearing one removes the password gate entirely), `max-entries` (a non-negative integer, 0 = unlimited; a lowered limit evicts from the next write on), and (cinder 0.140.0) `slowlog-log-slower-than` (integer microseconds, 0 = log everything, negative = disabled) and `slowlog-max-len` (non-negative, 0 = record nothing; lowering it drops the oldest slow log entries at once), and (cinder 0.141.0) `latency-monitor-threshold` (a non-negative integer number of milliseconds, 0 = disabled; while positive, commands taking at least that long are sampled for kv_latency_latest). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer cinder's error naming the startup flag; an unknown parameter (Redis's `maxmemory` included) is cinder's Unknown option error. Every pair is validated before any is applied, so one bad pair changes nothing. Per-node admin state: never AOF-logged or replicated, and it does not persist across a restart; held during a kv_client_pause WRITE pause like other writes. Parameter names and values are cinder's to judge — only a malformed `parameters` object fails as invalid params before anything is sent, and its values are never echoed in an error. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC)",
+        "description": "Set cinder's server parameters at runtime: CONFIG SET parameter value [parameter value ...] (cinder 0.139.0). Takes a required `parameters` object of parameter names to values (strings, or integers for the numeric ones; at most 100 pairs, at least one) and answers OK. Only eight parameters are settable at runtime: `appendfsync` (`\"always\"` or `\"everysec\"`, any case; `\"no\"` is refused — cinder will not stop fsyncing the AOF), `requirepass` and `masterauth` (an empty string clears; a new `requirepass` gates new connections and kv_reset at once while already-authenticated connections stay authenticated, so setting one this bridge's CINDER_PASSWORD does not match locks later tool calls out with NOAUTH, and clearing one removes the password gate entirely), `max-entries` (a non-negative integer, 0 = unlimited; a lowered limit evicts from the next write on), and (cinder 0.140.0) `slowlog-log-slower-than` (integer microseconds, 0 = log everything, negative = disabled) and `slowlog-max-len` (non-negative, 0 = record nothing; lowering it drops the oldest slow log entries at once), and (cinder 0.141.0) `latency-monitor-threshold` (a non-negative integer number of milliseconds, 0 = disabled; while positive, commands taking at least that long are sampled for kv_latency_latest), and (cinder 0.142.0) `latency-tracking` (`\"yes\"` or `\"no\"`, any case, default `\"yes\"`; `\"no\"` stops kv_latency_histogram recording, the counts already gathered stay). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer cinder's error naming the startup flag; an unknown parameter (Redis's `maxmemory` included) is cinder's Unknown option error. Every pair is validated before any is applied, so one bad pair changes nothing. Per-node admin state: never AOF-logged or replicated, and it does not persist across a restart; held during a kv_client_pause WRITE pause like other writes. Parameter names and values are cinder's to judge — only a malformed `parameters` object fails as invalid params before anything is sent, and its values are never echoed in an error. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC)",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -480,7 +480,7 @@ TOOLS = [
     },
     {
         "name": "kv_latency_reset",
-        "description": "Drop latency samples: LATENCY RESET [event ...] (cinder 0.141.0). Takes an optional `events` list (non-empty when given, at most 1000 non-empty strings, case-insensitive; omit it to reset every event) and answers how many events were reset. An event counts once it has ever recorded a sample and keeps counting on later resets, as in Redis, while an unknown event counts for nothing; a name listed twice counts twice, though its samples drop once. The samples and the since-reset maximum are gone for good (nothing is persisted), but the event stays known, and the `latency-monitor-threshold` kv_config_set controls is untouched. Per-node admin state: never AOF-logged or replicated. Held during a kv_client_pause WRITE pause like other writes. An `events` that is not a non-empty list of at most 1000 non-empty strings fails as invalid params and sends nothing. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC)",
+        "description": "Drop latency samples: LATENCY RESET [event ...] (cinder 0.141.0). Takes an optional `events` list (non-empty when given, at most 1000 non-empty strings, case-insensitive; omit it to reset every event) and answers how many events were reset. An event counts once it has ever recorded a sample and keeps counting on later resets, as in Redis, while an unknown event counts for nothing; a name listed twice counts twice, though its samples drop once. The samples and the since-reset maximum are gone for good (nothing is persisted), but the event stays known, and the `latency-monitor-threshold` kv_config_set controls is untouched; kv_latency_histogram counts are not cleared either, as in Redis. Per-node admin state: never AOF-logged or replicated. Held during a kv_client_pause WRITE pause like other writes. An `events` that is not a non-empty list of at most 1000 non-empty strings fails as invalid params and sends nothing. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC)",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -492,8 +492,21 @@ TOOLS = [
         },
     },
     {
+        "name": "kv_latency_histogram",
+        "description": "Per-command latency histograms: LATENCY HISTOGRAM [command ...] (cinder 0.142.0). Takes an optional `commands` list (non-empty when given, at most 1000 non-empty strings, case-insensitive; omit it for every command with recorded calls, in cinder's COMMAND-table order) and answers a list of objects with `command` (lower-case, top-level name only — cinder does not split subcommands the way Redis splits `config|get`, so CONFIG is one histogram and `config|get` matches nothing), `calls`, and `histogram`: a list of `bucket_us` / `cumulative_count` objects, empty buckets left out. Buckets are powers of two microseconds (1, 2, 4, ... 2^30); a call lands in the smallest bucket at or above its execution duration (dispatch only, as for kv_slowlog_get: no network or reply time, a queued command timed when EXEC runs it, a replicated command counted on the replica, AOF replay never), the top bucket also catching anything slower, so the cumulative counts always end at `calls`. Recording is on by default: while kv_config_set's `latency-tracking` is `yes` every dispatched command adds to its histogram, success or error alike, LATENCY and SLOWLOG themselves included (this very call shows up from the next histogram on), whether or not it crossed the `latency-monitor-threshold`; turning tracking `no` stops recording and the counts already gathered stay, and kv_latency_reset does not clear them — they live for the life of the process, per node, never AOF-logged or replicated. Commands handled outside dispatch (the per-client family CLIENT/AUTH/HELLO, transaction control, a blocking command's wait — though a blocking command queued in MULTI records its single try at EXEC) and unknown command names get no histogram. Named commands answer in the order asked, each once however often named; an unknown name or one with no calls is left out, so asking only for those answers []. A read: it changes nothing and answers during a kv_client_pause WRITE pause. A `commands` that is not a non-empty list of at most 1000 non-empty strings fails as invalid params and sends nothing. Batchable, plain and atomic",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
         "name": "kv_latency_help",
-        "description": "The LATENCY subcommands cinder implements: LATENCY HELP (cinder 0.141.0). Takes no arguments and returns cinder's help as a list of lines. LATEST is kv_latency_latest, HISTORY is kv_latency_history, GRAPH is kv_latency_graph, DOCTOR is kv_latency_doctor and RESET is kv_latency_reset; HISTOGRAM stays unexposed, cinder answering it with the honest not-supported error (it keeps no per-command latency histogram buckets yet), and the sampling threshold is kv_config_set's `latency-monitor-threshold` parameter. Batchable, plain and atomic",
+        "description": "The LATENCY subcommands cinder implements: LATENCY HELP (cinder 0.141.0). Takes no arguments and returns cinder's help as a list of lines. LATEST is kv_latency_latest, HISTORY is kv_latency_history, GRAPH is kv_latency_graph, DOCTOR is kv_latency_doctor and RESET is kv_latency_reset and (cinder 0.142.0) HISTOGRAM is kv_latency_histogram — the family is complete, with no not-implemented tail; the sampling threshold is kv_config_set's `latency-monitor-threshold` parameter and histogram recording its `latency-tracking` parameter. Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -2675,7 +2688,7 @@ TOOLS = [
     },
     {
         "name": "kv_batch",
-        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_kill, kv_client_pause, kv_client_unpause, kv_client_tracking, kv_client_trackinginfo, kv_client_getredir, kv_client_caching, kv_client_no_evict, kv_client_no_touch, kv_client_reply, kv_client_unblock, kv_client_help, kv_memory_usage, kv_memory_help, kv_config_get, kv_config_set, kv_config_help, kv_slowlog_get, kv_slowlog_len, kv_slowlog_reset, kv_slowlog_help, kv_latency_latest, kv_latency_history, kv_latency_graph, kv_latency_doctor, kv_latency_reset, kv_latency_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
+        "description": "Run several kv operations in one call, in order, and get one summary back. Each op is an object with an \"op\" naming one of kv_get, kv_set, kv_del, kv_keys, kv_dbsize, kv_lastsave, kv_bgsave, kv_flushdb, kv_flushall, kv_randomkey, kv_select, kv_reset, kv_auth, kv_hello, kv_client_id, kv_client_info, kv_client_list, kv_client_setname, kv_client_getname, kv_client_setinfo, kv_client_kill, kv_client_pause, kv_client_unpause, kv_client_tracking, kv_client_trackinginfo, kv_client_getredir, kv_client_caching, kv_client_no_evict, kv_client_no_touch, kv_client_reply, kv_client_unblock, kv_client_help, kv_memory_usage, kv_memory_help, kv_config_get, kv_config_set, kv_config_help, kv_slowlog_get, kv_slowlog_len, kv_slowlog_reset, kv_slowlog_help, kv_latency_latest, kv_latency_history, kv_latency_graph, kv_latency_doctor, kv_latency_reset, kv_latency_histogram, kv_latency_help, kv_sort, kv_sort_ro, kv_dump, kv_restore, kv_migrate, kv_incr, kv_ttl, kv_pttl, kv_exists, kv_type, kv_expire, kv_pexpire, kv_expireat, kv_pexpireat, kv_persist, kv_mget, kv_mset, kv_getdel, kv_setnx, kv_setex, kv_getset, kv_append, kv_strlen, kv_decr, kv_decrby, kv_getex, kv_getrange, kv_setrange, kv_setbit, kv_getbit, kv_bitcount, kv_bitop, kv_bitfield, kv_hset, kv_hmset, kv_hget, kv_hgetall, kv_hdel, kv_hexists, kv_hlen, kv_hstrlen, kv_hrandfield, kv_hmget, kv_hsetnx, kv_hincrby, kv_hscan, kv_hkeys, kv_hvals, kv_hincrbyfloat, kv_hexpire, kv_hpexpire, kv_hexpireat, kv_hpexpireat, kv_httl, kv_hpttl, kv_hpersist, kv_xadd, kv_xrange, kv_xrevrange, kv_xlen, kv_xread, kv_xreadgroup, kv_xpending, kv_xgroup_create, kv_xack, kv_xclaim, kv_xdel, kv_xautoclaim, kv_xgroup_setid, kv_xgroup_destroy, kv_xgroup_delconsumer, kv_xgroup_createconsumer, kv_xinfo_stream, kv_xinfo_groups, kv_xinfo_consumers, kv_xtrim, kv_zadd, kv_zrange, kv_zrevrange, kv_zrangebyscore, kv_zrevrangebyscore, kv_zrangebylex, kv_zrevrangebylex, kv_zlexcount, kv_zcount, kv_zcard, kv_zscore, kv_zmscore, kv_zrank, kv_zrevrank, kv_zrem, kv_zremrangebyscore, kv_zremrangebyrank, kv_zremrangebylex, kv_zincrby, kv_zpopmin, kv_zpopmax, kv_zmpop, kv_bzmpop, kv_bzpopmin, kv_bzpopmax, kv_zrandmember, kv_zscan, kv_zunion, kv_zinter, kv_zintercard, kv_zdiff, kv_zunionstore, kv_zinterstore, kv_zdiffstore, kv_pfadd, kv_pfcount, kv_pfmerge, kv_geoadd, kv_geodist, kv_geopos, kv_geohash, kv_geosearch, kv_geosearchstore, kv_georadius, kv_georadiusbymember, kv_georadius_ro, kv_georadiusbymember_ro, kv_lpush, kv_rpush, kv_lrange, kv_llen, kv_lpop, kv_rpop, kv_lmpop, kv_blmpop, kv_blpop, kv_brpop, kv_lindex, kv_lset, kv_linsert, kv_lpushx, kv_rpushx, kv_ltrim, kv_lpos, kv_lrem, kv_lmove, kv_blmove, kv_rpoplpush, kv_brpoplpush, kv_rename, kv_renamenx, kv_copy, kv_unlink, kv_sadd, kv_smembers, kv_sscan, kv_scard, kv_srem, kv_sismember, kv_object, kv_smismember, kv_srandmember, kv_spop, kv_sdiff, kv_sdiffstore, kv_sinter, kv_sinterstore, kv_sintercard, kv_sunion, kv_sunionstore or kv_smove plus that tool's arguments. Ops run sequentially and the batch keeps going past a failed op; each op's result or error is reported. At most 100 ops per call. Pass atomic=true to run the ops as one MULTI/EXEC transaction instead: they execute together with no other client interleaved, and an op that fails at EXEC time is recorded in place while the rest still run. An atomic batch only takes the single-command ops (kv_keys_scan cannot run inside a transaction, and neither can kv_reset: RESET inside MULTI discards the transaction instead of queueing); an op that cannot be queued fails the whole call before anything runs, so check the ops first. A kv_xread or kv_xreadgroup with block cannot run in an atomic batch: cinder refuses to queue a BLOCK inside MULTI/EXEC, so the whole call fails; a plain kv_xread or kv_xreadgroup queues and runs at EXEC. A kv_blmpop, kv_bzmpop, kv_blpop, kv_brpop, kv_bzpopmin, kv_bzpopmax, kv_blmove or kv_brpoplpush in an atomic batch tries once at EXEC instead of blocking, answering null when every key is missing (for kv_blmove and kv_brpoplpush, when the source is missing); in a plain batch it blocks for up to its timeout like any other op. Pass watch=[...] with atomic=true to watch keys first (optimistic locking, cinder's WATCH): the transaction runs only if none of the watched keys changed since the watch was set — a watched key created, modified, deleted, expired, or created and deleted again aborts the whole batch, which answers with aborted=true and every op recorded as failed without running, so the caller can retry; cinder remembers the last deleted keys, so a create-plus-delete round trip still aborts. A write that changes nothing does not abort it — adding a member that is already in a set, or setting a hash field to the value it already holds — but setting a string to the value it already holds does count as a change, as does INCRBY 0 or appending an empty string. watch needs atomic=true and at most 1000 keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2815,7 +2828,8 @@ BATCHABLE_TOOLS = {
     "kv_slowlog_help",
     "kv_latency_latest", "kv_latency_history",
     "kv_latency_graph", "kv_latency_doctor",
-    "kv_latency_reset", "kv_latency_help",
+    "kv_latency_reset", "kv_latency_histogram",
+    "kv_latency_help",
     "kv_sort", "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
@@ -2967,7 +2981,8 @@ ATOMIC_BATCHABLE_TOOLS = {
     "kv_slowlog_help",
     "kv_latency_latest", "kv_latency_history",
     "kv_latency_graph", "kv_latency_doctor",
-    "kv_latency_reset", "kv_latency_help", "kv_sort",
+    "kv_latency_reset", "kv_latency_histogram",
+    "kv_latency_help", "kv_sort",
     "kv_sort_ro",
     "kv_dump", "kv_restore", "kv_migrate",
     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type", "kv_expire", "kv_pexpire",
@@ -3149,6 +3164,13 @@ def _call_batch_atomic(client, ops, watch=None):
             # shape them into objects like the standalone
             # tool does.
             value = _latency_history_result(reply or [])
+        elif op_name == "kv_latency_histogram":
+            # LATENCY HISTOGRAM came back as the flat
+            # [name, ["calls", n, "histogram", [bucket,
+            # cumulative, ...]], ...] map inside the
+            # transaction; shape it into objects like the
+            # standalone tool does.
+            value = _latency_histogram_result(reply or [])
         elif op_name == "kv_hgetall":
             # HGETALL came back as a flat [field, value, ...] list
             # inside the transaction; shape it into a dict like the
@@ -4072,11 +4094,18 @@ def _op_argv(name, args):
         # answers.
         return ["LATENCY", "RESET"] + \
             _latency_reset_args(args)
+    if name == "kv_latency_histogram":
+        # LATENCY HISTOGRAM [command ...] — one native
+        # command (cinder 0.142.0). Validated by
+        # _latency_histogram_args; no commands asks for
+        # every command with recorded calls, unknown
+        # names are left out of cinder's answer.
+        return ["LATENCY", "HISTOGRAM"] + \
+            _latency_histogram_args(args)
     if name == "kv_latency_help":
         # LATENCY HELP — one native command (cinder
-        # 0.141.0), no arguments; HISTOGRAM stays
-        # unexposed: cinder answers it with the honest
-        # not-supported error.
+        # 0.141.0), no arguments; the family is
+        # complete since HISTOGRAM landed in 0.142.0.
         return ["LATENCY", "HELP"]
     if name in ("kv_sort", "kv_sort_ro"):
         # SORT key [BY pattern] [LIMIT offset count]
@@ -9584,6 +9613,65 @@ def _latency_history_result(reply):
     ]
 
 
+# At most this many command names one
+# kv_latency_histogram call names: cinder answers each
+# known command once, so the cap only refuses a plan
+# that cannot mean anything more.
+MAX_LATENCY_HISTOGRAM_COMMANDS = 1000
+
+
+def _latency_histogram_args(args):
+    """Validate a kv_latency_histogram call: the command
+    names, [] for every command with recorded calls. A
+    commands list, when given, must be non-empty (an
+    empty list would be ambiguous with asking for all),
+    at most MAX_LATENCY_HISTOGRAM_COMMANDS long, and
+    hold only non-empty strings; anything else fails as
+    invalid params and sends nothing. Unknown and
+    repeated names pass through: cinder leaves an
+    unknown name out and answers a repeated one once."""
+    commands = args.get("commands")
+    if commands is None:
+        return []
+    if not isinstance(commands, list) or not commands or \
+            len(commands) > MAX_LATENCY_HISTOGRAM_COMMANDS or \
+            any(not isinstance(command, str) or not command
+                for command in commands):
+        raise ValueError(
+            "kv_latency_histogram commands must be a "
+            "non-empty list of at most %d non-empty "
+            "strings (omit it for every command)"
+            % MAX_LATENCY_HISTOGRAM_COMMANDS)
+    return list(commands)
+
+
+def _latency_histogram_result(reply):
+    """Shape a LATENCY HISTOGRAM reply — the flat
+    [name, ["calls", n, "histogram", [bucket-us,
+    cumulative-count, ...]], ...] map RESP2 carries —
+    into a list of objects, in cinder's answer order
+    (COMMAND-table order unasked, asked order named),
+    each histogram a list of bucket objects, empty
+    buckets already left out by cinder."""
+    flat = list(reply or [])
+    shaped = []
+    for i in range(0, len(flat) - 1, 2):
+        entry = flat[i + 1] or []
+        buckets = []
+        # entry is ["calls", n, "histogram", [flat pairs]]
+        pairs = entry[3] if len(entry) > 3 else []
+        pairs = list(pairs or [])
+        for j in range(0, len(pairs) - 1, 2):
+            buckets.append(
+                {"bucket_us": pairs[j],
+                 "cumulative_count": pairs[j + 1]})
+        shaped.append(
+            {"command": flat[i],
+             "calls": entry[1] if len(entry) > 1 else 0,
+             "histogram": buckets})
+    return shaped
+
+
 def _dump_args(args):
     """Validate a kv_dump call: the key, which must be a string.
     A bad value fails the call instead of sending a half-formed
@@ -10390,6 +10478,9 @@ def _call_single(client, name, args):
             client.command(*_op_argv(name, args)))
     if name == "kv_latency_history":
         return _latency_history_result(
+            client.command(*_op_argv(name, args)))
+    if name == "kv_latency_histogram":
+        return _latency_histogram_result(
             client.command(*_op_argv(name, args)))
     if name in ("kv_sort", "kv_sort_ro"):
         return _call_sort(client, args, name)
