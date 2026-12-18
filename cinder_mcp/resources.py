@@ -50,6 +50,7 @@ RESOURCES = [
         "name": "Server info",
         "description": (
             "Cinder server info: version, uptime, commands processed, "
+            "connections received and network byte counters, "
             "key count, keyspace hit/miss and expired/evicted "
             "counters, and AOF fsync policy. Appends this server's "
             "per-tool latency metrics for the current session. Pass "

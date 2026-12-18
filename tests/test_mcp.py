@@ -442,6 +442,19 @@ class FakeCinder(threading.Thread):
         self.stats_keyspace_misses = 0
         self.stats_expired_keys = 0
         self.stats_evicted_keys = 0
+        # INFO connection/network counters (cinder 0.145.0):
+        # connections count at accept(), input bytes as the
+        # RESP reader consumes them, output bytes as replies
+        # are actually written (a suppressed CLIENT REPLY
+        # reply is never written and counts nothing, and
+        # MIGRATE's outbound socket is not a client and
+        # counts for neither, as in cinder). RESETSTAT
+        # zeroes all three with the rest: its own request
+        # bytes are counted away, its +OK is the first
+        # output after it.
+        self.stats_connections_received = 0
+        self.stats_net_input_bytes = 0
+        self.stats_net_output_bytes = 0
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -479,6 +492,7 @@ class FakeCinder(threading.Thread):
                 conn, _ = self.sock.accept()
             except OSError:
                 return
+            self.stats_connections_received += 1
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def stop(self):
@@ -489,6 +503,7 @@ class FakeCinder(threading.Thread):
         line = f.readline()
         if not line:
             raise EOFError
+        self.stats_net_input_bytes += len(line)
         return line.rstrip(b"\r\n")
 
     def _read_value(self, f):
@@ -498,7 +513,9 @@ class FakeCinder(threading.Thread):
             n = int(rest)
             if n == -1:
                 return None
-            return f.read(n + 2)[:n].decode()
+            chunk = f.read(n + 2)
+            self.stats_net_input_bytes += len(chunk)
+            return chunk[:n].decode()
         if kind == b"*":
             return [self._read_value(f) for _ in range(int(rest))]
         if kind == b":":
@@ -515,7 +532,12 @@ class FakeCinder(threading.Thread):
         if getattr(self._local, "suppress_reply", False):
             self._local.suppress_reply = False
             return
-        conn.sendall(text.encode())
+        raw = text.encode()
+        # Counted at the write, before the bytes go out, as
+        # cinder counts its write() return — so a client
+        # that has read the reply already sees it counted.
+        self.stats_net_output_bytes += len(raw)
+        conn.sendall(raw)
 
     def _park(self, remaining):
         """Park a blocking command for one poll slice,
@@ -1684,7 +1706,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.144.0")),
+                     ("version", self._bulk("0.145.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -3987,6 +4009,9 @@ class FakeCinder(threading.Thread):
                 self.stats_keyspace_misses = 0
                 self.stats_expired_keys = 0
                 self.stats_evicted_keys = 0
+                self.stats_connections_received = 0
+                self.stats_net_input_bytes = 0
+                self.stats_net_output_bytes = 0
                 self._local.stats_last = None
                 return "+OK\r\n"
             if len(args) == 1 and args[0].upper() == "REWRITE":
@@ -8563,6 +8588,9 @@ class FakeCinder(threading.Thread):
                 "cinder_version:0.4.0\r\n"
                 "uptime_in_seconds:42\r\n"
                 "total_commands_processed:%d\r\n"
+                "total_connections_received:%d\r\n"
+                "total_net_input_bytes:%d\r\n"
+                "total_net_output_bytes:%d\r\n"
                 "threadpool_jobs_completed:%d\r\n"
                 "aof_flushes_completed:%d\r\n"
                 "# Keyspace\r\n"
@@ -8572,6 +8600,9 @@ class FakeCinder(threading.Thread):
                 "expired_keys:%d\r\n"
                 "evicted_keys:%d\r\n" % (
                     self.stats_commands_processed,
+                    self.stats_connections_received,
+                    self.stats_net_input_bytes,
+                    self.stats_net_output_bytes,
                     self.stats_threadpool_jobs,
                     self.stats_aof_flushes,
                     len(self.store),
@@ -27943,7 +27974,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.144.0")
+        self.assertEqual(hello["version"], "0.145.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -29907,6 +29938,16 @@ class McpTests(unittest.TestCase):
                          "0.4.0")
         self.assertEqual(
             info["server"]["total_commands_processed"], 1)
+        # The connection/network counters (cinder 0.145.0)
+        # count this very call as far as it can: its fresh
+        # connection and its 14 request bytes are in, its
+        # reply is not — a reply counts when written.
+        self.assertEqual(
+            info["server"]["total_connections_received"], 1)
+        self.assertEqual(
+            info["server"]["total_net_input_bytes"], 14)
+        self.assertEqual(
+            info["server"]["total_net_output_bytes"], 0)
         self.assertEqual(info["keyspace"], {
             "keys": 0, "keyspace_hits": 0,
             "keyspace_misses": 0, "expired_keys": 0,
@@ -29943,9 +29984,19 @@ class McpTests(unittest.TestCase):
         self.assertEqual(keyspace["expired_keys"], 1)
         self.assertEqual(keyspace["evicted_keys"], 2)
         # RESETSTAT zeroes all four with the rest; the next
-        # INFO reads them at zero (it looks up no key).
+        # INFO reads them at zero (it looks up no key). The
+        # connection/network counters restart too: that
+        # INFO's own fresh connection and 14 request bytes
+        # are the totals, and the reset's +OK the only
+        # output bytes — its request counted away with the
+        # rest.
         self.assertEqual(
             tool("kv_config_resetstat", {}, 12), "OK")
+        server = tool("kv_info", {"section": "server"}, 18)
+        self.assertEqual(
+            server["total_connections_received"], 1)
+        self.assertEqual(server["total_net_input_bytes"], 14)
+        self.assertEqual(server["total_net_output_bytes"], 5)
         keyspace = tool("kv_info", {"section": "keyspace"}, 13)
         self.assertEqual(keyspace, {
             "keys": 0, "keyspace_hits": 0,
@@ -30032,6 +30083,14 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             tool("kv_config_resetstat", {}, 7), "OK")
         self.assertEqual(self.fake.commands, ["CONFIG"])
+        # The connection/network counters (0.145.0) zeroed
+        # with the rest: the reset's own connection and
+        # request bytes counted away, its +OK the first
+        # output bytes after it.
+        self.assertEqual(
+            self.fake.stats_connections_received, 0)
+        self.assertEqual(self.fake.stats_net_input_bytes, 0)
+        self.assertEqual(self.fake.stats_net_output_bytes, 5)
         # Histograms restart at the RESETSTAT call itself;
         # thread-pool and AOF counters are zero; the slow
         # log, latency samples and keys stand.
@@ -30114,6 +30173,9 @@ class McpTests(unittest.TestCase):
         self.fake.stats_keyspace_misses = 0
         self.fake.stats_expired_keys = 0
         self.fake.stats_evicted_keys = 0
+        self.fake.stats_connections_received = 0
+        self.fake.stats_net_input_bytes = 0
+        self.fake.stats_net_output_bytes = 0
         self._call("tools/call", 2, {
             "name": "kv_set",
             "arguments": {"key": "k", "value": "v"}})
@@ -30137,7 +30199,10 @@ class McpTests(unittest.TestCase):
         # audit's own INFO / HISTOGRAM probes look up no
         # key, so nothing is subtracted from these.
         self.assertIn("0 keyspace hits, 1 keyspace miss, "
-                      "1 expired key and 2 evicted keys",
+                      "1 expired key, 2 evicted keys, "
+                      "1 connection received, "
+                      "27 network input bytes and "
+                      "5 network output bytes",
                       text)
         self.assertIn("the slow log and latency samples "
                       "stand", text)
@@ -35264,16 +35329,19 @@ class McpTests(unittest.TestCase):
     @staticmethod
     def _without_info_counter(text):
         """Prompt text with INFO's moving counters blanked:
-        total_commands_processed (cinder 0.143.0) and the
+        total_commands_processed (cinder 0.143.0), the
         keyspace hit/miss and expired/evicted counters
-        (0.144.0) move with every command and lookup a
-        scan issues, so they differ by batch size by
-        construction — as they would against real cinder
-        — and are not part of what the batch-size
+        (0.144.0), and the connection/network counters
+        (0.145.0) move with every command, lookup, and
+        connection a scan issues, so they differ by batch
+        size by construction — as they would against real
+        cinder — and are not part of what the batch-size
         comparisons prove."""
         return re.sub(
             r"(total_commands_processed|keyspace_hits|"
-            r"keyspace_misses|expired_keys|evicted_keys)"
+            r"keyspace_misses|expired_keys|evicted_keys|"
+            r"total_connections_received|"
+            r"total_net_input_bytes|total_net_output_bytes)"
             r":\d+",
             r"\1:N", text)
 
@@ -51388,7 +51456,7 @@ class LiveCinderMemoryTests(unittest.TestCase):
                      "cinder binary not built")
 class LiveCinderConfigTests(unittest.TestCase):
     """The kv_config_* tools (and kv_info) against real
-    cinder 0.144.0
+    cinder 0.145.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
@@ -51400,8 +51468,9 @@ class LiveCinderConfigTests(unittest.TestCase):
     bad values answering cinder's errors), CONFIG HELP's
     lines, RESETSTAT zeroing the statistics (commands
     processed, latency histograms, thread-pool and AOF
-    counters, and the keyspace hit/miss and expired/
-    evicted counters kv_info reports) while the slow log
+    counters, the keyspace hit/miss and expired/
+    evicted counters kv_info reports, and the connection/
+    network counters beside them) while the slow log
     stands, REWRITE's honest
     not-supported error, a requirepass set at runtime gating new
     connections at once, atomic composition, and the NOAUTH
@@ -51594,7 +51663,16 @@ class LiveCinderConfigTests(unittest.TestCase):
                        {"key": "statk"}, 27), "v")
         info = self._tool(self.server, "kv_info", {}, 28)
         self.assertEqual(
-            info["server"]["cinder_version"], "0.144.0")
+            info["server"]["cinder_version"], "0.145.0")
+        # The connection/network counters (0.145.0) are
+        # held too, this INFO's own connection and request
+        # bytes included, its reply not yet written.
+        self.assertGreater(
+            info["server"]["total_connections_received"], 0)
+        self.assertGreater(
+            info["server"]["total_net_input_bytes"], 14)
+        self.assertGreater(
+            info["server"]["total_net_output_bytes"], 0)
         self.assertGreater(
             info["keyspace"]["keyspace_hits"], 0)
         self.assertGreater(
@@ -51607,17 +51685,32 @@ class LiveCinderConfigTests(unittest.TestCase):
         self.assertEqual(
             self._tool(self.server, "kv_config_resetstat",
                        {}, 22), "OK")
+        # The connection/network counters restarted with
+        # the rest: this INFO's own fresh connection and
+        # 14 request bytes are the totals, the reset's
+        # +OK the only output bytes.
+        server = self._tool(
+            self.server, "kv_info", {"section": "server"}, 30)
+        self.assertEqual(
+            server["total_connections_received"], 1)
+        self.assertEqual(server["total_net_input_bytes"], 14)
+        self.assertEqual(server["total_net_output_bytes"], 5)
+        self.assertEqual(
+            server["total_commands_processed"], 1)
         hist = self._tool(
             self.server, "kv_latency_histogram", {}, 23)
+        # Histograms restarted at the reset: only the
+        # RESETSTAT itself and the INFO read above.
         self.assertEqual(
             [(entry["command"], entry["calls"])
-             for entry in hist], [("config", 1)])
+             for entry in hist],
+            [("info", 1), ("config", 1)])
         self.assertGreaterEqual(
             self._tool(self.server, "kv_slowlog_len", {}, 24),
             slowlog_before)
         # The keyspace counters zeroed with the rest: only
-        # the HISTOGRAM / SLOWLOG reads since the reset ran,
-        # and neither looks up a key.
+        # the INFO / HISTOGRAM / SLOWLOG reads since the
+        # reset ran, and none of them looks up a key.
         keyspace = self._tool(
             self.server, "kv_info",
             {"section": "keyspace"}, 29)

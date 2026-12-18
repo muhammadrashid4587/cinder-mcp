@@ -100,7 +100,7 @@ TOOLS = [
     },
     {
         "name": "kv_info",
-        "description": "Server information and statistics: INFO, parsed into an object by section ({\"server\": {...}, \"keyspace\": {...}, \"replication\": {...}}), integer fields as integers and the rest as strings. Takes an optional `section` (\"server\", \"keyspace\" or \"replication\", any case) answering just that section's object; the filtering is client-side, since cinder's INFO takes no section argument and ignores any argument it is given. The keyspace section carries cinder 0.144.0's counters: `keyspace_hits` / `keyspace_misses` count the key lookups commands make (a handler's type check plus the operation on the same key is one lookup, as in Redis, so a SET of a new key is a miss and a GET of it a hit; a repeat lookup with the other outcome, like DEL of the same key twice, counts both), `expired_keys` counts keys removed because their TTL ran out, and `evicted_keys` counts keys the approximate-LRU max-entries eviction dropped; kv_config_resetstat zeroes all four with the other statistics. A section cinder does not report, or a non-string section, fails as invalid params. A read, answering during a kv_client_pause WRITE pause. Batchable, plain and atomic",
+        "description": "Server information and statistics: INFO, parsed into an object by section ({\"server\": {...}, \"keyspace\": {...}, \"replication\": {...}}), integer fields as integers and the rest as strings. Takes an optional `section` (\"server\", \"keyspace\" or \"replication\", any case) answering just that section's object; the filtering is client-side, since cinder's INFO takes no section argument and ignores any argument it is given. The keyspace section carries cinder 0.144.0's counters: `keyspace_hits` / `keyspace_misses` count the key lookups commands make (a handler's type check plus the operation on the same key is one lookup, as in Redis, so a SET of a new key is a miss and a GET of it a hit; a repeat lookup with the other outcome, like DEL of the same key twice, counts both), `expired_keys` counts keys removed because their TTL ran out, and `evicted_keys` counts keys the approximate-LRU max-entries eviction dropped; kv_config_resetstat zeroes all four with the other statistics. The server section carries cinder 0.145.0's connection/network counters beside `total_commands_processed`: `total_connections_received` counts sockets accept() took off the listener (the outbound replication link is dialed, not received, so it never counts), and `total_net_input_bytes` / `total_net_output_bytes` count bytes actually read from and written to client sockets — normal clients, replica connections, and this node's link to its primary alike, the same set Redis counts; MIGRATE's outbound socket is not a client and counts for neither. This call counts itself in all three as far as it can: its connection and its request bytes are in, its reply is not, since a reply is counted when written, not when composed; kv_config_resetstat zeroes all three too. A section cinder does not report, or a non-string section, fails as invalid params. A read, answering during a kv_client_pause WRITE pause. Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -410,7 +410,7 @@ TOOLS = [
     },
     {
         "name": "kv_config_resetstat",
-        "description": "Zero cinder's cumulative statistics: CONFIG RESETSTAT (cinder 0.143.0). Takes no arguments and answers OK. It zeroes exactly the statistics cinder actually keeps: INFO's total_commands_processed, the per-command latency histograms kv_latency_histogram reads, threadpool_jobs_completed, aof_flushes_completed, and (cinder 0.144.0) the keyspace counters kv_info reports — keyspace_hits, keyspace_misses, expired_keys and evicted_keys. Nothing else moves: the slow log and the latency monitor keep their entries and samples (they have their own kv_slowlog_reset / kv_latency_reset, as in Redis), and uptime, key count, replication offsets/backlog and last-save state are state, not statistics, so they stand; counters cinder does not keep yet (connections received, network bytes) are not invented and so are not reset either. The reset counts itself away — the next INFO reads total_commands_processed:1, itself — while CONFIG's own histogram restarts at this call, since the histogram recorder runs after dispatch. Per-node admin state: never AOF-logged or replicated, not persisted. Held during a kv_client_pause WRITE pause like other writes. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC, clearing the histograms of commands queued before it)",
+        "description": "Zero cinder's cumulative statistics: CONFIG RESETSTAT (cinder 0.143.0). Takes no arguments and answers OK. It zeroes exactly the statistics cinder actually keeps: INFO's total_commands_processed, the per-command latency histograms kv_latency_histogram reads, threadpool_jobs_completed, aof_flushes_completed, and (cinder 0.144.0) the keyspace counters kv_info reports — keyspace_hits, keyspace_misses, expired_keys and evicted_keys — and (cinder 0.145.0) the connection/network counters beside total_commands_processed: total_connections_received, total_net_input_bytes and total_net_output_bytes. Nothing else moves: the slow log and the latency monitor keep their entries and samples (they have their own kv_slowlog_reset / kv_latency_reset, as in Redis), and uptime, key count, replication offsets/backlog and last-save state are state, not statistics, so they stand. The reset counts itself away — the next INFO reads total_commands_processed:1, itself — while CONFIG's own histogram restarts at this call, since the histogram recorder runs after dispatch; its own request bytes are counted away with the rest and its OK is the first output bytes after it, so an INFO right after reads its own request as the input total (and, on a fresh connection, itself as the one connection received), a reply being counted when written, not when composed. Per-node admin state: never AOF-logged or replicated, not persisted. Held during a kv_client_pause WRITE pause like other writes. Batchable, plain and atomic (inside MULTI it queues and lands at EXEC, clearing the histograms of commands queued before it)",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -4077,9 +4077,10 @@ def _op_argv(name, args):
         # CONFIG RESETSTAT — one native command (cinder
         # 0.143.0), no arguments; zeroes the statistics
         # cinder keeps (commands processed, latency
-        # histograms, thread-pool and AOF counters, and
-        # since 0.144.0 the keyspace hit/miss and
-        # expired/evicted counters), not
+        # histograms, thread-pool and AOF counters, since
+        # 0.144.0 the keyspace hit/miss and
+        # expired/evicted counters, and since 0.145.0 the
+        # connection/network counters), not
         # the slow log or latency samples.
         return ["CONFIG", "RESETSTAT"]
     if name == "kv_config_help":
@@ -9845,7 +9846,10 @@ def _info_result(reply, section=None):
     cinder does not report fails as invalid params. The
     keyspace section's keyspace_hits / keyspace_misses /
     expired_keys / evicted_keys counters (cinder 0.144.0)
-    come through as the integers cinder reports."""
+    and the server section's total_connections_received /
+    total_net_input_bytes / total_net_output_bytes counters
+    (cinder 0.145.0) come through as the integers cinder
+    reports."""
     wanted = None
     if section is not None:
         wanted = _info_section_arg({"section": section})

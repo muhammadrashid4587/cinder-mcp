@@ -62,7 +62,7 @@ import json
 import math
 import time
 
-from .resp import RespError
+from .resp import RespError, encode_command
 from .scan import DEFAULT_SCAN_BATCH_SIZE, iter_keys
 from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_SORT_ELEMENTS,
                     MAX_XPENDING_ENTRIES,
@@ -6422,6 +6422,16 @@ def _audit_config_resetstat(client, op):
     expired_keys, evicted_keys; cinder 0.144.0) need no
     such subtraction: the INFO / HISTOGRAM probes look up
     no key, so every count they show predates the audit.
+    The connection/network counters
+    (total_connections_received, total_net_input_bytes,
+    total_net_output_bytes; cinder 0.145.0) do: the INFO
+    probe is one fresh connection whose request bytes
+    (plus an AUTH exchange first on a credentialed
+    bridge) are already counted when the reply is
+    composed, while the reply itself is not — a reply is
+    counted when written — so exactly that connection,
+    those input bytes, and the AUTH reply's output bytes
+    are subtracted back out.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -6450,6 +6460,25 @@ def _audit_config_resetstat(client, op):
     misses = counter("keyspace_misses")
     expired = counter("expired_keys")
     evicted = counter("evicted_keys")
+    # The INFO probe's own connection and bytes, subtracted
+    # like its command count: one connection received, its
+    # request (and any AUTH ahead of it) in, and only the
+    # AUTH reply out — the INFO reply is not written yet
+    # when its counters are composed.
+    password = getattr(client, "password", None)
+    probe_input = len(encode_command("INFO"))
+    probe_output = 0
+    if password:
+        probe_input += len(encode_command(
+            "AUTH", getattr(client, "user", None) or "default",
+            password))
+        probe_output = len("+OK\r\n")
+    connections = max(
+        0, counter("total_connections_received") - 1)
+    net_input = max(
+        0, counter("total_net_input_bytes") - probe_input)
+    net_output = max(
+        0, counter("total_net_output_bytes") - probe_output)
     histogram = client.command("LATENCY", "HISTOGRAM") or []
     hist_commands = 0
     hist_calls = 0
@@ -6465,7 +6494,8 @@ def _audit_config_resetstat(client, op):
             hist_commands += 1
             hist_calls += calls
     if not (commands or jobs or flushes or hist_calls
-            or hits or misses or expired or evicted):
+            or hits or misses or expired or evicted
+            or connections or net_input or net_output):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
@@ -6475,8 +6505,10 @@ def _audit_config_resetstat(client, op):
         "processed, latency histograms for %d command%s "
         "(%d call%s), %d finished thread-pool job%s and "
         "%d completed AOF sync%s, %d keyspace hit%s, "
-        "%d keyspace miss%s, %d expired key%s and "
-        "%d evicted key%s, this audit's own probes "
+        "%d keyspace miss%s, %d expired key%s, "
+        "%d evicted key%s, %d connection%s received, "
+        "%d network input byte%s and "
+        "%d network output byte%s, this audit's own probes "
         "excluded; no key changes, and the slow log and "
         "latency samples stand (they have their own "
         "RESETs)"
@@ -6488,7 +6520,10 @@ def _audit_config_resetstat(client, op):
            "" if hits == 1 else "s", misses,
            "" if misses == 1 else "es", expired,
            "" if expired == 1 else "s", evicted,
-           "" if evicted == 1 else "s"))
+           "" if evicted == 1 else "s", connections,
+           "" if connections == 1 else "s", net_input,
+           "" if net_input == 1 else "s", net_output,
+           "" if net_output == 1 else "s"))
 
 
 def _audit_slowlog_reset(client, op):
