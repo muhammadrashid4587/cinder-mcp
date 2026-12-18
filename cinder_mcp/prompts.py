@@ -71,7 +71,8 @@ from .tools import (MAX_GEOSEARCH_MEMBERS, MAX_SORT_ELEMENTS,
                     _client_reply_args, _client_tracking_args,
                     _client_unblock_args, _config_result,
                     _config_set_args,
-                    _del_exists_keys_args, _flush_mode, _xack_args,
+                    _del_exists_keys_args, _flush_mode,
+                    _latency_reset_args, _xack_args,
                     _xadd_args,
                     _xautoclaim_args, _xclaim_args, _xdel_args,
                     _xgroup_create_args, _xgroup_createconsumer_args,
@@ -177,7 +178,7 @@ WRITE_SAFETY_WRITE_OPS = (
     "kv_client_tracking", "kv_client_caching",
     "kv_client_no_evict", "kv_client_no_touch",
     "kv_client_reply", "kv_client_unblock", "kv_config_set",
-    "kv_slowlog_reset",
+    "kv_slowlog_reset", "kv_latency_reset",
     "kv_lset", "kv_linsert",
     "kv_lpush", "kv_rpush", "kv_lpop", "kv_rpop", "kv_lmpop", "kv_blmpop",
     "kv_blpop", "kv_brpop",
@@ -201,6 +202,11 @@ WRITE_SAFETY_READ_OPS = ("kv_get", "kv_mget", "kv_keys", "kv_keys_scan",
                          "kv_config_get", "kv_config_help",
                          "kv_slowlog_get", "kv_slowlog_len",
                          "kv_slowlog_help",
+                         "kv_latency_latest",
+                         "kv_latency_history",
+                         "kv_latency_graph",
+                         "kv_latency_doctor",
+                         "kv_latency_help",
                          "kv_sort_ro", "kv_dump",
                          "kv_ttl", "kv_pttl",
                          "kv_exists", "kv_type",
@@ -6021,13 +6027,14 @@ def _audit_client_unblock(client, op):
            else "as its own timeout would"))
 
 
-# The parameters cinder 0.140.0 knows, split by whether
+# The parameters cinder 0.141.0 knows, split by whether
 # CONFIG SET can move them at runtime. The audit judges a
 # kv_config_set against these and the live values, mirroring
 # cinder's own validation, without ever sending the SET.
 _CONFIG_SETTABLE = ("appendfsync", "requirepass", "masterauth",
                     "max-entries", "slowlog-log-slower-than",
-                    "slowlog-max-len")
+                    "slowlog-max-len",
+                    "latency-monitor-threshold")
 _CONFIG_FIXED = ("port", "dir", "databases", "appendonly",
                  "repl-backlog-size", "threads")
 
@@ -6062,7 +6069,14 @@ def _audit_config_set(client, op):
     arguments, values included, in plain text. Raising a
     limit or the threshold, removing a limit, re-enabling
     the slow log, strengthening appendfsync, or setting a
-    parameter to the value it already holds is safe. The probe is a snapshot: the
+    parameter to the value it already holds is safe.
+    Disabling latency monitoring (latency-monitor-threshold
+    0 from a positive value) or raising its threshold —
+    spikes between the old and new values stop being
+    sampled — is caution: the samples hold no arguments,
+    so unlike the slow log the loss is observability only.
+    Enabling it or lowering the threshold samples more and
+    is safe. The probe is a snapshot: the
     configuration and the key count can move between the
     audit and the run."""
     try:
@@ -6266,6 +6280,52 @@ def _audit_config_set(client, op):
                     "held now still fit)"
                     % (held, wanted, slowlog_len or 0))
             continue
+        if name == "latency-monitor-threshold":
+            digits = value[1:] if value.startswith("+") \
+                else value
+            if not digits.isdigit() or int(digits) > \
+                    9223372036854775807:
+                verdict = "risky"
+                would_fail = True
+                fragments.append(
+                    "latency-monitor-threshold %r is "
+                    "refused: want a non-negative integer "
+                    "number of milliseconds (0 = disabled)"
+                    % value)
+                continue
+            wanted = int(digits)
+            held = int(now) if now.isdigit() else 0
+            if wanted == held:
+                fragments.append(
+                    "latency-monitor-threshold already "
+                    "%d, no-op" % held)
+            elif wanted == 0:
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "latency-monitor-threshold %d -> 0 "
+                    "disables latency monitoring: slow "
+                    "commands stop being sampled" % held)
+            elif held == 0:
+                fragments.append(
+                    "latency-monitor-threshold 0 -> %d "
+                    "enables latency monitoring: commands "
+                    "taking at least %d ms are sampled"
+                    % (wanted, wanted))
+            elif wanted < held:
+                fragments.append(
+                    "latency-monitor-threshold %d -> %d "
+                    "lowers the threshold: more commands "
+                    "are sampled" % (held, wanted))
+            else:
+                if rank[verdict] < rank["caution"]:
+                    verdict = "caution"
+                fragments.append(
+                    "latency-monitor-threshold %d -> %d "
+                    "raises the threshold: spikes between "
+                    "%d and %d ms stop being sampled"
+                    % (held, wanted, held, wanted))
+            continue
         # requirepass / masterauth: judge the move, never
         # print either value.
         if value == now:
@@ -6331,6 +6391,79 @@ def _audit_slowlog_reset(client, op):
         "entr%s held now for good (nothing is persisted); "
         "no key changes and entry ids keep increasing"
         % (held, "y" if held == 1 else "ies"))
+
+
+def _audit_latency_reset(client, op):
+    """Audit one kv_latency_reset op: it drops latency
+    samples, so the live samples are probed read-only with
+    LATENCY LATEST (and HISTORY per targeted event for the
+    count) — the audit never sends the RESET it judges. A
+    malformed events list is risky would-fail, as in the
+    config audit. No samples in the targeted events is a
+    safe no-op (an event that sampled before still counts
+    in cinder's answer, but nothing is dropped); dropping
+    samples is caution, not risky: no key changes and the
+    threshold is untouched, but the diagnostic history is
+    gone for good, nothing being persisted. Unknown names
+    count for nothing and a repeated name counts each time
+    in the answer while dropping once, both said plainly.
+    The probe is a snapshot: samples can arrive between
+    the audit and the run."""
+    try:
+        events = _latency_reset_args(op)
+    except ValueError as exc:
+        return "risky", (
+            "kv_latency_reset — would fail: %s (drops "
+            "nothing)" % exc)
+    latest = client.command("LATENCY", "LATEST") or []
+    held = {row[0].lower(): row[0] for row in latest}
+    if events:
+        targeted = []
+        unknown = []
+        for event in events:
+            if event.lower() in held:
+                if event.lower() not in targeted:
+                    targeted.append(event.lower())
+            elif event not in unknown:
+                unknown.append(event)
+    else:
+        targeted = list(held)
+        unknown = []
+    if not targeted:
+        if events and unknown:
+            return "safe", (
+                "kv_latency_reset — no-op, no samples "
+                "held for %s (cinder measures only "
+                "'command', and an unknown event counts "
+                "for nothing)"
+                % ", ".join(repr(name) for name in unknown))
+        return "safe", (
+            "kv_latency_reset — no-op, no latency "
+            "samples are held now")
+    samples = 0
+    for event in targeted:
+        samples += len(
+            client.command("LATENCY", "HISTORY", event)
+            or [])
+    names = ", ".join(repr(held[event])
+                      for event in targeted)
+    line = (
+        "kv_latency_reset — drops the %d latency "
+        "sample%s held now for %s for good (nothing is "
+        "persisted); no key changes and the "
+        "latency-monitor-threshold is untouched"
+        % (samples, "" if samples == 1 else "s", names))
+    if unknown:
+        line += ("; %s count%s for nothing"
+                 % (", ".join(repr(name)
+                              for name in unknown),
+                    "s" if len(unknown) == 1 else ""))
+    if events and len(events) != len(set(
+            event.lower() for event in events)):
+        line += ("; a repeated name counts each time in "
+                 "cinder's answer, though its samples "
+                 "drop once")
+    return "caution", line
 
 
 def _audit_write_op(client, op):
@@ -6522,6 +6655,10 @@ def _audit_write_op(client, op):
         # SLOWLOG RESET drops the slow log's entries,
         # audited against its live length.
         return _audit_slowlog_reset(client, op)
+    if name == "kv_latency_reset":
+        # LATENCY RESET drops latency samples, audited
+        # against the live LATEST / HISTORY.
+        return _audit_latency_reset(client, op)
     if name == "kv_mset":
         # MSET writes several keys at once and has no single key.
         return _audit_mset(client, op)

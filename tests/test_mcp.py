@@ -387,6 +387,21 @@ class FakeCinder(threading.Thread):
         self.config_slowlog_max_len = 128
         self.slowlog = []
         self.slowlog_next_id = 0
+        # LATENCY state (cinder 0.141.0): the threshold
+        # CONFIG also exposes (0 = disabled, the default),
+        # the "command" event's samples (oldest first, each
+        # (timestamp, latency_ms), newest 160 kept), the
+        # highest since the last reset, and whether the
+        # event has ever sampled (RESET counts it from
+        # then on, samples or not). _dispatch_tracked
+        # samples every dispatched command crossing the
+        # threshold, LATENCY itself, the per-client family
+        # (CLIENT/AUTH/HELLO), transaction control, and the
+        # blocking commands excepted, as in cinder.
+        self.config_latency_threshold = 0
+        self.latency_samples = []
+        self.latency_max_ms = 0
+        self.latency_seen = False
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -588,6 +603,30 @@ class FakeCinder(threading.Thread):
         self.slowlog_next_id += 1
         self._slowlog_trim()
 
+    def _latency_record(self, cmd, duration_us):
+        # Sample one dispatched command (cinder 0.141.0):
+        # whole milliseconds at or above the threshold go
+        # to the "command" event, the only one cinder
+        # measures, keeping the newest 160 and the highest
+        # since the last reset. A disabled monitor
+        # (threshold 0) samples nothing.
+        name = cmd[0].upper()
+        if name in ("LATENCY", "CLIENT", "AUTH", "HELLO",
+                    "MULTI", "EXEC", "DISCARD", "WATCH",
+                    "UNWATCH", "BLPOP", "BRPOP", "BLMPOP",
+                    "BZMPOP", "BZPOPMIN", "BZPOPMAX",
+                    "BLMOVE", "BRPOPLPUSH", "XREAD",
+                    "XREADGROUP"):
+            return
+        ms = duration_us // 1000
+        if self.config_latency_threshold <= 0 or \
+                ms < self.config_latency_threshold:
+            return
+        self.latency_samples.append((int(time.time()), ms))
+        self.latency_samples = self.latency_samples[-160:]
+        self.latency_max_ms = max(self.latency_max_ms, ms)
+        self.latency_seen = True
+
     def _dispatch_tracked(self, cmd):
         """Dispatch one command and record what it changed, so
         WATCH versions track real changes. A SET-family or counter
@@ -602,9 +641,10 @@ class FakeCinder(threading.Thread):
         before = self._fingerprint()
         started = time.perf_counter()
         reply = self._dispatch(cmd)
-        self._slowlog_record(
-            cmd, int((time.perf_counter() - started)
-                     * 1000000))
+        duration_us = int(
+            (time.perf_counter() - started) * 1000000)
+        self._slowlog_record(cmd, duration_us)
+        self._latency_record(cmd, duration_us)
         if not reply.startswith("-"):
             name = cmd[0].upper()
             if name in ("SETEX", "GETSET", "APPEND", "INCR",
@@ -1157,6 +1197,15 @@ class FakeCinder(threading.Thread):
                 # held like other writes (cinder 0.140.0).
                 return not (len(cmd) > 1 and str(cmd[1]).upper()
                             in ("GET", "LEN", "HELP"))
+            if name == "LATENCY":
+                # LATENCY LATEST / HISTORY / GRAPH /
+                # DOCTOR / HELP are reads and answer
+                # during a WRITE pause; RESET (and the
+                # unsupported HISTOGRAM) is held like
+                # other writes (cinder 0.141.0).
+                return not (len(cmd) > 1 and str(cmd[1]).upper()
+                            in ("LATEST", "HISTORY", "GRAPH",
+                                "DOCTOR", "HELP"))
             if name in self._WRITE_PAUSE_READONLY:
                 return False
         return True
@@ -1472,7 +1521,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.140.0")),
+                     ("version", self._bulk("0.141.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -3558,11 +3607,12 @@ class FakeCinder(threading.Thread):
                     "    Set parameters at runtime: "
                     "appendfsync, requirepass,",
                     "    masterauth, max-entries, "
-                    "slowlog-log-slower-than",
-                    "    and slowlog-max-len. port, dir, "
-                    "databases,    appendonly, "
-                    "repl-backlog-size and threads are "
-                    "fixed at",
+                    "slowlog-log-slower-than,",
+                    "    slowlog-max-len and "
+                    "latency-monitor-threshold. port,",
+                    "    dir, databases, appendonly, "
+                    "repl-backlog-size and",
+                    "    threads are fixed at",
                     "    startup and answer an error naming "
                     "the startup flag.",
                     "    Every pair is validated before any "
@@ -3598,6 +3648,8 @@ class FakeCinder(threading.Thread):
                      str(self.config_slowlog_threshold)),
                     ("slowlog-max-len",
                      str(self.config_slowlog_max_len)),
+                    ("latency-monitor-threshold",
+                     str(self.config_latency_threshold)),
                 ]
                 matched = [
                     (param, value) for param, value in params
@@ -3686,6 +3738,20 @@ class FakeCinder(threading.Thread):
                                 "'slowlog-max-len': want a "
                                 "non-negative integer (0 = "
                                 "record nothing)\r\n" % value)
+                    elif lowered == \
+                            "latency-monitor-threshold":
+                        digits = (value[1:] if value.startswith(
+                            "+") else value)
+                        if not digits.isdigit() or \
+                                int(digits) > \
+                                9223372036854775807:
+                            return (
+                                "-ERR Invalid argument '%s' "
+                                "for CONFIG SET "
+                                "'latency-monitor-threshold': "
+                                "want a non-negative integer "
+                                "number of milliseconds (0 = "
+                                "disabled)\r\n" % value)
                     elif lowered not in ("requirepass",
                                          "masterauth"):
                         return ("-ERR Unknown option or "
@@ -3710,6 +3776,10 @@ class FakeCinder(threading.Thread):
                         # A lowered limit drops the
                         # oldest entries now.
                         self._slowlog_trim()
+                    elif lowered == \
+                            "latency-monitor-threshold":
+                        self.config_latency_threshold = \
+                            int(value)
                     else:
                         self.config_masterauth = value
                 return "+OK\r\n"
@@ -3806,6 +3876,145 @@ class FakeCinder(threading.Thread):
             return ("-ERR Unknown subcommand or wrong "
                     "number of arguments for 'slowlog'. "
                     "Try SLOWLOG HELP.\r\n")
+        elif name == "LATENCY":
+            # LATENCY LATEST / HISTORY event / GRAPH event
+            # / DOCTOR / RESET [event ...] / HELP (cinder
+            # 0.141.0): "command" is the only event, sampled
+            # by _dispatch_tracked while the threshold is
+            # positive; an unknown event is an empty
+            # HISTORY and a GRAPH error, RESET counts an
+            # event once it has ever sampled (each time it
+            # is named), and HISTOGRAM is the honest
+            # not-supported error. NOAUTH-gated by _handle,
+            # queued inside MULTI and run here at EXEC.
+            if len(args) == 1 and args[0].upper() == "HELP":
+                help_lines = [
+                    "LATENCY <subcommand> [<arg> ...]. "
+                    "Subcommands are:",
+                    "LATEST",
+                    "    Return the latest sample of every "
+                    "event with",
+                    "    samples: event, timestamp, latest "
+                    "latency and",
+                    "    highest latency, in milliseconds.",
+                    "HISTORY <event>",
+                    "    Return the event's samples, oldest "
+                    "first, as",
+                    "    timestamp / latency pairs. An "
+                    "unknown event",
+                    "    returns an empty array.",
+                    "GRAPH <event>",
+                    "    Return an ASCII graph of the "
+                    "event's samples.",
+                    "DOCTOR",
+                    "    Return a short human-readable "
+                    "report.",
+                    "RESET [<event> ...]",
+                    "    Drop the samples of the named "
+                    "events (all of",
+                    "    them with no argument) and return "
+                    "how many",
+                    "    events were reset.",
+                    "HISTOGRAM [<command> ...]",
+                    "    Not supported: cinder keeps no "
+                    "per-command",
+                    "    latency histograms yet.",
+                    "HELP",
+                    "    Return this help.",
+                    "Samples are recorded while the CONFIG "
+                    "parameter",
+                    "latency-monitor-threshold is positive; "
+                    "the only",
+                    'event cinder measures is "command".',
+                ]
+                return "*%d\r\n" % len(help_lines) + "".join(
+                    self._bulk(line) for line in help_lines)
+            if len(args) == 1 and args[0].upper() == \
+                    "LATEST":
+                if not self.latency_samples:
+                    return "*0\r\n"
+                stamp, ms = self.latency_samples[-1]
+                return ("*1\r\n*4\r\n" + self._bulk("command")
+                        + ":%d\r\n:%d\r\n:%d\r\n"
+                        % (stamp, ms, self.latency_max_ms))
+            if len(args) == 2 and args[0].upper() == \
+                    "HISTORY":
+                if args[1].lower() != "command":
+                    return "*0\r\n"
+                out = "*%d\r\n" % len(self.latency_samples)
+                for stamp, ms in self.latency_samples:
+                    out += "*2\r\n:%d\r\n:%d\r\n" % (
+                        stamp, ms)
+                return out
+            if len(args) == 2 and args[0].upper() == "GRAPH":
+                if args[1].lower() != "command" or \
+                        not self.latency_samples:
+                    event = args[1]
+                    printable = 0 < len(event) < 64 and all(
+                        33 <= ord(ch) <= 126
+                        for ch in event)
+                    return ("-ERR No latency samples "
+                            "available for %s\r\n"
+                            % ("event '%s'" % event
+                               if printable
+                               else "that event"))
+                values = [ms for _stamp, ms
+                          in self.latency_samples]
+                high, low = max(values), min(values)
+                graph = ("command - high %d ms, low %d ms "
+                         "(all time high %d ms)\n\n"
+                         % (high, low, self.latency_max_ms))
+                for ms in values:
+                    cols = ms * 60 // high if high else 0
+                    graph += "%6d ms | %s\n" % (
+                        ms, "#" * max(1, cols))
+                return self._bulk(graph)
+            if len(args) == 1 and args[0].upper() == \
+                    "DOCTOR":
+                if not self.latency_samples:
+                    if self.config_latency_threshold <= 0:
+                        return self._bulk(
+                            "Latency monitoring is disabled "
+                            "(latency-monitor-threshold is "
+                            "0). Set it with CONFIG SET "
+                            "latency-monitor-threshold <ms> "
+                            "to record command samples at "
+                            "or above that many "
+                            "milliseconds.\n")
+                    return self._bulk(
+                        "No latency events at or above %d "
+                        "ms have been observed since the "
+                        "last reset.\n"
+                        % self.config_latency_threshold)
+                return self._bulk(
+                    "Event 'command': %d sample(s), "
+                    "latest %d ms, highest %d ms. Check "
+                    "SLOWLOG GET for the commands behind "
+                    "the spikes.\n"
+                    % (len(self.latency_samples),
+                       self.latency_samples[-1][1],
+                       self.latency_max_ms))
+            if args and args[0].upper() == "RESET":
+                names = args[1:] or ["command"]
+                reset = 0
+                for event in names:
+                    if event.lower() == "command" and \
+                            self.latency_seen:
+                        self.latency_samples = []
+                        self.latency_max_ms = 0
+                        reset += 1
+                return ":%d\r\n" % reset
+            if args and args[0].upper() == "HISTOGRAM":
+                return ("-ERR LATENCY HISTOGRAM is not "
+                        "supported: cinder keeps no "
+                        "per-command latency histograms "
+                        "yet\r\n")
+            if not args:
+                return ("-ERR wrong number of arguments "
+                        "for 'latency' command\r\n")
+            return ("-ERR Unknown subcommand or wrong "
+                    "number of arguments for 'latency'. "
+                    "Try LATENCY HELP.\r\n")
         elif name == "OBJECT":
             # OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ key, or OBJECT
             # HELP: introspection on a key, as in Redis. ENCODING
@@ -8282,6 +8491,9 @@ class McpTests(unittest.TestCase):
                     "kv_config_help",
                     "kv_slowlog_get", "kv_slowlog_len",
                     "kv_slowlog_reset", "kv_slowlog_help",
+                    "kv_latency_latest", "kv_latency_history",
+                    "kv_latency_graph", "kv_latency_doctor",
+                    "kv_latency_reset", "kv_latency_help",
                     "kv_sort", "kv_sort_ro", "kv_dump", "kv_restore",
                     "kv_migrate",
                     "kv_incr", "kv_ttl", "kv_pttl", "kv_exists", "kv_type",
@@ -27457,7 +27669,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.140.0")
+        self.assertEqual(hello["version"], "0.141.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -29045,11 +29257,14 @@ class McpTests(unittest.TestCase):
             ["port", "dir", "databases", "appendonly",
              "appendfsync", "requirepass", "masterauth",
              "max-entries", "repl-backlog-size", "threads",
-             "slowlog-log-slower-than", "slowlog-max-len"])
+             "slowlog-log-slower-than", "slowlog-max-len",
+             "latency-monitor-threshold"])
         self.assertEqual(everything["databases"], "1")
         self.assertEqual(
             everything["slowlog-log-slower-than"], "10000")
         self.assertEqual(everything["slowlog-max-len"], "128")
+        self.assertEqual(
+            everything["latency-monitor-threshold"], "0")
         self.assertEqual(everything["appendonly"], "yes")
         self.assertEqual(everything["appendfsync"], "always")
         self.assertEqual(everything["requirepass"], "")
@@ -29756,6 +29971,418 @@ class McpTests(unittest.TestCase):
                  {"patterns": ["slowlog*"]}, 9),
             {"slowlog-log-slower-than": "-1",
              "slowlog-max-len": "128"})
+
+    def test_tools_call_latency_family(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Defaults: monitoring disabled (threshold 0), no
+        # samples, an unknown event an empty HISTORY and a
+        # GRAPH error, RESET counting nothing.
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["latency*"]}),
+            {"latency-monitor-threshold": "0"})
+        self.fake.commands.clear()
+        self.assertEqual(tool("kv_latency_latest", {}, 2), [])
+        self.assertEqual(self.fake.commands, ["LATENCY"])
+        self.assertEqual(
+            tool("kv_latency_history",
+                 {"event": "command"}, 3), [])
+        self.assertEqual(
+            tool("kv_latency_history", {"event": "fork"}, 4),
+            [])
+        self.assertEqual(
+            tool("kv_latency_doctor", {}, 5),
+            "Latency monitoring is disabled "
+            "(latency-monitor-threshold is 0). Set it with "
+            "CONFIG SET latency-monitor-threshold <ms> to "
+            "record command samples at or above that many "
+            "milliseconds.\n")
+        for msg_id, event in ((6, "command"), (7, "fork")):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_latency_graph",
+                "arguments": {"event": event}})
+            self.assertIn(
+                "No latency samples available for "
+                "event '%s'" % event,
+                reply["error"]["message"])
+        self.assertEqual(tool("kv_latency_reset", {}, 8), 0)
+        self.assertEqual(
+            tool("kv_latency_reset",
+                 {"events": ["fork"]}, 9), 0)
+        # HELP lists the family and the honest HISTOGRAM
+        # tail.
+        help_lines = tool("kv_latency_help", {}, 10)
+        self.assertEqual(help_lines[1], "LATEST")
+        self.assertIn("HISTORY <event>", help_lines)
+        self.assertIn("GRAPH <event>", help_lines)
+        self.assertIn("DOCTOR", help_lines)
+        self.assertIn("RESET [<event> ...]", help_lines)
+        self.assertIn("HISTOGRAM [<command> ...]",
+                      help_lines)
+        self.assertEqual(
+            help_lines[-1],
+            'event cinder measures is "command".')
+        # Recording, modeled directly so the counts are
+        # exact (the live test proves real sampling): a
+        # disabled monitor samples nothing, a command
+        # under the threshold nothing, LATENCY / CLIENT /
+        # blocking commands never, and whole milliseconds
+        # at or above the threshold land in "command".
+        self.fake._latency_record(["SET", "k", "v"], 5000)
+        self.assertEqual(tool("kv_latency_latest", {}, 11),
+                         [])
+        self.assertEqual(
+            tool("kv_config_set",
+                 {"parameters": {
+                     "latency-monitor-threshold": 5}}, 12),
+            "OK")
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["latency*"]}, 13),
+            {"latency-monitor-threshold": "5"})
+        self.fake.latency_samples = []
+        self.fake.latency_max_ms = 0
+        self.fake.latency_seen = False
+        self.assertEqual(
+            tool("kv_latency_doctor", {}, 14),
+            "No latency events at or above 5 ms have been "
+            "observed since the last reset.\n")
+        self.fake._latency_record(["SET", "k", "v"], 4999)
+        self.fake._latency_record(["LATENCY", "LATEST"],
+                                  9000)
+        self.fake._latency_record(["CLIENT", "LIST"], 9000)
+        self.fake._latency_record(["BLPOP", "k", "0"], 9000)
+        self.assertEqual(tool("kv_latency_latest", {}, 15),
+                         [])
+        self.fake._latency_record(["SET", "k", "v"], 7000)
+        self.fake._latency_record(["GET", "k"], 12000)
+        latest = tool("kv_latency_latest", {}, 16)
+        self.assertEqual(len(latest), 1)
+        self.assertEqual(latest[0]["event"], "command")
+        self.assertGreater(latest[0]["timestamp"], 0)
+        self.assertEqual(latest[0]["latest_ms"], 12)
+        self.assertEqual(latest[0]["max_ms"], 12)
+        history = tool("kv_latency_history",
+                       {"event": "command"}, 17)
+        self.assertEqual(
+            [sample["latency_ms"] for sample in history],
+            [7, 12])
+        self.assertEqual(
+            tool("kv_latency_history",
+                 {"event": "COMMAND"}, 18), history)
+        self.assertEqual(
+            tool("kv_latency_graph",
+                 {"event": "command"}, 19),
+            "command - high 12 ms, low 7 ms (all time "
+            "high 12 ms)\n\n"
+            "     7 ms | " + "#" * 35 + "\n"
+            "    12 ms | " + "#" * 60 + "\n")
+        self.assertEqual(
+            tool("kv_latency_doctor", {}, 20),
+            "Event 'command': 2 sample(s), latest 12 ms, "
+            "highest 12 ms. Check SLOWLOG GET for the "
+            "commands behind the spikes.\n")
+        # The ring keeps the newest 160, the maximum
+        # tracking every sample since the reset.
+        for i in range(200):
+            self.fake._latency_record(
+                ["GET", "k"], (100 + i) * 1000)
+        history = tool("kv_latency_history",
+                       {"event": "command"}, 21)
+        self.assertEqual(len(history), 160)
+        self.assertEqual(history[0]["latency_ms"], 140)
+        self.assertEqual(history[-1]["latency_ms"], 299)
+        self.assertEqual(
+            tool("kv_latency_latest", {}, 22)[0]["max_ms"],
+            299)
+        # RESET: unknown counts nothing and drops nothing,
+        # a repeated name counts each time, and the seen
+        # event keeps counting with no samples held.
+        self.assertEqual(
+            tool("kv_latency_reset",
+                 {"events": ["bogus"]}, 23), 0)
+        self.assertEqual(
+            len(tool("kv_latency_history",
+                     {"event": "command"}, 24)), 160)
+        self.assertEqual(
+            tool("kv_latency_reset",
+                 {"events": ["command", "COMMAND"]}, 25), 2)
+        self.assertEqual(tool("kv_latency_latest", {}, 26),
+                         [])
+        self.assertEqual(
+            tool("kv_latency_history",
+                 {"event": "command"}, 27), [])
+        self.assertEqual(tool("kv_latency_reset", {}, 28), 1)
+        self.assertEqual(
+            tool("kv_latency_doctor", {}, 29),
+            "No latency events at or above 5 ms have been "
+            "observed since the last reset.\n")
+        # Cinder's own refusals for the parameter stay
+        # cinder's, and disabling stops sampling.
+        for msg_id, value in ((30, -1), (31, "1.5"),
+                              (32, "abc")):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_config_set",
+                "arguments": {"parameters": {
+                    "latency-monitor-threshold": value}}})
+            self.assertIn(
+                "want a non-negative integer number of "
+                "milliseconds",
+                reply["error"]["message"], value)
+        tool("kv_config_set",
+             {"parameters": {
+                 "latency-monitor-threshold": 0}}, 33)
+        self.fake._latency_record(["GET", "k"], 9000)
+        self.assertEqual(tool("kv_latency_latest", {}, 34),
+                         [])
+        # Bad arguments fail as invalid params and send
+        # nothing.
+        self.fake.commands.clear()
+        for msg_id, name, arguments in (
+                (35, "kv_latency_history", {}),
+                (36, "kv_latency_history", {"event": ""}),
+                (37, "kv_latency_history", {"event": 3}),
+                (38, "kv_latency_graph", {}),
+                (39, "kv_latency_graph", {"event": None}),
+                (40, "kv_latency_reset", {"events": []}),
+                (41, "kv_latency_reset",
+                 {"events": "command"}),
+                (42, "kv_latency_reset", {"events": [""]}),
+                (43, "kv_latency_reset", {"events": [1]}),
+                (44, "kv_latency_reset",
+                 {"events": ["x"] * 1001})):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertEqual(reply["error"]["code"], -32602,
+                             (name, arguments))
+        self.assertEqual(self.fake.commands, [])
+
+    def test_tools_call_latency_protected(self):
+        # LATENCY is NOAUTH-gated like SLOWLOG and CONFIG;
+        # a credentialed client works.
+        self.fake.requirepass = "s3cret"
+        for msg_id, name, arguments in (
+                (1, "kv_latency_latest", {}),
+                (2, "kv_latency_history",
+                 {"event": "command"}),
+                (3, "kv_latency_graph",
+                 {"event": "command"}),
+                (4, "kv_latency_doctor", {}),
+                (5, "kv_latency_reset", {}),
+                (6, "kv_latency_help", {})):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertIn("NOAUTH", reply["error"]["message"],
+                          (name, arguments))
+        authed = MCPServer(RespClient(
+            "127.0.0.1", self.fake.port, password="s3cret"))
+        reply = authed.handle_message({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "kv_latency_latest",
+                       "arguments": {}}})
+        self.assertNotIn("error", reply)
+        self.assertEqual(json.loads(
+            reply["result"]["content"][0]["text"]), [])
+
+    def test_tools_call_latency_in_batches(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Seed samples directly; only LATENCY ops run, so
+        # nothing new is sampled between them.
+        self.fake.config_latency_threshold = 5
+        self.fake.latency_samples = [(1700000000, 7),
+                                     (1700000001, 12)]
+        self.fake.latency_max_ms = 12
+        self.fake.latency_seen = True
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_latency_latest"},
+            {"op": "kv_latency_history",
+             "event": "command"},
+            {"op": "kv_latency_doctor"},
+            {"op": "kv_latency_graph", "event": "command"},
+            {"op": "kv_latency_help"},
+            {"op": "kv_latency_reset", "events": ["fork"]},
+        ]})
+        self.assertEqual(plain["ok"], 6)
+        results = [r["result"] for r in plain["results"]]
+        self.assertEqual(results[0], [{
+            "event": "command", "timestamp": 1700000001,
+            "latest_ms": 12, "max_ms": 12}])
+        self.assertEqual(results[1], [
+            {"timestamp": 1700000000, "latency_ms": 7},
+            {"timestamp": 1700000001, "latency_ms": 12}])
+        self.assertIn("2 sample(s)", results[2])
+        self.assertTrue(results[3].startswith(
+            "command - high 12 ms"))
+        self.assertIn("LATEST", results[4])
+        self.assertEqual(results[5], 0)
+        # Atomic: queued LATEST/HISTORY answer shaped as
+        # EXEC elements, RESET lands in place, and the
+        # GRAPH behind it errors in place while the rest
+        # still run.
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_latency_latest"},
+            {"op": "kv_latency_history",
+             "event": "command"},
+            {"op": "kv_latency_reset",
+             "events": ["command"]},
+            {"op": "kv_latency_latest"},
+            {"op": "kv_latency_graph", "event": "command"},
+        ]}, 2)
+        self.assertEqual(atomic["ok"], 4)
+        results = atomic["results"]
+        self.assertEqual(results[0]["result"][0]["max_ms"],
+                         12)
+        self.assertEqual(len(results[1]["result"]), 2)
+        self.assertEqual(results[2]["result"], 1)
+        self.assertEqual(results[3]["result"], [])
+        self.assertFalse(results[4]["ok"])
+        self.assertIn("No latency samples",
+                      results[4]["error"])
+        # A bad event in an atomic batch fails the whole
+        # call before anything runs; in a plain batch it
+        # fails only that op.
+        reply = self._call("tools/call", 3, {
+            "name": "kv_batch",
+            "arguments": {"atomic": True, "ops": [
+                {"op": "kv_set", "key": "never",
+                 "value": "1"},
+                {"op": "kv_latency_history", "event": ""},
+            ]}})
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(
+            tool("kv_exists", {"key": "never"}, 4), 0)
+        plain = tool("kv_batch", {"ops": [
+            {"op": "kv_latency_reset", "events": []},
+            {"op": "kv_latency_latest"},
+        ]}, 5)
+        self.assertEqual(plain["ok"], 1)
+        self.assertFalse(plain["results"][0]["ok"])
+
+    def test_prompts_get_write_safety_latency(self):
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        # Seed two samples at a 5 ms threshold; the
+        # audit's own probes are LATENCY reads, which are
+        # never sampled.
+        self.fake.config_latency_threshold = 5
+        self.fake.latency_samples = [(1700000000, 7),
+                                     (1700000001, 12)]
+        self.fake.latency_max_ms = 12
+        self.fake.latency_seen = True
+        plan = [
+            {"op": "kv_latency_latest"},
+            {"op": "kv_latency_history",
+             "event": "command"},
+            {"op": "kv_latency_graph", "event": "command"},
+            {"op": "kv_latency_doctor"},
+            {"op": "kv_latency_help"},
+            {"op": "kv_latency_reset"},
+            {"op": "kv_latency_reset", "events": ["fork"]},
+            {"op": "kv_latency_reset",
+             "events": ["command", "command"]},
+            {"op": "kv_latency_reset", "events": []},
+            {"op": "kv_config_set",
+             "parameters": {
+                 "latency-monitor-threshold": 0}},
+            {"op": "kv_config_set",
+             "parameters": {
+                 "latency-monitor-threshold": 10}},
+            {"op": "kv_config_set",
+             "parameters": {
+                 "latency-monitor-threshold": 1}},
+            {"op": "kv_config_set",
+             "parameters": {
+                 "latency-monitor-threshold": 5}},
+            {"op": "kv_config_set",
+             "parameters": {
+                 "latency-monitor-threshold": -1}},
+            {"op": "kv_config_set",
+             "parameters": {
+                 "latency-monitor-threshold": "abc"}},
+        ]
+        text = self._call("prompts/get", 1, {
+            "name": "write-safety",
+            "arguments": {"plan": json.dumps(plan)},
+        })["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Plan: 15 op(s), 10 audited, "
+                      "5 not audited.", text)
+        for index, name in enumerate((
+                "kv_latency_latest", "kv_latency_history",
+                "kv_latency_graph", "kv_latency_doctor",
+                "kv_latency_help")):
+            self.assertIn(
+                "op %d: %s is a read, not a write"
+                % (index, name), text)
+        # Caution: dropping the samples, disabling
+        # monitoring, raising the threshold.
+        self.assertIn("op 5: kv_latency_reset — drops the "
+                      "2 latency samples", text)
+        self.assertIn("op 7: kv_latency_reset — drops the "
+                      "2 latency samples", text)
+        self.assertIn("a repeated name counts each time",
+                      text)
+        self.assertIn("op 9: kv_config_set — "
+                      "latency-monitor-threshold 5 -> 0 "
+                      "disables latency monitoring", text)
+        self.assertIn("op 10: kv_config_set — "
+                      "latency-monitor-threshold 5 -> 10 "
+                      "raises the threshold", text)
+        # Safe: an unknown event, lowering, a no-op.
+        self.assertIn("op 6: kv_latency_reset — no-op, no "
+                      "samples held for 'fork'", text)
+        self.assertIn("op 11: kv_config_set — "
+                      "latency-monitor-threshold 5 -> 1 "
+                      "lowers the threshold", text)
+        self.assertIn("op 12: kv_config_set — "
+                      "latency-monitor-threshold already "
+                      "5, no-op", text)
+        # Risky: a malformed reset and values cinder
+        # refuses.
+        self.assertIn("op 8: kv_latency_reset — would "
+                      "fail:", text)
+        self.assertIn("op 13: kv_config_set — "
+                      "latency-monitor-threshold '-1' is "
+                      "refused", text)
+        self.assertIn("op 14: kv_config_set — "
+                      "latency-monitor-threshold 'abc' is "
+                      "refused", text)
+        self.assertIn("Risky (3)", text)
+        self.assertIn("Caution (4)", text)
+        self.assertIn("Safe (3)", text)
+        # The audit changed nothing.
+        self.assertEqual(
+            len(tool("kv_latency_history",
+                     {"event": "command"}, 2)), 2)
+        self.assertEqual(
+            tool("kv_config_get",
+                 {"patterns": ["latency*"]}, 3),
+            {"latency-monitor-threshold": "5"})
 
     def test_tools_call_sort(self):
         def tool(name, arguments, msg_id=1):
@@ -50023,7 +50650,7 @@ class LiveCinderMemoryTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderConfigTests(unittest.TestCase):
-    """The kv_config_* tools against real cinder 0.140.0
+    """The kv_config_* tools against real cinder 0.141.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
@@ -50127,7 +50754,8 @@ class LiveCinderConfigTests(unittest.TestCase):
             ["port", "dir", "databases", "appendonly",
              "appendfsync", "requirepass", "masterauth",
              "max-entries", "repl-backlog-size", "threads",
-             "slowlog-log-slower-than", "slowlog-max-len"])
+             "slowlog-log-slower-than", "slowlog-max-len",
+             "latency-monitor-threshold"])
         self.assertEqual(everything["port"], str(self.PORT))
         self.assertEqual(everything["databases"], "1")
         self.assertEqual(everything["appendonly"], "yes")
@@ -50295,7 +50923,7 @@ class LiveCinderConfigTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(CINDER_BIN),
                      "cinder binary not built")
 class LiveCinderSlowlogTests(unittest.TestCase):
-    """The kv_slowlog_* tools against real cinder 0.140.0
+    """The kv_slowlog_* tools against real cinder 0.141.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this
@@ -50576,6 +51204,293 @@ class LiveCinderSlowlogTests(unittest.TestCase):
             "GET [<count>]",
             self._tool(self.authed, "kv_slowlog_help",
                        {}, 6))
+
+
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
+class LiveCinderLatencyTests(unittest.TestCase):
+    """The kv_latency_* tools against real cinder 0.141.0
+    instances, one --requirepass-protected and one not.
+
+    The fake server above proves the tool wiring; this
+    proves the commands themselves: monitoring disabled
+    by default, a BITCOUNT over a 2 MB string sampled as
+    the "command" event at a 1 ms threshold (LATEST /
+    HISTORY shaped into objects, GRAPH's bars, DOCTOR's
+    report), RESET counting a seen event again and an
+    unknown one never, the latency-monitor-threshold
+    CONFIG parameter moving at runtime (disable stops
+    sampling, cinder's refusal errors), atomic
+    composition with the no-samples GRAPH error recorded
+    in place, the raw honest errors (HISTOGRAM included),
+    and the NOAUTH gate. Runs on scratch ports 7818
+    (nopass) and 7819 (protected) with throwaway data
+    dirs under ~/tmp.
+    """
+
+    PORT = 7818
+    PROTECTED_PORT = 7819
+    DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-latency-data")
+    PROTECTED_DATA_DIR = os.path.join(
+        os.path.expanduser("~/tmp"),
+        "cinder-mcp-live-latency-protected-data")
+
+    @classmethod
+    def _start(cls, port, data_dir, extra):
+        shutil.rmtree(data_dir, ignore_errors=True)
+        proc = subprocess.Popen(
+            [CINDER_BIN, "--port", str(port),
+             "--data-dir", data_dir] + extra,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", port), timeout=0.5):
+                    return proc
+            except OSError:
+                time.sleep(0.1)
+        proc.terminate()
+        raise RuntimeError("cinder did not start on port %d"
+                           % port)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cinder = cls._start(cls.PORT, cls.DATA_DIR, [])
+        cls.protected = cls._start(
+            cls.PROTECTED_PORT, cls.PROTECTED_DATA_DIR,
+            ["--requirepass", "s3cret"])
+
+    @classmethod
+    def _stop(cls, proc, port, data_dir):
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", port), timeout=2) as sock:
+                sock.sendall(
+                    b"*3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n"
+                    b"$6\r\ns3cret\r\n"
+                    b"*1\r\n$8\r\nSHUTDOWN\r\n")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._stop(cls.cinder, cls.PORT, cls.DATA_DIR)
+        cls._stop(cls.protected, cls.PROTECTED_PORT,
+                  cls.PROTECTED_DATA_DIR)
+
+    def setUp(self):
+        self.server = MCPServer(RespClient("127.0.0.1", self.PORT))
+        self.protected_server = MCPServer(
+            RespClient("127.0.0.1", self.PROTECTED_PORT))
+        self.authed = MCPServer(RespClient(
+            "127.0.0.1", self.PROTECTED_PORT, password="s3cret"))
+
+    def _call(self, server, name, arguments, msg_id=1):
+        return server.handle_message({
+            "jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+
+    def _tool(self, server, name, arguments, msg_id=1):
+        reply = self._call(server, name, arguments, msg_id)
+        self.assertNotIn("error", reply, (name, arguments))
+        text = reply["result"]["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def test_latency_family(self):
+        try:
+            # Disabled by default: threshold 0, no
+            # samples, DOCTOR saying so, GRAPH erroring,
+            # RESET counting nothing.
+            self.assertEqual(
+                self._tool(self.server, "kv_config_get",
+                           {"patterns": ["latency*"]}),
+                {"latency-monitor-threshold": "0"})
+            self.assertEqual(
+                self._tool(self.server, "kv_latency_latest",
+                           {}, 2), [])
+            self.assertIn(
+                "disabled",
+                self._tool(self.server, "kv_latency_doctor",
+                           {}, 3))
+            self.assertEqual(
+                self._tool(self.server, "kv_latency_history",
+                           {"event": "fork"}, 4), [])
+            reply = self._call(
+                self.server, "kv_latency_graph",
+                {"event": "command"}, 5)
+            self.assertIn("No latency samples available",
+                          reply["error"]["message"])
+            self.assertEqual(
+                self._tool(self.server, "kv_latency_reset",
+                           {}, 6), 0)
+            self.assertIn(
+                "HISTOGRAM [<command> ...]",
+                self._tool(self.server, "kv_latency_help",
+                           {}, 7))
+            # At 1 ms a BITCOUNT over a 2 MB string is
+            # sampled as the "command" event.
+            self._tool(self.server, "kv_config_set",
+                       {"parameters": {
+                           "latency-monitor-threshold": 1}},
+                       8)
+            self.assertIn(
+                "No latency events",
+                self._tool(self.server, "kv_latency_doctor",
+                           {}, 9))
+            self._tool(self.server, "kv_setrange",
+                       {"key": "latkey", "offset": 2000000,
+                        "value": "x"}, 10)
+            latest = []
+            for attempt in range(50):
+                self._tool(self.server, "kv_bitcount",
+                           {"key": "latkey"}, 11 + attempt)
+                latest = self._tool(
+                    self.server, "kv_latency_latest", {}, 99)
+                if latest:
+                    break
+            self.assertEqual(len(latest), 1)
+            self.assertEqual(latest[0]["event"], "command")
+            self.assertLess(
+                abs(latest[0]["timestamp"] - time.time()),
+                120)
+            self.assertGreaterEqual(latest[0]["latest_ms"],
+                                    1)
+            self.assertGreaterEqual(latest[0]["max_ms"],
+                                    latest[0]["latest_ms"])
+            history = self._tool(
+                self.server, "kv_latency_history",
+                {"event": "COMMAND"}, 100)
+            self.assertGreaterEqual(len(history), 1)
+            self.assertTrue(all(
+                sample["latency_ms"] >= 1
+                for sample in history))
+            graph = self._tool(self.server, "kv_latency_graph",
+                               {"event": "command"}, 101)
+            self.assertTrue(graph.startswith(
+                "command - high "), graph)
+            self.assertIn("#", graph)
+            doctor = self._tool(self.server,
+                                "kv_latency_doctor", {}, 102)
+            self.assertIn("Event 'command'", doctor)
+            self.assertIn("highest", doctor)
+            # Atomic composition: LATEST/HISTORY shaped,
+            # RESET landing in place, the GRAPH behind it
+            # erroring in place.
+            atomic = self._tool(self.server, "kv_batch", {
+                "atomic": True, "ops": [
+                    {"op": "kv_latency_latest"},
+                    {"op": "kv_latency_history",
+                     "event": "command"},
+                    {"op": "kv_latency_reset",
+                     "events": ["command"]},
+                    {"op": "kv_latency_latest"},
+                    {"op": "kv_latency_graph",
+                     "event": "command"},
+                ]}, 103)
+            self.assertEqual(atomic["ok"], 4)
+            results = atomic["results"]
+            self.assertEqual(
+                results[0]["result"][0]["event"], "command")
+            self.assertGreaterEqual(
+                len(results[1]["result"]), 1)
+            self.assertEqual(results[2]["result"], 1)
+            self.assertEqual(results[3]["result"], [])
+            self.assertFalse(results[4]["ok"])
+            # The seen event keeps counting; an unknown
+            # one never does.
+            self.assertEqual(
+                self._tool(self.server, "kv_latency_reset",
+                           {}, 104), 1)
+            self.assertEqual(
+                self._tool(self.server, "kv_latency_reset",
+                           {"events": ["fork"]}, 105), 0)
+            # Back to disabled: the same heavy command
+            # records nothing.
+            self._tool(self.server, "kv_config_set",
+                       {"parameters": {
+                           "latency-monitor-threshold": 0}},
+                       106)
+            self._tool(self.server, "kv_bitcount",
+                       {"key": "latkey"}, 107)
+            self.assertEqual(
+                self._tool(self.server, "kv_latency_latest",
+                           {}, 108), [])
+            # Cinder's refusals and the raw honest errors.
+            for msg_id, value in ((109, -1), (110, "abc")):
+                reply = self._call(
+                    self.server, "kv_config_set",
+                    {"parameters": {
+                        "latency-monitor-threshold": value}},
+                    msg_id)
+                self.assertIn(
+                    "want a non-negative integer number "
+                    "of milliseconds",
+                    reply["error"]["message"], value)
+            raw = _RawResp(self.PORT)
+            try:
+                for args, fragment in (
+                        (("LATENCY", "HISTOGRAM"),
+                         "not supported"),
+                        (("LATENCY", "BOGUS"),
+                         "Unknown subcommand"),
+                        (("LATENCY",),
+                         "wrong number of arguments"),
+                        (("LATENCY", "LATEST", "extra"),
+                         "Unknown subcommand")):
+                    kind, message = raw.cmd(*args)
+                    self.assertEqual(kind, "ERR", args)
+                    self.assertIn(fragment, message, args)
+            finally:
+                raw.close()
+        finally:
+            # Never leave the shared instance sampling or
+            # holding the 2 MB key.
+            try:
+                self._tool(self.server, "kv_config_set",
+                           {"parameters": {
+                               "latency-monitor-threshold":
+                                   0}}, 199)
+                self._tool(self.server, "kv_del",
+                           {"key": "latkey"}, 200)
+                self._tool(self.server, "kv_latency_reset",
+                           {}, 201)
+            except Exception:
+                pass
+
+    def test_protected_server(self):
+        for msg_id, name, arguments in (
+                (1, "kv_latency_latest", {}),
+                (2, "kv_latency_history",
+                 {"event": "command"}),
+                (3, "kv_latency_graph",
+                 {"event": "command"}),
+                (4, "kv_latency_doctor", {}),
+                (5, "kv_latency_reset", {}),
+                (6, "kv_latency_help", {})):
+            reply = self._call(
+                self.protected_server, name, arguments,
+                msg_id)
+            self.assertIn("NOAUTH",
+                          reply["error"]["message"],
+                          (name, arguments))
+        self.assertEqual(
+            self._tool(self.authed, "kv_latency_latest", {},
+                       7), [])
+        self.assertIn(
+            "LATEST",
+            self._tool(self.authed, "kv_latency_help", {}, 8))
 
 
 if __name__ == "__main__":
