@@ -60,11 +60,13 @@ RESOURCES = [
             "rejected_calls since 0.150.0), "
             "per-error-code errorstats (0.148.0) and "
             "per-command latencystats percentiles "
-            "(0.151.0), "
+            "(0.151.0), live connected/blocked client "
+            "counts (0.153.0), "
             "and AOF fsync policy. Appends this server's "
             "per-tool latency metrics for the current session. Pass "
-            "?section=<name> (server, keyspace, replication, "
-            "commandstats, errorstats or latencystats; repeat it or comma-separate names for "
+            "?section=<name> (server, clients, keyspace, "
+            "replication, commandstats, latencystats or "
+            "errorstats; repeat it or comma-separate names for "
             "several sections at once, answered in cinder's "
             "canonical order) for just those sections instead of "
             "the whole output, filtered server-side since cinder "
@@ -261,7 +263,7 @@ def _info_sections(uri):
     once. Names are matched case-insensitively against the
     `# Name` headers in cinder's INFO output; an empty name
     fails, and at most 16 names may be asked for (cinder
-    emits six sections plus the all/default/everything
+    emits seven sections plus the all/default/everything
     aliases)."""
     query = urlparse(uri).query
     raw = parse_qs(query).get("section")
@@ -285,8 +287,8 @@ def _extract_info_sections(text, sections):
     """The named `# Section` blocks of cinder's INFO output,
     headers and bodies, as cinder printed them, in the
     reply's order (cinder 0.146.0 answers canonical
-    server/keyspace/replication/commandstats/errorstats/
-    latencystats order whatever
+    server/clients/keyspace/replication/commandstats/
+    latencystats/errorstats order whatever
     order they were asked in, duplicates collapsed). The
     sections are asked for server-side, but an older cinder
     answers the whole output whatever it is given, so the

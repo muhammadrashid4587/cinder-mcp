@@ -6449,6 +6449,13 @@ def _audit_config_resetstat(client, op):
     histograms they derive from — an older cinder
     reports no such lines and gets no invented count,
     and the probe's own INFO line is not in its reply. The
+    clients counts (connected_clients/blocked_clients,
+    cinder 0.153.0) are live state, not statistics, so
+    the reset leaves them alone; when the probe reports
+    them the audit names them as standing (the probe's
+    own connection subtracted from connected, as with
+    the connection counter), and an older cinder that
+    reports no such fields gets no invented count. The
     connection/network counters
     (total_connections_received, total_net_input_bytes,
     total_net_output_bytes; cinder 0.145.0) do: the INFO
@@ -6569,6 +6576,29 @@ def _audit_config_resetstat(client, op):
     latency_commands = sum(
         1 for key in fields
         if key.startswith("latency_percentiles_usec_"))
+    # Clients state held before the audit, from the same
+    # probe (cinder 0.153.0): connected/blocked normal
+    # clients, state the reset does not zero. The probe's
+    # own connection is one of the connected; it is not
+    # blocked. Absent or malformed fields (older cinder)
+    # name nothing — never an invented zero.
+    clients_part = ""
+    if ("connected_clients" in fields
+            and "blocked_clients" in fields):
+        try:
+            connected = int(fields["connected_clients"])
+            blocked = int(fields["blocked_clients"])
+        except ValueError:
+            connected = blocked = -1
+        if connected >= 0 and blocked >= 0:
+            clients_part = (
+                "; INFO clients state stands (resetstat "
+                "does not zero it): %d connected "
+                "client%s, %d blocked, this audit's own "
+                "probe connection excluded"
+                % (max(0, connected - 1),
+                   "" if max(0, connected - 1) == 1 else "s",
+                   blocked))
     histogram = client.command("LATENCY", "HISTOGRAM") or []
     hist_commands = 0
     hist_calls = 0
@@ -6609,7 +6639,7 @@ def _audit_config_resetstat(client, op):
         "%d network output byte%s, this audit's own probes "
         "excluded; no key changes, and the slow log and "
         "latency samples stand (they have their own "
-        "RESETs)")
+        "RESETs)" + clients_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,

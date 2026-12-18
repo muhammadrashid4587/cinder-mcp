@@ -1792,7 +1792,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.151.0")),
+                     ("version", self._bulk("0.153.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -8674,12 +8674,12 @@ class FakeCinder(threading.Thread):
             # INFO [section ...] (cinder 0.146.0, commandstats
             # 0.147.0, errorstats 0.148.0, failed_calls
             # 0.149.0, rejected_calls 0.150.0, latencystats
-            # 0.151.0): no argument, or
+            # 0.151.0, clients 0.153.0): no argument, or
             # all/default/everything anywhere in the ask,
             # answers every section; named sections answer
-            # just those blocks in canonical server/keyspace/
-            # replication/commandstats/errorstats/
-            # latencystats order
+            # just those blocks in canonical server/clients/
+            # keyspace/replication/commandstats/
+            # latencystats/errorstats order
             # whatever order they were
             # asked in, duplicates collapsed; a name cinder
             # does not emit contributes nothing, so an
@@ -8761,6 +8761,25 @@ class FakeCinder(threading.Thread):
                         self.stats_net_output_bytes,
                         self.stats_threadpool_jobs,
                         self.stats_aof_flushes)),
+                # Clients (0.153.0): live normal-client
+                # counts off the connection table — every
+                # registered connection here is a normal
+                # client (the fake has no replica links),
+                # blocked the subset parked on a blocking
+                # command (state["blocked"], the B flag); a
+                # pause-held command is not blocked. State,
+                # not statistics: RESETSTAT leaves it alone.
+                "clients": (
+                    "# Clients\r\n"
+                    "connected_clients:%d\r\n"
+                    "blocked_clients:%d\r\n" % (
+                        len([c for c in
+                             self._clients.values()
+                             if not c.get("dead")]),
+                        len([c for c in
+                             self._clients.values()
+                             if not c.get("dead")
+                             and c.get("blocked")]))),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -8778,9 +8797,9 @@ class FakeCinder(threading.Thread):
                     "role:master\r\n"
                     "connected_replicas:0\r\n"),
                 "commandstats": "# Commandstats\r\n" + stat_lines,
-                "errorstats": "# Errorstats\r\n" + error_lines,
                 "latencystats": (
                     "# Latencystats\r\n" + latency_lines),
+                "errorstats": "# Errorstats\r\n" + error_lines,
             }
             wanted = [arg.lower() for arg in args]
             if not wanted or any(
@@ -28153,7 +28172,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.151.0")
+        self.assertEqual(hello["version"], "0.153.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -30267,6 +30286,125 @@ class McpTests(unittest.TestCase):
         self.assertIn("'latencystats' is not reported",
                       str(caught.exception))
 
+    def test_info_clients_present_and_absent(self):
+        # clients (cinder 0.153.0): connected_clients /
+        # blocked_clients parse as ints, in wire order; a
+        # value that does not parse stays the string sent.
+        # On an older cinder the section is absent — not
+        # empty, not zeroed — and asking for it fails as
+        # not reported, naming the sections there are.
+        from cinder_mcp.tools import _info_result
+        newer = _info_result(
+            "# Server\r\ncinder_version:0.153.0\r\n"
+            "# Clients\r\nconnected_clients:3\r\n"
+            "blocked_clients:1\r\n",
+            section="clients")
+        self.assertEqual(
+            newer, {"connected_clients": 3,
+                    "blocked_clients": 1})
+        self.assertEqual(
+            list(newer),
+            ["connected_clients", "blocked_clients"])
+        odd = _info_result(
+            "# Clients\r\nconnected_clients:soon\r\n"
+            "blocked_clients:0\r\n", section="CLIENTS")
+        self.assertEqual(odd["connected_clients"], "soon")
+        self.assertEqual(odd["blocked_clients"], 0)
+        older = _info_result(
+            "# Server\r\ncinder_version:0.152.0\r\n"
+            "# Keyspace\r\nkeys:0\r\n")
+        self.assertNotIn("clients", older)
+        with self.assertRaises(ValueError) as caught:
+            _info_result(
+                "# Server\r\ncinder_version:0.152.0\r\n",
+                section="clients")
+        self.assertIn("'clients' is not reported",
+                      str(caught.exception))
+        self.assertIn("server", str(caught.exception))
+
+    def test_info_clients_fake_audit_and_reset(self):
+        # Against the fake (cinder 0.153.0 surface): the
+        # asking connection counts itself, a BLPOP-parked
+        # connection raises blocked_clients, the sections
+        # answer in canonical order, the resource serves
+        # the section raw, the write-safety audit names
+        # the clients state as standing under RESETSTAT
+        # (its own probe connection excluded), and
+        # RESETSTAT itself leaves the counts alone.
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+        def wait_drained():
+            # Short-lived tool connections unregister
+            # asynchronously; exact counts need them gone.
+            deadline = time.time() + 5
+            while self.fake._clients:
+                self.assertLess(time.time(), deadline)
+                time.sleep(0.01)
+        wait_drained()
+        self.assertEqual(
+            tool("kv_info", {"section": "clients"}, 1),
+            {"connected_clients": 1, "blocked_clients": 0})
+        both = tool("kv_info", {
+            "sections": ["clients", "server", "clients"]}, 2)
+        self.assertEqual(list(both), ["server", "clients"])
+        reply = self._call("resources/read", 3, {
+            "uri": "cinder://info?section=clients"})
+        self.assertNotIn("error", reply)
+        raw = reply["result"]["contents"][0]["text"]
+        self.assertIn("# Clients", raw)
+        self.assertIn("connected_clients:1", raw)
+        self.assertIn("blocked_clients:0", raw)
+        self.assertNotIn("# Server", raw)
+        # A parked BLPOP is a second, blocked client.
+        blocker = socket.create_connection(
+            ("127.0.0.1", self.fake.port), timeout=5)
+        try:
+            blocker.sendall(
+                b"*3\r\n$5\r\nBLPOP\r\n"
+                b"$13\r\nclients:empty\r\n$1\r\n5\r\n")
+            deadline = time.time() + 5
+            while not any(c.get("blocked")
+                          for c in
+                          self.fake._clients.values()):
+                self.assertLess(time.time(), deadline)
+                time.sleep(0.01)
+            self.assertEqual(
+                tool("kv_info", {"section": "clients"}, 4),
+                {"connected_clients": 2,
+                 "blocked_clients": 1})
+            tool("kv_rpush", {"key": "clients:empty",
+                              "elements": ["v"]}, 5)
+            self.assertIn(b"clients:empty",
+                          blocker.recv(4096))
+        finally:
+            blocker.close()
+        # Audit names the standing state; RESETSTAT does
+        # not zero it (the next ask still counts itself).
+        wait_drained()
+        tool("kv_set", {"key": "k", "value": "v"}, 6)
+        wait_drained()
+        text = self._call("prompts/get", 7, {
+            "name": "write-safety", "arguments": {
+                "plan": json.dumps(
+                    [{"op": "kv_config_resetstat"}])}},
+        )["result"]["messages"][0]["content"]["text"]
+        self.assertIn("INFO clients state stands", text)
+        self.assertIn("0 connected clients, 0 blocked",
+                      text)
+        self.assertEqual(tool("kv_config_resetstat", {}, 8),
+                         "OK")
+        wait_drained()
+        self.assertEqual(
+            tool("kv_info", {"section": "clients"}, 9),
+            {"connected_clients": 1, "blocked_clients": 0})
+
     def test_info_stat_lines_malformed_stay_strings(self):
         # A stat line that does not parse cleanly stays the
         # string cinder sent, like any other unparseable
@@ -30448,16 +30586,17 @@ class McpTests(unittest.TestCase):
             "keys": 0, "keyspace_hits": 0,
             "keyspace_misses": 0, "expired_keys": 0,
             "evicted_keys": 0})
-        # All six sections in cinder's canonical order
-        # (commandstats since 0.147.0, errorstats since
-        # 0.148.0, latencystats since 0.151.0), and the
+        # All seven sections in cinder's canonical order
+        # (clients since 0.153.0, commandstats since
+        # 0.147.0, latencystats since 0.151.0, errorstats
+        # since 0.148.0), and the
         # stat sections are empty: the recorder runs after
         # dispatch, so this INFO is not in its own reply,
         # and it is not an error.
         self.assertEqual(
             list(info),
-            ["server", "keyspace", "replication",
-             "commandstats", "errorstats", "latencystats"])
+            ["server", "clients", "keyspace", "replication",
+             "commandstats", "latencystats", "errorstats"])
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -30530,9 +30669,9 @@ class McpTests(unittest.TestCase):
             whole = tool("kv_info", {"section": alias}, msg_id)
             self.assertEqual(
                 list(whole),
-                ["server", "keyspace", "replication",
-                 "commandstats", "errorstats",
-                 "latencystats"], alias)
+                ["server", "clients", "keyspace",
+                 "replication", "commandstats",
+                 "latencystats", "errorstats"], alias)
         # Commandstats (cinder 0.147.0) and several sections
         # at once (0.146.0): after a reset, a SET and two
         # GETs (one a miss) are the whole history besides
@@ -30600,8 +30739,8 @@ class McpTests(unittest.TestCase):
                      {"sections": ["bogus", "all"]}, 56)
         self.assertEqual(
             list(whole),
-            ["server", "keyspace", "replication",
-             "commandstats", "errorstats", "latencystats"])
+            ["server", "clients", "keyspace", "replication",
+             "commandstats", "latencystats", "errorstats"])
         for msg_id, sections in (
                 (57, ["server", "bogus"]),
                 (58, ["bogus", "also-bad"])):
@@ -36089,8 +36228,10 @@ class McpTests(unittest.TestCase):
         keyspace hit/miss and expired/evicted counters
         (0.144.0), the connection/network counters
         (0.145.0), the commandstats lines (0.147.0), the
-        errorstats lines (0.148.0), and the latencystats
-        lines (0.151.0) move with every
+        errorstats lines (0.148.0), the latencystats
+        lines (0.151.0), and the clients counts
+        (0.153.0; lingering short-lived connections
+        drain asynchronously) move with every
         command, lookup, connection, and error a scan
         issues, so they differ by batch size by
         construction — as they would against real cinder —
@@ -36107,7 +36248,8 @@ class McpTests(unittest.TestCase):
             r"(total_commands_processed|keyspace_hits|"
             r"keyspace_misses|expired_keys|evicted_keys|"
             r"total_connections_received|"
-            r"total_net_input_bytes|total_net_output_bytes)"
+            r"total_net_input_bytes|total_net_output_bytes|"
+            r"connected_clients|blocked_clients)"
             r":\d+",
             r"\1:N", text)
 
@@ -52464,13 +52606,13 @@ class LiveCinderConfigTests(unittest.TestCase):
             self._tool(self.server, "kv_get",
                        {"key": "statk"}, 27), "v")
         info = self._tool(self.server, "kv_info", {}, 28)
-        # At least 0.151.0 (INFO latencystats); the
+        # At least 0.153.0 (INFO clients); the
         # live binary moves with cinder's own releases, so
         # no exact version is pinned here.
         self.assertGreaterEqual(
             tuple(int(part) for part in
                   info["server"]["cinder_version"].split(".")),
-            (0, 151, 0))
+            (0, 153, 0))
         # The connection/network counters (0.145.0) are
         # held too, this INFO's own connection and request
         # bytes included, its reply not yet written.
@@ -52487,17 +52629,31 @@ class LiveCinderConfigTests(unittest.TestCase):
         self.assertIn("expired_keys", info["keyspace"])
         self.assertIn("evicted_keys", info["keyspace"])
         self.assertIn("role", info["replication"])
-        # Commandstats (0.147.0), errorstats (0.148.0)
-        # and latencystats (0.151.0) are the fourth, fifth
-        # and sixth sections, in canonical order, with
+        # Clients (0.153.0) is the second section and
+        # commandstats (0.147.0), latencystats (0.151.0)
+        # and errorstats (0.148.0) the fifth, sixth and
+        # seventh, in canonical order, with
         # the SET/GET above recorded
         # as parsed call/usec objects; this INFO is not in
         # its own reply, the recorder running after dispatch
         # (earlier INFO reads in this class may be).
         self.assertEqual(
             list(info),
-            ["server", "keyspace", "replication",
-             "commandstats", "errorstats", "latencystats"])
+            ["server", "clients", "keyspace", "replication",
+             "commandstats", "latencystats", "errorstats"])
+        # Clients (0.153.0): this INFO's own connection
+        # counts, blocked is its subset, both ints.
+        self.assertIsInstance(
+            info["clients"]["connected_clients"], int)
+        self.assertGreaterEqual(
+            info["clients"]["connected_clients"], 1)
+        self.assertIsInstance(
+            info["clients"]["blocked_clients"], int)
+        self.assertGreaterEqual(
+            info["clients"]["blocked_clients"], 0)
+        self.assertLessEqual(
+            info["clients"]["blocked_clients"],
+            info["clients"]["connected_clients"])
         for name in ("latency_percentiles_usec_set",
                      "latency_percentiles_usec_get"):
             entry = info["latencystats"][name]
