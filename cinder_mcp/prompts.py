@@ -60,6 +60,7 @@ prompt says so.
 import bisect
 import json
 import math
+import re
 import time
 
 from .resp import RespError, encode_command
@@ -6030,7 +6031,8 @@ def _audit_client_unblock(client, op):
            else "as its own timeout would"))
 
 
-# The parameters cinder 0.142.0 knows, split by whether
+# The parameters cinder knows (latency-tracking-info-
+# percentiles by 0.155.0), split by whether
 # CONFIG SET can move them at runtime. The audit judges a
 # kv_config_set against these and the live values, mirroring
 # cinder's own validation, without ever sending the SET.
@@ -6038,9 +6040,35 @@ _CONFIG_SETTABLE = ("appendfsync", "requirepass", "masterauth",
                     "max-entries", "slowlog-log-slower-than",
                     "slowlog-max-len",
                     "latency-monitor-threshold",
-                    "latency-tracking")
+                    "latency-tracking",
+                    "latency-tracking-info-percentiles")
 _CONFIG_FIXED = ("port", "dir", "databases", "appendonly",
                  "repl-backlog-size", "threads")
+
+
+def _percentiles_value(value):
+    """Canonical latency-tracking-info-percentiles value, or
+    None when cinder would refuse it: 1 to 16
+    space-separated percentiles, each above 0 and at most
+    100, with at most 6 decimal places (live cinder
+    0.155.0). Canonical form drops trailing zeros and a
+    bare leading dot gains its zero (50.0 -> 50, .5 ->
+    0.5), order and duplicates kept, as cinder reads it
+    back."""
+    parts = str(value).split()
+    if not 1 <= len(parts) <= 16:
+        return None
+    out = []
+    for part in parts:
+        if not re.fullmatch(r"(\d+(\.\d*)?|\.\d+)", part):
+            return None
+        if "." in part and len(part.split(".")[1]) > 6:
+            return None
+        number = float(part)
+        if not 0 < number <= 100:
+            return None
+        out.append(("%.6f" % number).rstrip("0").rstrip("."))
+    return " ".join(out)
 
 
 def _audit_config_set(client, op):
@@ -6085,6 +6113,13 @@ def _audit_config_set(client, op):
     counts already gathered stay, and kv_latency_reset
     never clears them); turning it on or a no-op is safe,
     and a value other than yes/no is risky would-fail.
+    Moving latency-tracking-info-percentiles only changes
+    which percentiles kv_info latencystats reports (the
+    histograms keep recording either way), so a valid
+    list is safe and an invalid one risky would-fail,
+    judged by cinder's own rule: 1 to 16 space-separated
+    percentiles, each above 0 and at most 100, with at
+    most 6 decimal places.
     The probe is a snapshot: the
     configuration and the key count can move between the
     audit and the run."""
@@ -6365,6 +6400,30 @@ def _audit_config_set(client, op):
                     "per-command latency histogram "
                     "recording")
             continue
+        if name == "latency-tracking-info-percentiles":
+            wanted = _percentiles_value(value)
+            if wanted is None:
+                verdict = "risky"
+                would_fail = True
+                fragments.append(
+                    "latency-tracking-info-percentiles %r "
+                    "is refused: want 1 to 16 "
+                    "space-separated percentiles, each "
+                    "above 0 and at most 100, with at "
+                    "most 6 decimal places" % value)
+            elif wanted == _percentiles_value(now):
+                fragments.append(
+                    "latency-tracking-info-percentiles "
+                    "already %s, no-op" % wanted)
+            else:
+                fragments.append(
+                    "latency-tracking-info-percentiles "
+                    "%s -> %s changes which percentiles "
+                    "kv_info latencystats reports; the "
+                    "histograms keep recording either way"
+                    % (_percentiles_value(now) or now,
+                       wanted))
+            continue
         # requirepass / masterauth: judge the move, never
         # print either value.
         if value == now:
@@ -6450,12 +6509,17 @@ def _audit_config_resetstat(client, op):
     reports no such lines and gets no invented count,
     and the probe's own INFO line is not in its reply. The
     clients counts (connected_clients/blocked_clients,
-    cinder 0.153.0) are live state, not statistics, so
-    the reset leaves them alone; when the probe reports
-    them the audit names them as standing (the probe's
-    own connection subtracted from connected, as with
-    the connection counter), and an older cinder that
-    reports no such fields gets no invented count. The
+    cinder 0.153.0, tracking_clients since 0.154.0,
+    watching_clients since 0.155.0) are
+    live state, not statistics, so the reset leaves them
+    alone; when the probe reports them the audit names
+    them as standing (the probe's own connection
+    subtracted from connected, as with the connection
+    counter; the probe neither tracks nor watches, so
+    those need no subtraction), and an older cinder that
+    reports no such field gets no invented count for it
+    — a missing or malformed tracking_clients /
+    watching_clients is omitted, not zeroed. The
     connection/network counters
     (total_connections_received, total_net_input_bytes,
     total_net_output_bytes; cinder 0.145.0) do: the INFO
@@ -6577,11 +6641,14 @@ def _audit_config_resetstat(client, op):
         1 for key in fields
         if key.startswith("latency_percentiles_usec_"))
     # Clients state held before the audit, from the same
-    # probe (cinder 0.153.0): connected/blocked normal
-    # clients, state the reset does not zero. The probe's
-    # own connection is one of the connected; it is not
-    # blocked. Absent or malformed fields (older cinder)
-    # name nothing — never an invented zero.
+    # probe (cinder 0.153.0; tracking_clients 0.154.0,
+    # watching_clients 0.155.0): connected/blocked/
+    # tracking/watching normal clients, state the reset
+    # does not zero. The probe's own connection is one of
+    # the connected; it is not blocked, tracking or
+    # watching. Absent or malformed fields (older cinder)
+    # name nothing for that field — never an invented
+    # zero; each is named only when reported cleanly.
     clients_part = ""
     if ("connected_clients" in fields
             and "blocked_clients" in fields):
@@ -6590,15 +6657,25 @@ def _audit_config_resetstat(client, op):
             blocked = int(fields["blocked_clients"])
         except ValueError:
             connected = blocked = -1
+        tracking_part = ""
+        for field, label in (("tracking_clients", "tracking"),
+                             ("watching_clients", "watching")):
+            if field in fields:
+                try:
+                    count = int(fields[field])
+                except ValueError:
+                    count = -1
+                if count >= 0:
+                    tracking_part += ", %d %s" % (count, label)
         if connected >= 0 and blocked >= 0:
             clients_part = (
                 "; INFO clients state stands (resetstat "
                 "does not zero it): %d connected "
-                "client%s, %d blocked, this audit's own "
+                "client%s, %d blocked%s, this audit's own "
                 "probe connection excluded"
                 % (max(0, connected - 1),
                    "" if max(0, connected - 1) == 1 else "s",
-                   blocked))
+                   blocked, tracking_part))
     histogram = client.command("LATENCY", "HISTOGRAM") or []
     hist_commands = 0
     hist_calls = 0

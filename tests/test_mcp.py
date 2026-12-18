@@ -414,6 +414,10 @@ class FakeCinder(threading.Thread):
         # in cinder; LATENCY RESET and tracking-off never
         # clear, CONFIG RESETSTAT (0.143.0) does.
         self.config_latency_tracking = True
+        # latency-tracking-info-percentiles (live cinder
+        # 0.155.0): which percentiles INFO latencystats
+        # reports, canonical space-separated form.
+        self.config_latency_percentiles = "50 99 99.9"
         self.latency_histograms = {}
         # INFO commandstats state (cinder 0.147.0): per-command
         # [calls, total usec, failed calls, rejected calls]
@@ -1196,6 +1200,7 @@ class FakeCinder(threading.Thread):
         # Keys this connection watches, key -> the version each had
         # when WATCH ran; EXEC aborts when any of them moved.
         watched = {}
+        state["watched"] = watched
         try:
             while True:
                 try:
@@ -1792,7 +1797,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.153.0")),
+                     ("version", self._bulk("0.155.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -3881,8 +3886,10 @@ class FakeCinder(threading.Thread):
                     "    masterauth, max-entries, "
                     "slowlog-log-slower-than,",
                     "    slowlog-max-len, "
-                    "latency-monitor-threshold and",
-                    "    latency-tracking. port, dir, "
+                    "latency-monitor-threshold,",
+                    "    latency-tracking and",
+                    "    latency-tracking-info-percentiles. "
+                    "port, dir, ",
                     "databases,",
                     "    appendonly, repl-backlog-size and "
                     "threads are",
@@ -3936,6 +3943,8 @@ class FakeCinder(threading.Thread):
                     ("latency-tracking",
                      "yes" if self.config_latency_tracking
                      else "no"),
+                    ("latency-tracking-info-percentiles",
+                     self.config_latency_percentiles),
                 ]
                 matched = [
                     (param, value) for param, value in params
@@ -4045,6 +4054,22 @@ class FakeCinder(threading.Thread):
                                 "for CONFIG SET "
                                 "'latency-tracking': want "
                                 "yes or no\r\n" % value)
+                    elif lowered == \
+                            "latency-tracking-info-" \
+                            "percentiles":
+                        from cinder_mcp.prompts import \
+                            _percentiles_value
+                        if _percentiles_value(value) is None:
+                            return (
+                                "-ERR Invalid argument '%s' "
+                                "for CONFIG SET "
+                                "'latency-tracking-info-"
+                                "percentiles': want 1 to 16 "
+                                "space-separated "
+                                "percentiles, each above 0 "
+                                "and at most 100, with at "
+                                "most 6 decimal places\r\n"
+                                % value)
                     elif lowered not in ("requirepass",
                                          "masterauth"):
                         return ("-ERR Unknown option or "
@@ -4076,6 +4101,13 @@ class FakeCinder(threading.Thread):
                     elif lowered == "latency-tracking":
                         self.config_latency_tracking = \
                             value.lower() == "yes"
+                    elif lowered == \
+                            "latency-tracking-info-" \
+                            "percentiles":
+                        from cinder_mcp.prompts import \
+                            _percentiles_value
+                        self.config_latency_percentiles = \
+                            _percentiles_value(value)
                     else:
                         self.config_masterauth = value
                 return "+OK\r\n"
@@ -8728,19 +8760,19 @@ class FakeCinder(threading.Thread):
                     if seen >= rank:
                         return float(bucket)
                 return float(max(buckets))
+            pct_names = \
+                self.config_latency_percentiles.split()
             latency_lines = "".join(
-                "latency_percentiles_usec_%s:p50=%.2f,"
-                "p99=%.2f,p99.9=%.2f\r\n" % (
+                "latency_percentiles_usec_%s:%s\r\n" % (
                     cmd_name.lower(),
-                    _percentile(
-                        self.latency_histograms[cmd_name],
-                        50),
-                    _percentile(
-                        self.latency_histograms[cmd_name],
-                        99),
-                    _percentile(
-                        self.latency_histograms[cmd_name],
-                        99.9))
+                    ",".join(
+                        "p%s=%.3f" % (
+                            pct_name,
+                            _percentile(
+                                self.latency_histograms[
+                                    cmd_name],
+                                float(pct_name)))
+                        for pct_name in pct_names))
                 for cmd_name in self._HISTOGRAM_COMMANDS
                 if cmd_name in self.latency_histograms
                 and self.latency_histograms[cmd_name][0])
@@ -8761,25 +8793,43 @@ class FakeCinder(threading.Thread):
                         self.stats_net_output_bytes,
                         self.stats_threadpool_jobs,
                         self.stats_aof_flushes)),
-                # Clients (0.153.0): live normal-client
-                # counts off the connection table — every
-                # registered connection here is a normal
-                # client (the fake has no replica links),
-                # blocked the subset parked on a blocking
-                # command (state["blocked"], the B flag); a
-                # pause-held command is not blocked. State,
-                # not statistics: RESETSTAT leaves it alone.
+                # Clients (0.153.0; tracking_clients
+                # 0.154.0, watching_clients 0.155.0):
+                # live normal-client counts off
+                # the connection table — every registered
+                # connection here is a normal client (the
+                # fake has no replica links), blocked the
+                # subset parked on a blocking command
+                # (state["blocked"], the B flag; a
+                # pause-held command is not blocked) and
+                # tracking the subset with CLIENT TRACKING
+                # on (state["tracking"], the t flag; a
+                # redirect target alone does not count) and
+                # watching the subset with a non-empty
+                # WATCH set (state["watched"]).
+                # State, not statistics: RESETSTAT leaves
+                # it alone.
                 "clients": (
                     "# Clients\r\n"
                     "connected_clients:%d\r\n"
-                    "blocked_clients:%d\r\n" % (
+                    "blocked_clients:%d\r\n"
+                    "tracking_clients:%d\r\n"
+                    "watching_clients:%d\r\n" % (
                         len([c for c in
                              self._clients.values()
                              if not c.get("dead")]),
                         len([c for c in
                              self._clients.values()
                              if not c.get("dead")
-                             and c.get("blocked")]))),
+                             and c.get("blocked")]),
+                        len([c for c in
+                             self._clients.values()
+                             if not c.get("dead")
+                             and c.get("tracking")]),
+                        len([c for c in
+                             self._clients.values()
+                             if not c.get("dead")
+                             and c.get("watched")]))),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -28172,7 +28222,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.153.0")
+        self.assertEqual(hello["version"], "0.155.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -29762,7 +29812,8 @@ class McpTests(unittest.TestCase):
              "max-entries", "repl-backlog-size", "threads",
              "slowlog-log-slower-than", "slowlog-max-len",
              "latency-monitor-threshold",
-             "latency-tracking"])
+             "latency-tracking",
+             "latency-tracking-info-percentiles"])
         self.assertEqual(everything["databases"], "1")
         self.assertEqual(
             everything["slowlog-log-slower-than"], "10000")
@@ -30287,29 +30338,54 @@ class McpTests(unittest.TestCase):
                       str(caught.exception))
 
     def test_info_clients_present_and_absent(self):
-        # clients (cinder 0.153.0): connected_clients /
-        # blocked_clients parse as ints, in wire order; a
-        # value that does not parse stays the string sent.
-        # On an older cinder the section is absent — not
-        # empty, not zeroed — and asking for it fails as
-        # not reported, naming the sections there are.
+        # clients (cinder 0.153.0; tracking_clients
+        # 0.154.0, watching_clients 0.155.0): the counts
+        # parse as ints, in wire order; a value that does
+        # not parse stays the string sent. A 0.153.0
+        # section has no tracking/watching counts and a
+        # 0.154.0 one no watching count — absent, never an
+        # invented zero. On a still older cinder the
+        # section is
+        # absent — not empty, not zeroed — and asking for
+        # it fails as not reported, naming the sections
+        # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.153.0\r\n"
+            "# Server\r\ncinder_version:0.155.0\r\n"
             "# Clients\r\nconnected_clients:3\r\n"
-            "blocked_clients:1\r\n",
+            "blocked_clients:1\r\n"
+            "tracking_clients:2\r\n"
+            "watching_clients:1\r\n",
             section="clients")
         self.assertEqual(
             newer, {"connected_clients": 3,
-                    "blocked_clients": 1})
+                    "blocked_clients": 1,
+                    "tracking_clients": 2,
+                    "watching_clients": 1})
         self.assertEqual(
             list(newer),
-            ["connected_clients", "blocked_clients"])
+            ["connected_clients", "blocked_clients",
+             "tracking_clients", "watching_clients"])
+        mid = _info_result(
+            "# Clients\r\nconnected_clients:1\r\n"
+            "blocked_clients:0\r\n", section="clients")
+        self.assertNotIn("tracking_clients", mid)
+        self.assertNotIn("watching_clients", mid)
+        mid2 = _info_result(
+            "# Clients\r\nconnected_clients:1\r\n"
+            "blocked_clients:0\r\n"
+            "tracking_clients:0\r\n", section="clients")
+        self.assertNotIn("watching_clients", mid2)
         odd = _info_result(
             "# Clients\r\nconnected_clients:soon\r\n"
-            "blocked_clients:0\r\n", section="CLIENTS")
+            "blocked_clients:0\r\n"
+            "tracking_clients:many\r\n"
+            "watching_clients:soon\r\n",
+            section="CLIENTS")
         self.assertEqual(odd["connected_clients"], "soon")
         self.assertEqual(odd["blocked_clients"], 0)
+        self.assertEqual(odd["tracking_clients"], "many")
+        self.assertEqual(odd["watching_clients"], "soon")
         older = _info_result(
             "# Server\r\ncinder_version:0.152.0\r\n"
             "# Keyspace\r\nkeys:0\r\n")
@@ -30350,7 +30426,9 @@ class McpTests(unittest.TestCase):
         wait_drained()
         self.assertEqual(
             tool("kv_info", {"section": "clients"}, 1),
-            {"connected_clients": 1, "blocked_clients": 0})
+            {"connected_clients": 1, "blocked_clients": 0,
+             "tracking_clients": 0,
+                 "watching_clients": 0})
         both = tool("kv_info", {
             "sections": ["clients", "server", "clients"]}, 2)
         self.assertEqual(list(both), ["server", "clients"])
@@ -30361,6 +30439,8 @@ class McpTests(unittest.TestCase):
         self.assertIn("# Clients", raw)
         self.assertIn("connected_clients:1", raw)
         self.assertIn("blocked_clients:0", raw)
+        self.assertIn("tracking_clients:0", raw)
+        self.assertIn("watching_clients:0", raw)
         self.assertNotIn("# Server", raw)
         # A parked BLPOP is a second, blocked client.
         blocker = socket.create_connection(
@@ -30378,13 +30458,79 @@ class McpTests(unittest.TestCase):
             self.assertEqual(
                 tool("kv_info", {"section": "clients"}, 4),
                 {"connected_clients": 2,
-                 "blocked_clients": 1})
+                 "blocked_clients": 1,
+                 "tracking_clients": 0,
+                 "watching_clients": 0})
             tool("kv_rpush", {"key": "clients:empty",
                               "elements": ["v"]}, 5)
             self.assertIn(b"clients:empty",
                           blocker.recv(4096))
         finally:
             blocker.close()
+        # A connection with CLIENT TRACKING on is the
+        # tracking subset (cinder 0.154.0); turning it off
+        # drops the count, and an atomic batch that turns
+        # tracking on counts its own connection.
+        wait_drained()
+        tracker = socket.create_connection(
+            ("127.0.0.1", self.fake.port), timeout=5)
+        try:
+            tracker.sendall(
+                b"*3\r\n$6\r\nCLIENT\r\n"
+                b"$8\r\nTRACKING\r\n$2\r\nON\r\n")
+            self.assertIn(b"+OK", tracker.recv(4096))
+            self.assertEqual(
+                tool("kv_info", {"section": "clients"}, 10),
+                {"connected_clients": 2,
+                 "blocked_clients": 0,
+                 "tracking_clients": 1,
+                 "watching_clients": 0})
+            tracker.sendall(
+                b"*3\r\n$6\r\nCLIENT\r\n"
+                b"$8\r\nTRACKING\r\n$3\r\nOFF\r\n")
+            self.assertIn(b"+OK", tracker.recv(4096))
+            self.assertEqual(
+                tool("kv_info", {"section": "clients"}, 11),
+                {"connected_clients": 2,
+                 "blocked_clients": 0,
+                 "tracking_clients": 0,
+                 "watching_clients": 0})
+        finally:
+            tracker.close()
+        wait_drained()
+        atomic = tool("kv_batch", {"atomic": True, "ops": [
+            {"op": "kv_client_tracking", "enabled": True},
+            {"op": "kv_info", "section": "clients"},
+        ]}, 12)
+        self.assertEqual(
+            atomic["results"][1]["result"],
+            {"connected_clients": 1, "blocked_clients": 0,
+             "tracking_clients": 1, "watching_clients": 0})
+        # A connection with a WATCH set is the watching
+        # subset (cinder 0.155.0); UNWATCH drops it.
+        wait_drained()
+        watcher = socket.create_connection(
+            ("127.0.0.1", self.fake.port), timeout=5)
+        try:
+            watcher.sendall(
+                b"*2\r\n$5\r\nWATCH\r\n$1\r\nk\r\n")
+            self.assertIn(b"+OK", watcher.recv(4096))
+            self.assertEqual(
+                tool("kv_info", {"section": "clients"}, 13),
+                {"connected_clients": 2,
+                 "blocked_clients": 0,
+                 "tracking_clients": 0,
+                 "watching_clients": 1})
+            watcher.sendall(b"*1\r\n$7\r\nUNWATCH\r\n")
+            self.assertIn(b"+OK", watcher.recv(4096))
+            self.assertEqual(
+                tool("kv_info", {"section": "clients"}, 14),
+                {"connected_clients": 2,
+                 "blocked_clients": 0,
+                 "tracking_clients": 0,
+                 "watching_clients": 0})
+        finally:
+            watcher.close()
         # Audit names the standing state; RESETSTAT does
         # not zero it (the next ask still counts itself).
         wait_drained()
@@ -30396,14 +30542,103 @@ class McpTests(unittest.TestCase):
                     [{"op": "kv_config_resetstat"}])}},
         )["result"]["messages"][0]["content"]["text"]
         self.assertIn("INFO clients state stands", text)
-        self.assertIn("0 connected clients, 0 blocked",
-                      text)
+        self.assertIn("0 connected clients, 0 blocked, "
+                      "0 tracking, 0 watching", text)
         self.assertEqual(tool("kv_config_resetstat", {}, 8),
                          "OK")
         wait_drained()
         self.assertEqual(
             tool("kv_info", {"section": "clients"}, 9),
-            {"connected_clients": 1, "blocked_clients": 0})
+            {"connected_clients": 1, "blocked_clients": 0,
+             "tracking_clients": 0,
+                 "watching_clients": 0})
+
+    def test_latency_percentiles_config_fake_and_audit(self):
+        # latency-tracking-info-percentiles (live cinder
+        # 0.155.0): default "50 99 99.9", settable to 1-16
+        # space-separated percentiles (each above 0, at
+        # most 100, at most 6 decimal places), read back
+        # canonicalized with order/duplicates kept, and
+        # kv_info latencystats reports exactly that set in
+        # configured order. Invalid lists are cinder's
+        # refusal and change nothing; the write-safety
+        # audit judges a valid move safe (reporting only),
+        # a canonical-equal one a no-op, an invalid one
+        # risky would-fail, without sending the SET.
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+        param = "latency-tracking-info-percentiles"
+        self.assertEqual(
+            tool("kv_config_get", {"patterns": [param]}),
+            {param: "50 99 99.9"})
+        tool("kv_set", {"key": "k", "value": "v"}, 2)
+        stats = tool("kv_info",
+                     {"section": "latencystats"}, 3)
+        self.assertEqual(
+            list(stats["latency_percentiles_usec_set"]),
+            ["p50", "p99", "p99.9"])
+        self.assertEqual(
+            tool("kv_config_set",
+                 {"parameters": {param: "95 50.0 .5"}}, 4),
+            "OK")
+        self.assertEqual(
+            tool("kv_config_get", {"patterns": [param]}, 5),
+            {param: "95 50 0.5"})
+        stats = tool("kv_info",
+                     {"section": "latencystats"}, 6)
+        self.assertEqual(
+            list(stats["latency_percentiles_usec_set"]),
+            ["p95", "p50", "p0.5"])
+        for msg_id, bad in enumerate((
+                "", "abc", "0", "100.1", "50,99", "+50",
+                "99.1234567",
+                " ".join(str(i) for i in range(1, 18))),
+                start=7):
+            reply = self._call("tools/call", msg_id, {
+                "name": "kv_config_set",
+                "arguments": {"parameters": {param: bad}}})
+            self.assertIn("want 1 to 16",
+                          reply["error"]["message"], bad)
+        self.assertEqual(
+            tool("kv_config_get", {"patterns": [param]}, 20),
+            {param: "95 50 0.5"})
+        # Duplicates are kept; the repeated p50 key makes
+        # the latencystats line stay the string cinder
+        # sent instead of collapsing to one value.
+        self.assertEqual(
+            tool("kv_config_set",
+                 {"parameters": {param: "50 50"}}, 21), "OK")
+        stats = tool("kv_info",
+                     {"section": "latencystats"}, 22)
+        self.assertIsInstance(
+            stats["latency_percentiles_usec_set"], str)
+        self.assertIn(
+            "p50=", stats["latency_percentiles_usec_set"])
+        # Audit: safe move, canonical no-op, risky refusal.
+        def audit(value, msg_id):
+            return self._call("prompts/get", msg_id, {
+                "name": "write-safety", "arguments": {
+                    "plan": json.dumps([{
+                        "op": "kv_config_set",
+                        "parameters": {param: value}}])}},
+            )["result"]["messages"][0]["content"]["text"]
+        text = audit("50 99", 23)
+        self.assertIn("50 50 -> 50 99 changes which "
+                      "percentiles", text)
+        text = audit("50.0 50", 24)
+        self.assertIn("already 50 50, no-op", text)
+        text = audit("0", 25)
+        self.assertIn("is refused: want 1 to 16", text)
+        self.assertEqual(
+            tool("kv_config_get", {"patterns": [param]}, 26),
+            {param: "50 50"})
 
     def test_info_stat_lines_malformed_stay_strings(self):
         # A stat line that does not parse cleanly stays the
@@ -31446,7 +31681,9 @@ class McpTests(unittest.TestCase):
             tool("kv_config_get",
                  {"patterns": ["latency*"]}),
             {"latency-monitor-threshold": "0",
-             "latency-tracking": "yes"})
+             "latency-tracking": "yes",
+             "latency-tracking-info-percentiles":
+                 "50 99 99.9"})
         self.fake.commands.clear()
         self.assertEqual(tool("kv_latency_latest", {}, 2), [])
         self.assertEqual(self.fake.commands, ["LATENCY"])
@@ -31504,7 +31741,9 @@ class McpTests(unittest.TestCase):
             tool("kv_config_get",
                  {"patterns": ["latency*"]}, 13),
             {"latency-monitor-threshold": "5",
-             "latency-tracking": "yes"})
+             "latency-tracking": "yes",
+             "latency-tracking-info-percentiles":
+                 "50 99 99.9"})
         self.fake.latency_samples = []
         self.fake.latency_max_ms = 0
         self.fake.latency_seen = False
@@ -31840,7 +32079,9 @@ class McpTests(unittest.TestCase):
             tool("kv_config_get",
                  {"patterns": ["latency*"]}, 3),
             {"latency-monitor-threshold": "5",
-             "latency-tracking": "yes"})
+             "latency-tracking": "yes",
+             "latency-tracking-info-percentiles":
+                 "50 99 99.9"})
 
     def test_tools_call_latency_histogram(self):
         def tool(name, arguments, msg_id=1):
@@ -36230,7 +36471,8 @@ class McpTests(unittest.TestCase):
         (0.145.0), the commandstats lines (0.147.0), the
         errorstats lines (0.148.0), the latencystats
         lines (0.151.0), and the clients counts
-        (0.153.0; lingering short-lived connections
+        (0.153.0, tracking_clients 0.154.0,
+        watching_clients 0.155.0; lingering
         drain asynchronously) move with every
         command, lookup, connection, and error a scan
         issues, so they differ by batch size by
@@ -36249,7 +36491,8 @@ class McpTests(unittest.TestCase):
             r"keyspace_misses|expired_keys|evicted_keys|"
             r"total_connections_received|"
             r"total_net_input_bytes|total_net_output_bytes|"
-            r"connected_clients|blocked_clients)"
+            r"connected_clients|blocked_clients|"
+            r"tracking_clients|watching_clients)"
             r":\d+",
             r"\1:N", text)
 
@@ -52511,7 +52754,8 @@ class LiveCinderConfigTests(unittest.TestCase):
              "max-entries", "repl-backlog-size", "threads",
              "slowlog-log-slower-than", "slowlog-max-len",
              "latency-monitor-threshold",
-             "latency-tracking"])
+             "latency-tracking",
+             "latency-tracking-info-percentiles"])
         self.assertEqual(everything["port"], str(self.PORT))
         self.assertEqual(everything["databases"], "1")
         self.assertEqual(everything["appendonly"], "yes")
@@ -52606,7 +52850,9 @@ class LiveCinderConfigTests(unittest.TestCase):
             self._tool(self.server, "kv_get",
                        {"key": "statk"}, 27), "v")
         info = self._tool(self.server, "kv_info", {}, 28)
-        # At least 0.153.0 (INFO clients); the
+        # At least 0.153.0 (INFO clients; tracking_clients
+        # since 0.154.0, checked below only when reported
+        # so an archived 0.153.0 binary still passes); the
         # live binary moves with cinder's own releases, so
         # no exact version is pinned here.
         self.assertGreaterEqual(
@@ -52654,6 +52900,22 @@ class LiveCinderConfigTests(unittest.TestCase):
         self.assertLessEqual(
             info["clients"]["blocked_clients"],
             info["clients"]["connected_clients"])
+        if "watching_clients" in info["clients"]:
+            self.assertIsInstance(
+                info["clients"]["watching_clients"], int)
+            self.assertGreaterEqual(
+                info["clients"]["watching_clients"], 0)
+            self.assertLessEqual(
+                info["clients"]["watching_clients"],
+                info["clients"]["connected_clients"])
+        if "tracking_clients" in info["clients"]:
+            self.assertIsInstance(
+                info["clients"]["tracking_clients"], int)
+            self.assertGreaterEqual(
+                info["clients"]["tracking_clients"], 0)
+            self.assertLessEqual(
+                info["clients"]["tracking_clients"],
+                info["clients"]["connected_clients"])
         for name in ("latency_percentiles_usec_set",
                      "latency_percentiles_usec_get"):
             entry = info["latencystats"][name]
@@ -53316,7 +53578,9 @@ class LiveCinderLatencyTests(unittest.TestCase):
                 self._tool(self.server, "kv_config_get",
                            {"patterns": ["latency*"]}),
                 {"latency-monitor-threshold": "0",
-                 "latency-tracking": "yes"})
+                 "latency-tracking": "yes",
+                 "latency-tracking-info-percentiles":
+                     "50 99 99.9"})
             self.assertEqual(
                 self._tool(self.server, "kv_latency_latest",
                            {}, 2), [])
