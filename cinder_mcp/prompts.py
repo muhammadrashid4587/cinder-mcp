@@ -6356,8 +6356,9 @@ def _audit_config_set(client, op):
                     "latency-tracking yes -> no stops "
                     "per-command latency histograms "
                     "recording: kv_latency_histogram "
-                    "counts freeze where they are (the "
-                    "counts already gathered stay)")
+                    "counts and kv_info latencystats "
+                    "percentiles freeze where they are "
+                    "(the counts already gathered stay)")
             else:
                 fragments.append(
                     "latency-tracking no -> yes resumes "
@@ -6441,7 +6442,13 @@ def _audit_config_resetstat(client, op):
     unlike the
     histograms, they also count while latency-tracking is
     off, so they are named from the INFO probe itself, not
-    inferred from the HISTOGRAM probe. The
+    inferred from the HISTOGRAM probe. The latencystats
+    lines (cinder 0.151.0) are named from the same probe:
+    one latency_percentiles_usec_<command> line per
+    command with recorded latency, cleared with the
+    histograms they derive from — an older cinder
+    reports no such lines and gets no invented count,
+    and the probe's own INFO line is not in its reply. The
     connection/network counters
     (total_connections_received, total_net_input_bytes,
     total_net_output_bytes; cinder 0.145.0) do: the INFO
@@ -6555,6 +6562,13 @@ def _audit_config_resetstat(client, op):
                 if count:
                     error_codes += 1
                     error_count += count
+    # Latencystats held before the audit, from the same
+    # probe: latency_percentiles_usec_<command> lines
+    # (0.151.0), one per command with recorded latency;
+    # absent on an older cinder, never an invented zero.
+    latency_commands = sum(
+        1 for key in fields
+        if key.startswith("latency_percentiles_usec_"))
     histogram = client.command("LATENCY", "HISTOGRAM") or []
     hist_commands = 0
     hist_calls = 0
@@ -6571,6 +6585,7 @@ def _audit_config_resetstat(client, op):
             hist_calls += calls
     if not (commands or jobs or flushes or hist_calls
             or stat_calls or stat_rejected or error_count
+            or latency_commands
             or hits or misses or expired or evicted
             or connections or net_input or net_output):
         return "safe", (
@@ -6585,7 +6600,8 @@ def _audit_config_resetstat(client, op):
         "(%d call%s), commandstats for %d command%s "
         "(%d call%s, %d failed" + rejected_part
         + "), errorstats for %d error code%s "
-        "(%d error%s), %d finished thread-pool job%s and "
+        "(%d error%s), latencystats for %d command%s, "
+        "%d finished thread-pool job%s and "
         "%d completed AOF sync%s, %d keyspace hit%s, "
         "%d keyspace miss%s, %d expired key%s, "
         "%d evicted key%s, %d connection%s received, "
@@ -6601,7 +6617,9 @@ def _audit_config_resetstat(client, op):
            "" if stat_calls == 1 else "s", stat_failed,
            error_codes,
            "" if error_codes == 1 else "s", error_count,
-           "" if error_count == 1 else "s", jobs,
+           "" if error_count == 1 else "s",
+           latency_commands,
+           "" if latency_commands == 1 else "s", jobs,
            "" if jobs == 1 else "s", flushes,
            "" if flushes == 1 else "s", hits,
            "" if hits == 1 else "s", misses,
