@@ -30267,6 +30267,58 @@ class McpTests(unittest.TestCase):
         self.assertIn("'latencystats' is not reported",
                       str(caught.exception))
 
+    def test_info_stat_lines_malformed_stay_strings(self):
+        # A stat line that does not parse cleanly stays the
+        # string cinder sent, like any other unparseable
+        # line: a repeated field (not last-duplicate-wins),
+        # an empty value, an underscore-grouped number (a
+        # Python literal spelling int()/float() would
+        # otherwise accept), and a non-finite nan/inf float
+        # (which json.dumps would emit as a NaN/Infinity
+        # token no strict JSON reader accepts). Valid
+        # lines in the same reply still parse.
+        from cinder_mcp.tools import _info_result
+        result = _info_result(
+            "# Commandstats\r\n"
+            "cmdstat_get:calls=5,usec=50,"
+            "usec_per_call=10.00,calls=6\r\n"
+            "cmdstat_set:calls=1_000,usec=50,"
+            "usec_per_call=0.05\r\n"
+            "cmdstat_del:calls=2,usec=,"
+            "usec_per_call=0.00\r\n"
+            "cmdstat_exists:calls=3,usec=30,"
+            "usec_per_call=10.00\r\n"
+            "# Errorstats\r\n"
+            "errorstat_ERR:count=nan\r\n"
+            "# Latencystats\r\n"
+            "latency_percentiles_usec_get:p50=inf,"
+            "p99=4.00,p99.9=8.00\r\n"
+            "latency_percentiles_usec_set:p50=1.00,"
+            "p99=1e999,p99.9=8.00\r\n")
+        stats = result["commandstats"]
+        self.assertEqual(
+            stats["cmdstat_get"],
+            "calls=5,usec=50,usec_per_call=10.00,calls=6")
+        self.assertEqual(
+            stats["cmdstat_set"],
+            "calls=1_000,usec=50,usec_per_call=0.05")
+        self.assertEqual(
+            stats["cmdstat_del"],
+            "calls=2,usec=,usec_per_call=0.00")
+        self.assertEqual(stats["cmdstat_exists"], {
+            "calls": 3, "usec": 30, "usec_per_call": 10.0})
+        self.assertEqual(result["errorstats"],
+                         {"errorstat_ERR": "count=nan"})
+        latency = result["latencystats"]
+        self.assertEqual(
+            latency["latency_percentiles_usec_get"],
+            "p50=inf,p99=4.00,p99.9=8.00")
+        self.assertEqual(
+            latency["latency_percentiles_usec_set"],
+            "p50=1.00,p99=1e999,p99.9=8.00")
+        # The whole result is strict-JSON serializable.
+        json.dumps(result, allow_nan=False)
+
     def test_info_latencystats_fake_audit_and_reset(self):
         # Against the fake (cinder 0.151.0 surface): a SET
         # and a GET each get a percentile line, the asking
