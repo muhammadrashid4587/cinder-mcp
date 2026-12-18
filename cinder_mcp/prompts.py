@@ -6430,7 +6430,10 @@ def _audit_config_resetstat(client, op):
     succeeding and so adding no error of their own; the
     failed_calls each commandstats line carries (cinder
     0.149.0) are named with the calls, an older cinder's
-    line without the field counting none —
+    line without the field counting none; rejected_calls
+    likewise, named only when cinder reports the field —
+    an older line without it gets no invented zero in
+    the audit line either —
     unlike the
     histograms, they also count while latency-tracking is
     off, so they are named from the INFO probe itself, not
@@ -6499,26 +6502,37 @@ def _audit_config_resetstat(client, op):
     stat_commands = 0
     stat_calls = 0
     stat_failed = 0
+    stat_rejected = 0
+    stat_rejected_seen = False
     for key, value in fields.items():
         if not key.startswith("cmdstat_"):
             continue
         calls = 0
         failed = 0
+        rejected = 0
+        rejected_seen = False
         for pair in value.split(","):
             name, _sep, raw = pair.partition("=")
-            if name.strip() in ("calls", "failed_calls"):
+            if name.strip() in ("calls", "failed_calls",
+                                "rejected_calls"):
                 try:
                     count = int(raw)
                 except ValueError:
                     count = 0
                 if name.strip() == "calls":
                     calls = count
-                else:
+                elif name.strip() == "failed_calls":
                     failed = count
+                else:
+                    rejected = count
+                    rejected_seen = True
         if calls:
             stat_commands += 1
             stat_calls += calls
             stat_failed += failed
+            stat_rejected += rejected
+            stat_rejected_seen = (stat_rejected_seen
+                                  or rejected_seen)
     # Errorstats held before the audit, from the same
     # probe: errorstat_<CODE>:count=<n> lines (0.148.0);
     # the succeeding probes add none of their own.
@@ -6558,12 +6572,15 @@ def _audit_config_resetstat(client, op):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
-    return "caution", (
+    rejected_part = (", %d rejected" % stat_rejected
+                     if stat_rejected_seen else "")
+    return "caution", ((
         "kv_config_resetstat — zeroes the statistics held "
         "now for good (nothing is persisted): %d commands "
         "processed, latency histograms for %d command%s "
         "(%d call%s), commandstats for %d command%s "
-        "(%d call%s, %d failed), errorstats for %d error code%s "
+        "(%d call%s, %d failed" + rejected_part
+        + "), errorstats for %d error code%s "
         "(%d error%s), %d finished thread-pool job%s and "
         "%d completed AOF sync%s, %d keyspace hit%s, "
         "%d keyspace miss%s, %d expired key%s, "
@@ -6572,7 +6589,7 @@ def _audit_config_resetstat(client, op):
         "%d network output byte%s, this audit's own probes "
         "excluded; no key changes, and the slow log and "
         "latency samples stand (they have their own "
-        "RESETs)"
+        "RESETs)")
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,

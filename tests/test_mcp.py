@@ -786,7 +786,7 @@ class FakeCinder(threading.Thread):
         if blocking and not getattr(
                 self._local, "in_exec", False):
             return
-        stats = self.command_stats.setdefault(name, [0, 0, 0])
+        stats = self.command_stats.setdefault(name, [0, 0, 0, 0])
         stats[0] += 1
         stats[1] += duration_us
         if failed:
@@ -8633,7 +8633,8 @@ class FakeCinder(threading.Thread):
         elif name == "INFO":
             # INFO [section ...] (cinder 0.146.0, commandstats
             # 0.147.0, errorstats 0.148.0, failed_calls
-            # 0.149.0): no argument, or
+            # 0.149.0, rejected_calls when cinder reports
+            # it): no argument, or
             # all/default/everything anywhere in the ask,
             # answers every section; named sections answer
             # just those blocks in canonical server/keyspace/
@@ -8650,13 +8651,15 @@ class FakeCinder(threading.Thread):
             # after dispatch.
             stat_lines = "".join(
                 "cmdstat_%s:calls=%d,usec=%d,"
-                "usec_per_call=%.2f,failed_calls=%d\r\n" % (
+                "usec_per_call=%.2f,failed_calls=%d,"
+                "rejected_calls=%d\r\n" % (
                     cmd_name.lower(),
                     self.command_stats[cmd_name][0],
                     self.command_stats[cmd_name][1],
                     self.command_stats[cmd_name][1]
                     / self.command_stats[cmd_name][0],
-                    self.command_stats[cmd_name][2])
+                    self.command_stats[cmd_name][2],
+                    self.command_stats[cmd_name][3])
                 for cmd_name in self._HISTOGRAM_COMMANDS
                 if cmd_name in self.command_stats)
             error_lines = "".join(
@@ -30013,6 +30016,42 @@ class McpTests(unittest.TestCase):
         self.assertEqual(config["requirepass"], "")
         self.assertEqual(config["masterauth"], "")
 
+    def test_info_rejected_calls_present_and_absent(self):
+        # rejected_calls in INFO commandstats: parsed as an
+        # int beside failed_calls when cinder reports it
+        # (a reported zero is a real counted zero), and
+        # absent — not an invented zero — on an older
+        # cinder's line without it, exactly as failed_calls
+        # behaved before 0.149.0.
+        from cinder_mcp.tools import _info_result
+        newer = _info_result(
+            "# Commandstats\r\n"
+            "cmdstat_get:calls=5,usec=50,"
+            "usec_per_call=10.00,failed_calls=1,"
+            "rejected_calls=3\r\n"
+            "cmdstat_set:calls=2,usec=20,"
+            "usec_per_call=10.00,failed_calls=0,"
+            "rejected_calls=0\r\n",
+            section="commandstats")
+        self.assertEqual(newer["cmdstat_get"]["rejected_calls"], 3)
+        self.assertIsInstance(
+            newer["cmdstat_get"]["rejected_calls"], int)
+        self.assertEqual(newer["cmdstat_set"]["rejected_calls"], 0)
+        older = _info_result(
+            "# Commandstats\r\n"
+            "cmdstat_get:calls=5,usec=50,"
+            "usec_per_call=10.00,failed_calls=1\r\n",
+            section="commandstats")
+        self.assertEqual(older["cmdstat_get"]["failed_calls"], 1)
+        self.assertNotIn("rejected_calls", older["cmdstat_get"])
+        oldest = _info_result(
+            "# Commandstats\r\n"
+            "cmdstat_get:calls=5,usec=50,"
+            "usec_per_call=10.00\r\n",
+            section="commandstats")
+        self.assertNotIn("failed_calls", oldest["cmdstat_get"])
+        self.assertNotIn("rejected_calls", oldest["cmdstat_get"])
+
     def test_tools_call_info(self):
         def tool(name, arguments, msg_id=1):
             reply = self._call("tools/call", msg_id, {
@@ -30166,6 +30205,9 @@ class McpTests(unittest.TestCase):
             # zero on commands that have only succeeded,
             # parsed as an int like calls.
             self.assertEqual(entry["failed_calls"], 0)
+            # rejected_calls: likewise a real counted zero
+            # when cinder reports it, parsed as an int.
+            self.assertEqual(entry["rejected_calls"], 0)
         # The next read sees the previous INFO, once.
         stats = tool("kv_info",
                      {"section": "commandstats"}, 49)
@@ -30467,6 +30509,9 @@ class McpTests(unittest.TestCase):
         # Seed one failed call on the SET's line, as the
         # thread-pool counter is seeded: the audit names it.
         self.fake.command_stats["SET"][2] = 1
+        # And two rejected calls on the same line: the
+        # audit names those too, cinder reporting them.
+        self.fake.command_stats["SET"][3] = 2
         self.fake.error_stats = {"WRONGTYPE": 2, "ERR": 1}
         self.fake.stats_expired_keys = 1
         self.fake.stats_evicted_keys = 2
@@ -30485,7 +30530,7 @@ class McpTests(unittest.TestCase):
         # recorder runs after dispatch), so the SET is the
         # whole of it and nothing is subtracted.
         self.assertIn("commandstats for 1 command "
-                      "(1 call, 1 failed)", text)
+                      "(1 call, 1 failed, 2 rejected)", text)
         # Errorstats named from the same probe, the
         # succeeding probes adding no error of their own.
         self.assertIn("errorstats for 2 error codes "
