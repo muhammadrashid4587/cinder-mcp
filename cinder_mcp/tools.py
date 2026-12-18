@@ -100,7 +100,7 @@ TOOLS = [
     },
     {
         "name": "kv_info",
-        "description": "Server information and statistics: INFO, parsed into an object by section ({\"server\": {...}, \"keyspace\": {...}, \"replication\": {...}}), integer fields as integers and the rest as strings. Takes an optional `section` (\"server\", \"keyspace\" or \"replication\", any case) answering just that section's object; the filtering is client-side, since cinder's INFO takes no section argument and ignores any argument it is given. The keyspace section carries cinder 0.144.0's counters: `keyspace_hits` / `keyspace_misses` count the key lookups commands make (a handler's type check plus the operation on the same key is one lookup, as in Redis, so a SET of a new key is a miss and a GET of it a hit; a repeat lookup with the other outcome, like DEL of the same key twice, counts both), `expired_keys` counts keys removed because their TTL ran out, and `evicted_keys` counts keys the approximate-LRU max-entries eviction dropped; kv_config_resetstat zeroes all four with the other statistics. The server section carries cinder 0.145.0's connection/network counters beside `total_commands_processed`: `total_connections_received` counts sockets accept() took off the listener (the outbound replication link is dialed, not received, so it never counts), and `total_net_input_bytes` / `total_net_output_bytes` count bytes actually read from and written to client sockets — normal clients, replica connections, and this node's link to its primary alike, the same set Redis counts; MIGRATE's outbound socket is not a client and counts for neither. This call counts itself in all three as far as it can: its connection and its request bytes are in, its reply is not, since a reply is counted when written, not when composed; kv_config_resetstat zeroes all three too. A section cinder does not report, or a non-string section, fails as invalid params. A read, answering during a kv_client_pause WRITE pause. Batchable, plain and atomic",
+        "description": "Server information and statistics: INFO [section] (section filtering cinder 0.146.0), parsed into an object by section ({\"server\": {...}, \"keyspace\": {...}, \"replication\": {...}}), integer fields as integers and the rest as strings. Takes an optional `section` (\"server\", \"keyspace\" or \"replication\", any case) answering just that section's object; the section is sent to cinder (INFO <section>, cinder 0.146.0 filters server-side) and the reply is still extracted client-side, so an older cinder that ignores the argument and answers every section gives the same result. \"all\", \"default\" or \"everything\" answer the whole sectioned object, as in Redis. The keyspace section carries cinder 0.144.0's counters: `keyspace_hits` / `keyspace_misses` count the key lookups commands make (a handler's type check plus the operation on the same key is one lookup, as in Redis, so a SET of a new key is a miss and a GET of it a hit; a repeat lookup with the other outcome, like DEL of the same key twice, counts both), `expired_keys` counts keys removed because their TTL ran out, and `evicted_keys` counts keys the approximate-LRU max-entries eviction dropped; kv_config_resetstat zeroes all four with the other statistics. The server section carries cinder 0.145.0's connection/network counters beside `total_commands_processed`: `total_connections_received` counts sockets accept() took off the listener (the outbound replication link is dialed, not received, so it never counts), and `total_net_input_bytes` / `total_net_output_bytes` count bytes actually read from and written to client sockets — normal clients, replica connections, and this node's link to its primary alike, the same set Redis counts; MIGRATE's outbound socket is not a client and counts for neither. This call counts itself in all three as far as it can: its connection and its request bytes are in, its reply is not, since a reply is counted when written, not when composed; kv_config_resetstat zeroes all three too. A section cinder does not report, or a non-string section, fails as invalid params. A read, answering during a kv_client_pause WRITE pause. Batchable, plain and atomic",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3825,14 +3825,17 @@ def _op_argv(name, args):
         # integer, 0 when no save has happened yet.
         return ["LASTSAVE"]
     if name == "kv_info":
-        # INFO — one native command, no arguments sent:
-        # cinder's INFO takes no section argument and ignores
-        # any argument given, so the optional section is
-        # filtered client-side from the reply by _info_result.
+        # INFO [section] — one native command. Since cinder
+        # 0.146.0 the section filters server-side; older
+        # cinder ignores the argument and answers every
+        # section, and _info_result extracts the wanted one
+        # either way, so the tool answers the same on both.
         # The section's shape is validated here so a bad one
         # fails as invalid params and sends nothing.
-        _info_section_arg(args)
-        return ["INFO"]
+        section = _info_section_arg(args)
+        if section is None:
+            return ["INFO"]
+        return ["INFO", section]
     if name == "kv_bgsave":
         # BGSAVE takes no arguments; cinder starts a background
         # save and replies at once with the simple string
@@ -9842,8 +9845,15 @@ def _info_result(reply, section=None):
     section names lower-cased, integer values as integers
     and the rest (cinder_version, role, aof_fsync_policy,
     a replica's slaveN line, ...) as strings. With a
-    section, answer just that section's object; a section
-    cinder does not report fails as invalid params. The
+    section, answer just that section's object — the
+    section was sent server-side (cinder 0.146.0), and
+    extracting here keeps an older cinder that ignored it
+    and answered everything giving the same result;
+    "all" / "default" / "everything" answer the whole
+    object. A section cinder does not report fails as
+    invalid params, whether the reply was every section
+    (older cinder) or empty (0.146.0 filtering an unknown
+    name down to nothing, as Redis does). The
     keyspace section's keyspace_hits / keyspace_misses /
     expired_keys / evicted_keys counters (cinder 0.144.0)
     and the server section's total_connections_received /
@@ -9872,11 +9882,17 @@ def _info_result(reply, section=None):
             pass
         info[current][field.strip()] = value
     if wanted is not None:
+        if wanted in ("all", "default", "everything"):
+            return info
         if wanted not in info:
+            if info:
+                raise ValueError(
+                    "kv_info section %r is not reported by "
+                    "cinder (sections: %s)"
+                    % (section, ", ".join(sorted(info))))
             raise ValueError(
-                "kv_info section %r is not reported by "
-                "cinder (sections: %s)"
-                % (section, ", ".join(sorted(info)) or "none"))
+                "kv_info section %r is not reported by cinder"
+                % (section,))
         return info[wanted]
     return info
 

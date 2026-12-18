@@ -1706,7 +1706,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.145.0")),
+                     ("version", self._bulk("0.146.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -8583,34 +8583,54 @@ class FakeCinder(threading.Thread):
                         "the wrong kind of value\r\n")
             return ":%d\r\n" % (0 if value is None else len(value))
         elif name == "INFO":
-            info = (
-                "# Server\r\n"
-                "cinder_version:0.4.0\r\n"
-                "uptime_in_seconds:42\r\n"
-                "total_commands_processed:%d\r\n"
-                "total_connections_received:%d\r\n"
-                "total_net_input_bytes:%d\r\n"
-                "total_net_output_bytes:%d\r\n"
-                "threadpool_jobs_completed:%d\r\n"
-                "aof_flushes_completed:%d\r\n"
-                "# Keyspace\r\n"
-                "keys:%d\r\n"
-                "keyspace_hits:%d\r\n"
-                "keyspace_misses:%d\r\n"
-                "expired_keys:%d\r\n"
-                "evicted_keys:%d\r\n" % (
-                    self.stats_commands_processed,
-                    self.stats_connections_received,
-                    self.stats_net_input_bytes,
-                    self.stats_net_output_bytes,
-                    self.stats_threadpool_jobs,
-                    self.stats_aof_flushes,
-                    len(self.store),
-                    self.stats_keyspace_hits,
-                    self.stats_keyspace_misses,
-                    self.stats_expired_keys,
-                    self.stats_evicted_keys)
-            )
+            # INFO [section ...] (cinder 0.146.0): no
+            # argument, or all/default/everything, answers
+            # every section; named sections answer just
+            # those blocks, in the order asked, each once;
+            # a name the fake does not report (it has no
+            # Replication section) contributes nothing, so
+            # an all-unknown ask answers an empty bulk, as
+            # Redis does. Before 0.146.0 cinder ignored the
+            # argument and answered everything.
+            sections = {
+                "server": (
+                    "# Server\r\n"
+                    "cinder_version:0.4.0\r\n"
+                    "uptime_in_seconds:42\r\n"
+                    "total_commands_processed:%d\r\n"
+                    "total_connections_received:%d\r\n"
+                    "total_net_input_bytes:%d\r\n"
+                    "total_net_output_bytes:%d\r\n"
+                    "threadpool_jobs_completed:%d\r\n"
+                    "aof_flushes_completed:%d\r\n" % (
+                        self.stats_commands_processed,
+                        self.stats_connections_received,
+                        self.stats_net_input_bytes,
+                        self.stats_net_output_bytes,
+                        self.stats_threadpool_jobs,
+                        self.stats_aof_flushes)),
+                "keyspace": (
+                    "# Keyspace\r\n"
+                    "keys:%d\r\n"
+                    "keyspace_hits:%d\r\n"
+                    "keyspace_misses:%d\r\n"
+                    "expired_keys:%d\r\n"
+                    "evicted_keys:%d\r\n" % (
+                        len(self.store),
+                        self.stats_keyspace_hits,
+                        self.stats_keyspace_misses,
+                        self.stats_expired_keys,
+                        self.stats_evicted_keys)),
+            }
+            wanted = [arg.lower() for arg in args]
+            if not wanted or any(
+                    w in ("all", "default", "everything")
+                    for w in wanted):
+                info = sections["server"] + sections["keyspace"]
+            else:
+                info = "".join(
+                    sections[w] for w in dict.fromkeys(wanted)
+                    if w in sections)
             return self._bulk(info)
         return "-ERR unknown command\r\n"
 
@@ -27974,7 +27994,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.145.0")
+        self.assertEqual(hello["version"], "0.146.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -29986,16 +30006,18 @@ class McpTests(unittest.TestCase):
         # RESETSTAT zeroes all four with the rest; the next
         # INFO reads them at zero (it looks up no key). The
         # connection/network counters restart too: that
-        # INFO's own fresh connection and 14 request bytes
-        # are the totals, and the reset's +OK the only
-        # output bytes — its request counted away with the
-        # rest.
+        # call's own fresh connection and its request bytes
+        # are the totals — 26, not the bare INFO's 14, which
+        # proves the section is sent server-side as
+        # INFO server (cinder 0.146.0) — and the reset's
+        # +OK the only output bytes, its request counted
+        # away with the rest.
         self.assertEqual(
             tool("kv_config_resetstat", {}, 12), "OK")
         server = tool("kv_info", {"section": "server"}, 18)
         self.assertEqual(
             server["total_connections_received"], 1)
-        self.assertEqual(server["total_net_input_bytes"], 14)
+        self.assertEqual(server["total_net_input_bytes"], 26)
         self.assertEqual(server["total_net_output_bytes"], 5)
         keyspace = tool("kv_info", {"section": "keyspace"}, 13)
         self.assertEqual(keyspace, {
@@ -30010,6 +30032,13 @@ class McpTests(unittest.TestCase):
             "arguments": {"section": "stats"}})
         self.assertIn("is not reported by cinder",
                       reply["error"]["message"])
+        # all/default/everything answer the whole sectioned
+        # object, as in Redis.
+        for msg_id, alias in ((41, "all"), (42, "DEFAULT"),
+                              (43, "everything")):
+            whole = tool("kv_info", {"section": alias}, msg_id)
+            self.assertEqual(sorted(whole),
+                             ["keyspace", "server"], alias)
         self.fake.commands.clear()
         reply = self._call("tools/call", 15, {
             "name": "kv_info", "arguments": {"section": 3}})
@@ -34944,6 +34973,9 @@ class McpTests(unittest.TestCase):
         self.assertNotIn("cinder_version", text)
 
     def test_resources_read_info_unknown_section_errors(self):
+        # The fake filters INFO bogus down to an empty reply
+        # (cinder 0.146.0); the resource's one bare-INFO
+        # fallback still names the sections there are.
         reply = self._call("resources/read", 1,
                            {"uri": "cinder://info?section=bogus"})
         self.assertIn("error", reply)
@@ -43687,9 +43719,10 @@ class LiveCinderMigrationTests(unittest.TestCase):
 
     def test_live_info_section(self):
         """cinder://info?section=<name> against a real cinder:
-        cinder takes no section argument — INFO server, INFO bogus
-        and INFO with two arguments all answer the whole output —
-        so the bridge filters client-side. Each section read answers
+        the section is sent server-side (INFO <section>, filtered
+        by cinder since 0.146.0; older cinder ignores it and
+        answers the whole output) and extracted client-side
+        either way. Each section read answers
         just its own block (server, keyspace, replication), with no
         metrics appendix, and an unknown section fails as invalid
         params naming the sections there are. The expected server
@@ -45160,6 +45193,8 @@ class LiveCinderRenameTests(unittest.TestCase):
         )
 
 
+@unittest.skipUnless(os.path.exists(CINDER_BIN),
+                     "cinder binary not built")
 class LiveCinderCopyUnlinkTests(unittest.TestCase):
     """kv_copy / kv_unlink against a real cinder instance.
 
@@ -51456,7 +51491,7 @@ class LiveCinderMemoryTests(unittest.TestCase):
                      "cinder binary not built")
 class LiveCinderConfigTests(unittest.TestCase):
     """The kv_config_* tools (and kv_info) against real
-    cinder 0.145.0
+    cinder 0.146.0
     instances, one --requirepass-protected and one not.
 
     The fake server above proves the tool wiring; this proves
@@ -51663,7 +51698,7 @@ class LiveCinderConfigTests(unittest.TestCase):
                        {"key": "statk"}, 27), "v")
         info = self._tool(self.server, "kv_info", {}, 28)
         self.assertEqual(
-            info["server"]["cinder_version"], "0.145.0")
+            info["server"]["cinder_version"], "0.146.0")
         # The connection/network counters (0.145.0) are
         # held too, this INFO's own connection and request
         # bytes included, its reply not yet written.
@@ -51686,14 +51721,15 @@ class LiveCinderConfigTests(unittest.TestCase):
             self._tool(self.server, "kv_config_resetstat",
                        {}, 22), "OK")
         # The connection/network counters restarted with
-        # the rest: this INFO's own fresh connection and
-        # 14 request bytes are the totals, the reset's
-        # +OK the only output bytes.
+        # the rest: this call's own fresh connection and
+        # its 26 request bytes (INFO server, the section
+        # sent server-side since 0.146.0) are the totals,
+        # the reset's +OK the only output bytes.
         server = self._tool(
             self.server, "kv_info", {"section": "server"}, 30)
         self.assertEqual(
             server["total_connections_received"], 1)
-        self.assertEqual(server["total_net_input_bytes"], 14)
+        self.assertEqual(server["total_net_input_bytes"], 26)
         self.assertEqual(server["total_net_output_bytes"], 5)
         self.assertEqual(
             server["total_commands_processed"], 1)

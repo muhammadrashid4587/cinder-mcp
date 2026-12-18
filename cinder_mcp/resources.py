@@ -4,8 +4,9 @@ Resources are read-only URIs an MCP client can fetch, as opposed to
 tools which are actions. Each resource maps to a cinder command whose
 output is returned as text. cinder://info samples cinder's INFO output
 — `cinder://info?section=<name>` returns just one `# Section` block,
-since cinder itself takes no section argument and always answers the
-whole output; cinder://key/<key> exposes one key's value and type as
+asking cinder for that section (INFO <section>, server-side since
+cinder 0.146.0) and extracting it client-side too, so an older
+cinder that ignores the argument answers the same; cinder://key/<key> exposes one key's value and type as
 JSON;
 cinder://stream/<key> exposes one stream's summary and newest
 entries as JSON; cinder://pending/<key>/<group> exposes one
@@ -55,8 +56,9 @@ RESOURCES = [
             "counters, and AOF fsync policy. Appends this server's "
             "per-tool latency metrics for the current session. Pass "
             "?section=<name> (server, keyspace or replication) for "
-            "just one section instead of the whole output — the "
-            "section read carries no metrics appendix."
+            "just one section instead of the whole output, filtered "
+            "server-side since cinder 0.146.0 — the section read "
+            "carries no metrics appendix."
         ),
         "mimeType": "text/plain",
     },
@@ -156,14 +158,35 @@ def read_resource(client, uri, metrics=None, watch=None):
     only ever baselines."""
     if uri == INFO_URI or uri.startswith(INFO_URI + "?"):
         section = _info_section(uri)
+        if section is not None:
+            # Ask cinder for just this section (server-side
+            # since 0.146.0); an older cinder ignores the
+            # argument and answers everything, and the
+            # extraction below picks the block out either
+            # way. No metrics appendix — that belongs to
+            # the full read.
+            wanted = section.strip().lower()
+            text = client.command("INFO", wanted)
+            if text is None:
+                raise ValueError("cinder returned no INFO output")
+            if wanted in ("all", "default", "everything"):
+                return {"uri": uri, "mimeType": "text/plain",
+                        "text": text.rstrip("\r\n") + "\r\n"}
+            try:
+                return {"uri": uri, "mimeType": "text/plain",
+                        "text": _extract_info_section(text, section)}
+            except ValueError:
+                if text.strip():
+                    raise
+                # 0.146.0 filtered an unknown section down
+                # to an empty reply; one bare INFO names
+                # the sections there are in the error.
+                whole = client.command("INFO") or ""
+                return {"uri": uri, "mimeType": "text/plain",
+                        "text": _extract_info_section(whole, section)}
         text = client.command("INFO")
         if text is None:
             raise ValueError("cinder returned no INFO output")
-        if section is not None:
-            # A section read is just that section — no metrics
-            # appendix, which belongs to the full read.
-            return {"uri": uri, "mimeType": "text/plain",
-                    "text": _extract_info_section(text, section)}
         if metrics is None:
             metrics = ToolMetrics()
         text = text.rstrip("\r\n") + "\r\n" + metrics.render_text() + "\r\n"
@@ -227,9 +250,10 @@ def _info_section(uri):
 
 def _extract_info_section(text, section):
     """One `# Section` block of cinder's INFO output, header and body,
-    as cinder printed it. Cinder takes no section argument — any
-    argument, even a bogus one, answers the whole output — so the
-    filtering happens here. Section names are matched
+    as cinder printed it. The section is asked for server-side
+    (cinder 0.146.0), but an older cinder answers the whole
+    output whatever it is given, so the block is picked out
+    here either way. Section names are matched
     case-insensitively against the headers actually present, so a
     cinder that grows a section grows what can be read; a name that
     matches nothing fails, naming the sections there are."""
