@@ -6661,7 +6661,16 @@ def _audit_config_resetstat(client, op):
     cleanly — absent on cinder 0.173.0 and older,
     malformed omitted, never an invented zero;
     the succeeding INFO probe is not an error,
-    so nothing is subtracted.
+    so nothing is subtracted. The stats dump
+    payload sanitization counter
+    (dump_payload_sanitizations; cinder 0.175.0,
+    live-verified), client RESTORE payloads put
+    through deep whole-payload validation, is
+    zeroed too, named only when reported
+    cleanly — absent on cinder 0.174.0 and older,
+    malformed omitted, never an invented zero;
+    the INFO probe restores nothing, so nothing
+    is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -6896,7 +6905,7 @@ def _audit_config_resetstat(client, op):
     # the same probe (cinder 0.174.0,
     # live-verified): unexpected_error_replies,
     # the subset of total_error_replies streamed
-    # from a primary, last in stats and zeroed
+    # from a primary, zeroed
     # by the reset. Named only when reported
     # cleanly — absent (0.173.0 and older) or
     # malformed gets no invented zero. The INFO
@@ -6909,6 +6918,24 @@ def _audit_config_resetstat(client, op):
                     "unexpected_error_replies"]))
         except ValueError:
             unexpected_error_replies = None
+    # Stats dump payload sanitization counter
+    # from the same probe (cinder 0.175.0,
+    # live-verified): dump_payload_sanitizations,
+    # client RESTORE payloads put through deep
+    # whole-payload validation, last in stats
+    # and zeroed by the reset. Named only when
+    # reported cleanly — absent (0.174.0 and
+    # older) or malformed gets no invented
+    # zero. The INFO probe restores nothing, so
+    # no subtraction.
+    dump_payload_sanitizations = None
+    if "dump_payload_sanitizations" in fields:
+        try:
+            dump_payload_sanitizations = max(
+                0, int(fields[
+                    "dump_payload_sanitizations"]))
+        except ValueError:
+            dump_payload_sanitizations = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -6921,7 +6948,9 @@ def _audit_config_resetstat(client, op):
             or eventloop_cmd_duration is not None
             or eventloop_cycles_rate is not None
             or eventloop_duration_avg is not None
-            or unexpected_error_replies is not None):
+            or unexpected_error_replies is not None
+            or dump_payload_sanitizations
+            is not None):
         bits = []
         if ops_rate is not None:
             bits.append(
@@ -6987,6 +7016,12 @@ def _audit_config_resetstat(client, op):
                     unexpected_error_replies,
                     "y" if unexpected_error_replies == 1
                     else "ies"))
+        if dump_payload_sanitizations is not None:
+            bits.append(
+                "%d dump payload sanitization%s" % (
+                    dump_payload_sanitizations,
+                    "" if dump_payload_sanitizations == 1
+                    else "s"))
         stats_part = ", " + (
             ", ".join(bits[:-1])
             + (" and " if len(bits) > 1 else "")
@@ -7186,7 +7221,8 @@ def _audit_config_resetstat(client, op):
             or eventloop_cmd_duration
             or eventloop_cycles_rate
             or eventloop_duration_avg
-            or unexpected_error_replies):
+            or unexpected_error_replies
+            or dump_payload_sanitizations):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")

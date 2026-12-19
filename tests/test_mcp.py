@@ -676,6 +676,23 @@ class FakeCinder(threading.Thread):
         # RESETSTAT zeroes it with the total.
         self.stats_unexpected_error_replies = 0
         self.applying_replication = False
+        # INFO stats dump payload sanitization
+        # counter (cinder 0.175.0, live-verified):
+        # dump_payload_sanitizations, last in wire
+        # order after unexpected_error_replies —
+        # client RESTORE payloads put through the
+        # deep whole-payload validation. Bumped in
+        # the RESTORE branch once the payload
+        # reaches the parse (hex decoded, checksum
+        # verified), adopted or refused as Bad
+        # data format; refused before it (BUSYKEY,
+        # malformed hex, wrong checksum, bad
+        # arguments) counts nothing, as does DUMP
+        # itself. A streamed/AOF RESTORE counts
+        # nothing either — applying_replication
+        # models the streamed half, as live.
+        # RESETSTAT zeroes it.
+        self.stats_dump_payload_sanitizations = 0
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -2353,7 +2370,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.174.0")),
+                     ("version", self._bulk("0.175.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4703,6 +4720,7 @@ class FakeCinder(threading.Thread):
                 self.stats_sync_partial_err = 0
                 self.stats_error_replies = 0
                 self.stats_unexpected_error_replies = 0
+                self.stats_dump_payload_sanitizations = 0
                 self.stats_ops_samples = []
                 self.stats_eventloop_cycles = 0
                 self.stats_eventloop_duration_sum = 0
@@ -7401,6 +7419,13 @@ class FakeCinder(threading.Thread):
             if hashlib.sha256(body).hexdigest()[:16] != trailer.hex():
                 return ("-ERR DUMP payload version or checksum "
                         "are wrong\r\n")
+            # Reaching the parse is the deep
+            # sanitization dump_payload_sanitizations
+            # counts (cinder 0.175.0, live-verified),
+            # adopted or not — client payloads only,
+            # so a streamed RESTORE counts nothing.
+            if not self.applying_replication:
+                self.stats_dump_payload_sanitizations += 1
             try:
                 tagged = json.loads(body)
                 kind = tagged[0]
@@ -9516,7 +9541,9 @@ class FakeCinder(threading.Thread):
                 # tracking_total_items, 0.173.0's
                 # tracking_total_prefixes and
                 # 0.174.0's unexpected_error_replies
-                # last): the
+                # and 0.175.0's
+                # dump_payload_sanitizations last):
+                # the
                 # CLIENT TRACKING table's size counted
                 # live off the connection table —
                 # distinct tracked read keys, the
@@ -9526,7 +9553,10 @@ class FakeCinder(threading.Thread):
                 # state, so RESETSTAT leaves all
                 # three standing; then the subset of
                 # total_error_replies streamed from a
-                # primary, zeroed by RESETSTAT.
+                # primary and the client RESTORE
+                # payloads put through deep
+                # validation, both zeroed by
+                # RESETSTAT.
                 # third section after clients, in wire
                 # order. The asking INFO's request
                 # read and its own cycle are counted,
@@ -9556,6 +9586,7 @@ class FakeCinder(threading.Thread):
                     "tracking_total_items:%d\r\n"
                     "tracking_total_prefixes:%d\r\n"
                     "unexpected_error_replies:%d\r\n"
+                    "dump_payload_sanitizations:%d\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -9597,7 +9628,9 @@ class FakeCinder(threading.Thread):
                             and c.get("bcast")]
                             or [()])),
                         self.
-                        stats_unexpected_error_replies)),
+                        stats_unexpected_error_replies,
+                        self.
+                        stats_dump_payload_sanitizations)),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -28990,7 +29023,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.174.0")
+        self.assertEqual(hello["version"], "0.175.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -31653,10 +31686,13 @@ class McpTests(unittest.TestCase):
         # then (0.173.0, live-verified)
         # tracking_total_prefixes, then (0.174.0,
         # live-verified) unexpected_error_replies,
+        # then (0.175.0, live-verified)
+        # dump_payload_sanitizations,
         # as ints in wire order; a value that does
         # not parse stays the string sent. On
-        # cinder 0.173.0 unexpected_error_replies
+        # cinder 0.174.0 dump_payload_sanitizations
         # is absent — not zeroed — as
+        # unexpected_error_replies is on 0.173.0, as
         # tracking_total_prefixes is on 0.172.0,
         # — not zeroed — as tracking_total_keys /
         # tracking_total_items are on 0.171.0, as
@@ -31678,7 +31714,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.174.0\r\n"
+            "# Server\r\ncinder_version:0.175.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -31701,6 +31737,7 @@ class McpTests(unittest.TestCase):
             "tracking_total_items:4\r\n"
             "tracking_total_prefixes:2\r\n"
             "unexpected_error_replies:1\r\n"
+            "dump_payload_sanitizations:5\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -31725,7 +31762,8 @@ class McpTests(unittest.TestCase):
             "tracking_total_keys": 3,
             "tracking_total_items": 4,
             "tracking_total_prefixes": 2,
-            "unexpected_error_replies": 1})
+            "unexpected_error_replies": 1,
+            "dump_payload_sanitizations": 5})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -31744,7 +31782,23 @@ class McpTests(unittest.TestCase):
              "tracking_total_keys",
              "tracking_total_items",
              "tracking_total_prefixes",
-             "unexpected_error_replies"])
+             "unexpected_error_replies",
+             "dump_payload_sanitizations"])
+        # cinder 0.174.0: unexpected_error_replies
+        # present, dump_payload_sanitizations
+        # absent — not zeroed.
+        stats_174 = _info_result(
+            "# Stats\r\n"
+            "tracking_total_keys:3\r\n"
+            "tracking_total_items:4\r\n"
+            "tracking_total_prefixes:2\r\n"
+            "unexpected_error_replies:1\r\n",
+            section="stats")
+        self.assertEqual(stats_174, {
+            "tracking_total_keys": 3,
+            "tracking_total_items": 4,
+            "tracking_total_prefixes": 2,
+            "unexpected_error_replies": 1})
         # cinder 0.173.0: tracking totals present,
         # unexpected_error_replies absent — not
         # zeroed.
@@ -32010,7 +32064,8 @@ class McpTests(unittest.TestCase):
                 "tracking_total_keys:many\r\n"
                 "tracking_total_items:4\r\n"
                 "tracking_total_prefixes:many\r\n"
-                "unexpected_error_replies:many\r\n",
+                "unexpected_error_replies:many\r\n"
+                "dump_payload_sanitizations:many\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -32031,7 +32086,8 @@ class McpTests(unittest.TestCase):
              "tracking_total_keys": "many",
              "tracking_total_items": 4,
              "tracking_total_prefixes": "many",
-             "unexpected_error_replies": "many"})
+             "unexpected_error_replies": "many",
+             "dump_payload_sanitizations": "many"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -32421,13 +32477,43 @@ class McpTests(unittest.TestCase):
         self.assertIn("40 read events", text)
         text = audit("# Stats\r\n")
         self.assertNotIn("unexpected", text)
+        # Dump payload sanitizations (cinder
+        # 0.175.0) named last in wire order as
+        # zeroed, client RESTORE payloads put
+        # through deep validation, no probe
+        # subtraction; absent (0.174.0 and older)
+        # or malformed omitted, never zeroed, and
+        # a lone clean count still names it.
+        text = audit(
+            "# Stats\r\n"
+            "unexpected_error_replies:2\r\n"
+            "dump_payload_sanitizations:3\r\n")
+        self.assertIn(
+            "2 unexpected error replies and "
+            "3 dump payload sanitizations", text)
+        text = audit(
+            "# Stats\r\n"
+            "dump_payload_sanitizations:1\r\n")
+        self.assertIn(
+            "1 dump payload sanitization", text)
+        self.assertNotIn(
+            "dump payload sanitizations", text)
+        text = audit(
+            "# Stats\r\n"
+            "dump_payload_sanitizations:many\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("sanitization", text)
+        self.assertIn("40 read events", text)
+        text = audit("# Stats\r\n")
+        self.assertNotIn("sanitization", text)
 
     def test_info_stats_fake_resource_and_reset(self):
-        # Against the fake (cinder 0.174.0 surface): after
+        # Against the fake (cinder 0.175.0 surface): after
         # a reset, INFO stats reads ops 0, kbps
         # 0.00/0.00, sync 0/0/0,
         # error replies 0, unexpected error
-        # replies 0, events 1/1,
+        # replies 0, dump payload sanitizations
+        # 0, events 1/1,
         # eventloop_cycles 2, an
         # eventloop_duration_sum of only the reset
         # cycle's post-reset remainder and an
@@ -32476,6 +32562,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_sync_partial_err = 1
         self.fake.stats_error_replies = 5
         self.fake.stats_unexpected_error_replies = 2
+        self.fake.stats_dump_payload_sanitizations = 4
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
             999999999
@@ -32512,12 +32599,14 @@ class McpTests(unittest.TestCase):
              "tracking_total_keys": 0,
              "tracking_total_items": 0,
              "tracking_total_prefixes": 0,
-             "unexpected_error_replies": 0})
+             "unexpected_error_replies": 0,
+             "dump_payload_sanitizations": 0})
         self.fake.stats_sync_full = 3
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
         self.fake.stats_error_replies = 5
         self.fake.stats_unexpected_error_replies = 2
+        self.fake.stats_dump_payload_sanitizations = 4
         tool("kv_set", {"key": "statsk", "value": "v"}, 3)
         self.assertEqual(
             tool("kv_get", {"key": "statsk"}, 4), "v")
@@ -32561,7 +32650,8 @@ class McpTests(unittest.TestCase):
              "tracking_total_keys": 0,
              "tracking_total_items": 0,
              "tracking_total_prefixes": 0,
-             "unexpected_error_replies": 2})
+             "unexpected_error_replies": 2,
+             "dump_payload_sanitizations": 4})
         both = tool("kv_info", {
             "sections": ["keyspace", "stats", "clients"]}, 6)
         self.assertEqual(
@@ -32596,6 +32686,8 @@ class McpTests(unittest.TestCase):
             "tracking_total_prefixes:0", raw)
         self.assertIn(
             "unexpected_error_replies:2", raw)
+        self.assertIn(
+            "dump_payload_sanitizations:4", raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -32677,11 +32769,12 @@ class McpTests(unittest.TestCase):
             - 2500)]
         stats = tool("kv_info", {"section": "stats"}, 16)
         self.assertEqual(
-            list(stats)[-4:],
+            list(stats)[-5:],
             ["tracking_total_keys",
              "tracking_total_items",
              "tracking_total_prefixes",
-             "unexpected_error_replies"])
+             "unexpected_error_replies",
+             "dump_payload_sanitizations"])
         self.assertGreater(
             stats["instantaneous_eventloop_cycles_"
                   "per_sec"], 80)
@@ -33597,7 +33690,8 @@ class McpTests(unittest.TestCase):
         # eventloop cycle rate 0.170.0, instantaneous
         # eventloop duration 0.171.0, tracking totals
         # 0.172.0/0.173.0, unexpected error replies
-        # 0.174.0): window
+        # 0.174.0, dump payload sanitizations
+        # 0.175.0): window
         # under 100 ms so rates are 0, no sync served,
         # no error answered, this INFO's own request
         # read is counted, its reply write is not yet,
@@ -33612,8 +33706,10 @@ class McpTests(unittest.TestCase):
         # that rate and the duration average read
         # off the same ring are 0 too, and nobody
         # tracks or broadcasts, so the tracking
-        # totals are 0, and nothing streamed from
+        # totals are 0, nothing streamed from
         # a primary, so unexpected_error_replies
+        # is 0, and no client RESTORE reached the
+        # parse, so dump_payload_sanitizations
         # is 0.
         self.assertEqual(info["stats"], {
             "instantaneous_ops_per_sec": 0,
@@ -33634,7 +33730,8 @@ class McpTests(unittest.TestCase):
             "tracking_total_keys": 0,
             "tracking_total_items": 0,
             "tracking_total_prefixes": 0,
-            "unexpected_error_replies": 0})
+            "unexpected_error_replies": 0,
+            "dump_payload_sanitizations": 0})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -33927,6 +34024,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_sync_partial_err = 2
         self.fake.stats_error_replies = 4
         self.fake.stats_unexpected_error_replies = 1
+        self.fake.stats_dump_payload_sanitizations = 2
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
             999999999
@@ -33982,6 +34080,9 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.fake.stats_error_replies, 0)
         self.assertEqual(
             self.fake.stats_unexpected_error_replies, 0)
+        self.assertEqual(
+            self.fake.stats_dump_payload_sanitizations,
+            0)
         self.assertEqual(self.fake.stats_eventloop_cycles, 0)
         self.assertGreaterEqual(
             self.fake.stats_eventloop_duration_sum, 0)
@@ -34123,6 +34224,8 @@ class McpTests(unittest.TestCase):
         self.fake.stats_error_replies = 3
         # One of them streamed from a primary.
         self.fake.stats_unexpected_error_replies = 1
+        # Two client RESTORE payloads sanitized.
+        self.fake.stats_dump_payload_sanitizations = 2
         # A fresh ops sample, so the audit's INFO probe
         # reads a deterministic 0 rate (window under
         # 100 ms) whatever the clock did before.
@@ -34190,8 +34293,9 @@ class McpTests(unittest.TestCase):
             r"eventloop command processing, "
             r"0 instantaneous eventloop cycles "
             r"per sec, 0 usec instantaneous "
-            r"eventloop duration and "
-            r"1 unexpected error reply")
+            r"eventloop duration, "
+            r"1 unexpected error reply and "
+            r"2 dump payload sanitizations")
         self.assertIn("the slow log and latency samples "
                       "stand", text)
         self.assertIn("Caution (1)", text)
@@ -35824,6 +35928,64 @@ class McpTests(unittest.TestCase):
         self.assertIn("version or checksum",
                       reply["error"]["message"])
         self.assertEqual(tool("kv_exists", {"key": "k9"}), 0)
+        # dump_payload_sanitizations (cinder
+        # 0.175.0, live-verified): a client payload
+        # reaching the whole-payload parse counts,
+        # adopted or refused as Bad data format;
+        # refused before it (BUSYKEY, malformed
+        # hex, wrong checksum) counts nothing, as
+        # does DUMP itself and a streamed RESTORE.
+        sanitizations = \
+            self.fake.stats_dump_payload_sanitizations
+        tool("kv_dump", {"key": "k"})
+        reply = self._call("tools/call", 20, {
+            "name": "kv_restore",
+            "arguments": {"key": "k2", "payload": payload}})
+        self.assertIn("BUSYKEY", reply["error"]["message"])
+        for bad in ("nothex!!", corrupted):
+            reply = self._call("tools/call", 21, {
+                "name": "kv_restore",
+                "arguments": {"key": "k10",
+                              "payload": bad}})
+            self.assertIn("error", reply)
+        self.assertEqual(
+            self.fake.stats_dump_payload_sanitizations,
+            sanitizations)
+        # A payload with a valid checksum trailer
+        # whose value does not parse reaches the
+        # parse and counts, refused or not.
+        forged_body = b'["bogus", 1]'
+        forged = (forged_body.hex()
+                  + hashlib.sha256(forged_body)
+                  .hexdigest()[:16])
+        reply = self._call("tools/call", 22, {
+            "name": "kv_restore",
+            "arguments": {"key": "k10", "payload": forged}})
+        self.assertIn("Bad data format",
+                      reply["error"]["message"])
+        self.assertEqual(
+            tool("kv_restore", {"key": "k10",
+                                "payload": payload}), "OK")
+        self.assertEqual(
+            self.fake.stats_dump_payload_sanitizations,
+            sanitizations + 2)
+        self.assertEqual(
+            tool("kv_info", {"section": "stats"}, 23)
+            ["dump_payload_sanitizations"],
+            sanitizations + 2)
+        # Streamed from a primary: validated the
+        # same way, counts nothing, as live.
+        self.fake.applying_replication = True
+        try:
+            self.assertEqual(
+                tool("kv_restore",
+                     {"key": "k11", "payload": payload},
+                     24), "OK")
+        finally:
+            self.fake.applying_replication = False
+        self.assertEqual(
+            self.fake.stats_dump_payload_sanitizations,
+            sanitizations + 2)
         # idle_time_seconds backdates OBJECT IDLETIME.
         tool("kv_restore", {"key": "k6", "payload": payload,
                             "idle_time_seconds": 100})
@@ -39429,6 +39591,7 @@ class McpTests(unittest.TestCase):
             r"tracking_total_items|"
             r"tracking_total_prefixes|"
             r"unexpected_error_replies|"
+            r"dump_payload_sanitizations|"
             r"total_blocking_keys)"
             r":[\d.]+",
             r"\1:N", text)
@@ -55844,6 +56007,8 @@ class LiveCinderConfigTests(unittest.TestCase):
             # reported) and tracking_total_prefixes
             # (0.173.0, when reported) and
             # unexpected_error_replies (0.174.0,
+            # when reported) and
+            # dump_payload_sanitizations (0.175.0,
             # when reported): ints; events
             # both held by now, this INFO's request read
             # included and its reply write not yet.
@@ -55966,6 +56131,14 @@ class LiveCinderConfigTests(unittest.TestCase):
                         ["unexpected_error_replies"],
                         info["stats"]
                         ["total_error_replies"])
+            if "dump_payload_sanitizations" in \
+                    info["stats"]:
+                self.assertIsInstance(
+                    info["stats"]
+                    ["dump_payload_sanitizations"], int)
+                self.assertGreaterEqual(
+                    info["stats"]
+                    ["dump_payload_sanitizations"], 0)
             if "tracking_total_keys" in info["stats"] \
                     and "tracking_total_items" in \
                     info["stats"]:
