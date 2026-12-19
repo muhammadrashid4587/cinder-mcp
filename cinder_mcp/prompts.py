@@ -6729,7 +6729,19 @@ def _audit_config_resetstat(client, op):
     0.179.0 and older, malformed omitted,
     never an invented zero; the INFO probe
     mutates nothing, so nothing is
-    subtracted.
+    subtracted. The stats last bgsave time
+    (rdb_last_bgsave_time_sec; cinder
+    0.181.0, live-verified), how long the
+    last BGSAVE took in whole seconds, -1
+    until one finishes in this process, is
+    persistence state, not a statistic, so
+    the reset leaves it standing; named as
+    standing only when reported cleanly —
+    absent on cinder 0.180.0 and older,
+    malformed or below -1 omitted, never an
+    invented zero, and -1 named as -1, not
+    clamped; the INFO probe saves nothing,
+    so nothing is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7105,6 +7117,33 @@ def _audit_config_resetstat(client, op):
                 "rdb_changes_since_last_save"]))
         except ValueError:
             rdb_changes = None
+    # Stats last bgsave time from the same
+    # probe (cinder 0.181.0, live-verified):
+    # rdb_last_bgsave_time_sec, last in
+    # stats after rdb_changes_since_last_save
+    # — how long the last BGSAVE took in
+    # whole seconds, -1 until one finishes
+    # in this process (a SAVE does not move
+    # it; a BGSAVE that finishes either way
+    # records its duration). Persistence
+    # state, not a statistic: the reset
+    # leaves it standing, so it is named
+    # apart from the zeroed statistics
+    # below, only when reported cleanly —
+    # absent (0.180.0 and older), malformed
+    # or below -1 gets no invented zero,
+    # and -1 is named as -1, never clamped
+    # to 0. The INFO probe saves nothing,
+    # so no subtraction.
+    rdb_last_bgsave_time = None
+    if "rdb_last_bgsave_time_sec" in fields:
+        try:
+            rdb_last_bgsave_time = int(fields[
+                "rdb_last_bgsave_time_sec"])
+            if rdb_last_bgsave_time < -1:
+                rdb_last_bgsave_time = None
+        except ValueError:
+            rdb_last_bgsave_time = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7408,6 +7447,22 @@ def _audit_config_resetstat(client, op):
             "landed" % (
                 rdb_changes,
                 "" if rdb_changes == 1 else "s"))
+    rdb_last_bgsave_part = ""
+    if rdb_last_bgsave_time is not None:
+        if rdb_last_bgsave_time == -1:
+            held = ("-1 (no BGSAVE has "
+                    "finished in this process)")
+        else:
+            held = ("%d second%s for the last "
+                    "BGSAVE that finished" % (
+                        rdb_last_bgsave_time,
+                        "" if rdb_last_bgsave_time == 1
+                        else "s"))
+        rdb_last_bgsave_part = (
+            "; INFO stats rdb last bgsave time "
+            "stands (resetstat does not zero "
+            "it; persistence state, not a "
+            "statistic): " + held)
     concurrent_peak_part = ""
     if concurrent_peak is not None:
         concurrent_peak_part = (
@@ -7475,7 +7530,8 @@ def _audit_config_resetstat(client, op):
         "RESETs)" + clients_part
         + tracking_totals_part
         + concurrent_peak_part
-        + rdb_changes_part)
+        + rdb_changes_part
+        + rdb_last_bgsave_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,
