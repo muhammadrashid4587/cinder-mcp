@@ -1236,15 +1236,19 @@ class FakeCinder(threading.Thread):
             "blocked": False, "unblock_reason": None,
             "blocking_keys": set(),
             "in_timeout_table": False,
-            # Biggest single command this connection has
-            # sent, in wire bytes (client_recent_max_
-            # input_buffer, cinder 0.160.0): the fake reads
-            # synchronously and holds no unconsumed input
-            # buffer (CLIENT qbuf stays 0), so a command's
-            # wire size stands in for the input buffer it
-            # arrived in; the peak stands while the
-            # connection does and drops with it.
-            "recent_max_input_buffer": 0,
+            # Pending input buffer in wire bytes
+            # (client_recent_max_input_buffer, cinder
+            # 0.160.0, live-verified): bytes read but not
+            # yet executed, the per-connection qbuf. The
+            # fake reads synchronously, so the one
+            # pending state it can hold is a CLIENT
+            # PAUSE-held command (its wire size, set
+            # while held below); a partial command or
+            # one pipelined behind a parked blocker sits
+            # unread in the socket here, where live
+            # cinder counts it. A completed command and
+            # the running INFO itself count 0.
+            "pending_input_buffer": 0,
         }
         self._local.client = state
         self._clients[state["id"]] = state
@@ -1259,9 +1263,6 @@ class FakeCinder(threading.Thread):
                     cmd = self._read_value(f)
                 except (EOFError, ValueError, OSError):
                     return
-                state["recent_max_input_buffer"] = max(
-                    state["recent_max_input_buffer"],
-                    self._local.input_command_bytes)
                 if state["dead"]:
                     # CLIENT KILL (0.134.0) terminated this
                     # connection: its count / EXEC array was
@@ -1285,7 +1286,10 @@ class FakeCinder(threading.Thread):
                 while self._pause_held(cmd):
                     if state["dead"]:
                         return
+                    state["pending_input_buffer"] = (
+                        self._local.input_command_bytes)
                     time.sleep(0.005)
+                state["pending_input_buffer"] = 0
                 # CLIENT REPLY OFF/SKIP (cinder 0.137.0):
                 # suppression is decided when the command
                 # starts. A pending SKIP suppresses this
@@ -1542,8 +1546,9 @@ class FakeCinder(threading.Thread):
 
     def _client_line(self, state):
         """One CLIENT INFO/LIST line for a connection state, in
-        cinder 0.133.0's field order. qbuf/obl are 0 and events
-        r: the fake does not buffer like the epoll loop does."""
+        cinder 0.133.0's field order. qbuf is the pending
+        input buffer (a pause-held command's wire bytes,
+        else 0), obl 0 and events r."""
         now = time.time()
         flags = ""
         if state.get("blocked"):
@@ -1565,7 +1570,7 @@ class FakeCinder(threading.Thread):
             flags += "R"
         return (
             "id=%d addr=%s laddr=%s fd=%d name=%s age=%d "
-            "idle=%d flags=%s db=0 multi=%d qbuf=0 obl=0 "
+            "idle=%d flags=%s db=0 multi=%d qbuf=%d obl=0 "
             "events=r cmd=%s user=default resp=2 lib-name=%s "
             "lib-ver=%s redir=%d" % (
                 state["id"], state["addr"], state["laddr"],
@@ -1574,6 +1579,7 @@ class FakeCinder(threading.Thread):
                 max(0, int(now - state["last"])),
                 flags or "N",
                 state["queue_len"] if state["in_multi"] else -1,
+                state.get("pending_input_buffer") or 0,
                 state["cmd"], state["lib-name"],
                 state["lib-ver"], state.get("redirect", -1)))
 
@@ -8893,16 +8899,18 @@ class FakeCinder(threading.Thread):
                 # and is not in the table, as in Redis —
                 # this fake never parks one) — and
                 # client_recent_max_input_buffer the
-                # biggest input buffer among current
-                # clients (state["recent_max_input_
-                # buffer"], each connection's peak
-                # single-command wire bytes; the asking
-                # connection's own INFO request counts).
+                # biggest pending input buffer among
+                # current clients (state["pending_
+                # input_buffer"], the qbuf; second line,
+                # after connected_clients, as live
+                # cinder 0.160.0 reports it; the asking
+                # connection's own INFO is consumed).
                 # State, not statistics: RESETSTAT leaves
                 # it alone.
                 "clients": (
                     "# Clients\r\n"
                     "connected_clients:%d\r\n"
+                    "client_recent_max_input_buffer:%d\r\n"
                     "blocked_clients:%d\r\n"
                     "tracking_clients:%d\r\n"
                     "watching_clients:%d\r\n"
@@ -8910,11 +8918,15 @@ class FakeCinder(threading.Thread):
                     "total_blocking_keys:%d\r\n"
                     "total_blocking_keys_on_nokey:%d\r\n"
                     "clients_in_timeout_table:%d\r\n"
-                    "client_recent_max_input_buffer:%d\r\n"
                     % (
                         len([c for c in
                              self._clients.values()
                              if not c.get("dead")]),
+                        max([c.get(
+                            "pending_input_buffer") or 0
+                            for c in
+                            self._clients.values()
+                            if not c.get("dead")] or [0]),
                         len([c for c in
                              self._clients.values()
                              if not c.get("dead")
@@ -8942,11 +8954,7 @@ class FakeCinder(threading.Thread):
                              self._clients.values()
                              if not c.get("dead")
                              and c.get("in_timeout_table")]),
-                        max([c.get(
-                            "recent_max_input_buffer") or 0
-                            for c in
-                            self._clients.values()
-                            if not c.get("dead")] or [0]))),
+                        )),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -30480,14 +30488,14 @@ class McpTests(unittest.TestCase):
         newer = _info_result(
             "# Server\r\ncinder_version:0.160.0\r\n"
             "# Clients\r\nconnected_clients:3\r\n"
+            "client_recent_max_input_buffer:4096\r\n"
             "blocked_clients:1\r\n"
             "tracking_clients:2\r\n"
             "watching_clients:2\r\n"
             "total_watching_keys:4\r\n"
             "total_blocking_keys:2\r\n"
             "total_blocking_keys_on_nokey:1\r\n"
-            "clients_in_timeout_table:1\r\n"
-            "client_recent_max_input_buffer:4096\r\n",
+            "clients_in_timeout_table:1\r\n",
             section="clients")
         self.assertEqual(
             newer, {"connected_clients": 3,
@@ -30502,13 +30510,14 @@ class McpTests(unittest.TestCase):
                         4096})
         self.assertEqual(
             list(newer),
-            ["connected_clients", "blocked_clients",
+            ["connected_clients",
+             "client_recent_max_input_buffer",
+             "blocked_clients",
              "tracking_clients", "watching_clients",
              "total_watching_keys",
              "total_blocking_keys",
              "total_blocking_keys_on_nokey",
-             "clients_in_timeout_table",
-             "client_recent_max_input_buffer"])
+             "clients_in_timeout_table"])
         mid = _info_result(
             "# Clients\r\nconnected_clients:1\r\n"
             "blocked_clients:0\r\n", section="clients")
@@ -30918,7 +30927,7 @@ class McpTests(unittest.TestCase):
              "total_blocking_keys": 0,
              "total_blocking_keys_on_nokey": 0,
              "clients_in_timeout_table": 0,
-             "client_recent_max_input_buffer": 27})
+             "client_recent_max_input_buffer": 0})
         both = tool("kv_info", {
             "sections": ["clients", "server", "clients"]}, 2)
         self.assertEqual(list(both), ["server", "clients"])
@@ -30940,7 +30949,7 @@ class McpTests(unittest.TestCase):
             "total_blocking_keys_on_nokey:0", raw)
         self.assertIn("clients_in_timeout_table:0", raw)
         self.assertIn(
-            "client_recent_max_input_buffer:27", raw)
+            "client_recent_max_input_buffer:0", raw)
         self.assertNotIn("# Server", raw)
         # A parked BLPOP is a second, blocked client.
         blocker = socket.create_connection(
@@ -30966,7 +30975,7 @@ class McpTests(unittest.TestCase):
                  "total_blocking_keys": 1,
                  "total_blocking_keys_on_nokey": 1,
                  "clients_in_timeout_table": 1,
-                 "client_recent_max_input_buffer": 42})
+                 "client_recent_max_input_buffer": 0})
             # A second blocker on two distinct keys (one
             # named twice, one shared with the first
             # blocker): the duplicate counts once, the
@@ -31005,7 +31014,7 @@ class McpTests(unittest.TestCase):
                      "total_blocking_keys": 3,
                      "total_blocking_keys_on_nokey": 3,
                      "clients_in_timeout_table": 2,
-                     "client_recent_max_input_buffer": 82})
+                     "client_recent_max_input_buffer": 0})
                 self.fake.store["clients:other"] = \
                     ("x", None)
                 try:
@@ -31020,7 +31029,7 @@ class McpTests(unittest.TestCase):
                          "total_blocking_keys": 3,
                          "total_blocking_keys_on_nokey": 2,
                          "clients_in_timeout_table": 2,
-                         "client_recent_max_input_buffer": 82})
+                         "client_recent_max_input_buffer": 0})
                 finally:
                     del self.fake.store["clients:other"]
                 tool("kv_rpush",
@@ -31060,7 +31069,7 @@ class McpTests(unittest.TestCase):
                  "total_blocking_keys": 0,
                  "total_blocking_keys_on_nokey": 0,
                  "clients_in_timeout_table": 0,
-                 "client_recent_max_input_buffer": 38})
+                 "client_recent_max_input_buffer": 0})
             tracker.sendall(
                 b"*3\r\n$6\r\nCLIENT\r\n"
                 b"$8\r\nTRACKING\r\n$3\r\nOFF\r\n")
@@ -31076,7 +31085,7 @@ class McpTests(unittest.TestCase):
                  "total_blocking_keys": 0,
                  "total_blocking_keys_on_nokey": 0,
                  "clients_in_timeout_table": 0,
-                 "client_recent_max_input_buffer": 39})
+                 "client_recent_max_input_buffer": 0})
         finally:
             tracker.close()
         wait_drained()
@@ -31092,7 +31101,7 @@ class McpTests(unittest.TestCase):
              "total_blocking_keys": 0,
              "total_blocking_keys_on_nokey": 0,
              "clients_in_timeout_table": 0,
-             "client_recent_max_input_buffer": 38})
+             "client_recent_max_input_buffer": 0})
         # A connection with a WATCH set is the watching
         # subset (cinder 0.155.0) and total_watching_keys
         # (0.156.0) sums the set sizes: a key named
@@ -31120,7 +31129,7 @@ class McpTests(unittest.TestCase):
                  "total_blocking_keys": 0,
                  "total_blocking_keys_on_nokey": 0,
                  "clients_in_timeout_table": 0,
-                 "client_recent_max_input_buffer": 37})
+                 "client_recent_max_input_buffer": 0})
             watcher2.sendall(
                 b"*2\r\n$5\r\nWATCH\r\n$1\r\nk\r\n")
             self.assertIn(b"+OK", watcher2.recv(4096))
@@ -31135,7 +31144,7 @@ class McpTests(unittest.TestCase):
                  "total_blocking_keys": 0,
                  "total_blocking_keys_on_nokey": 0,
                  "clients_in_timeout_table": 0,
-                 "client_recent_max_input_buffer": 37})
+                 "client_recent_max_input_buffer": 0})
             watcher2.sendall(b"*1\r\n$7\r\nUNWATCH\r\n")
             self.assertIn(b"+OK", watcher2.recv(4096))
             watcher.sendall(b"*1\r\n$7\r\nUNWATCH\r\n")
@@ -31151,10 +31160,46 @@ class McpTests(unittest.TestCase):
                  "total_blocking_keys": 0,
                  "total_blocking_keys_on_nokey": 0,
                  "clients_in_timeout_table": 0,
-                 "client_recent_max_input_buffer": 37})
+                 "client_recent_max_input_buffer": 0})
         finally:
             watcher.close()
             watcher2.close()
+        # A CLIENT PAUSE-held command is pending input
+        # (cinder 0.160.0, live-verified): its wire bytes
+        # are the recent max input buffer while held and
+        # drop to 0 once it executes; a completed large
+        # command counts nothing.
+        wait_drained()
+        self.assertEqual(tool(
+            "kv_client_pause",
+            {"timeout_ms": 10000, "mode": "write"}, 20), "OK")
+        held = socket.create_connection(
+            ("127.0.0.1", self.fake.port), timeout=5)
+        try:
+            wire = (b"*3\r\n$3\r\nSET\r\n$4\r\nheld\r\n"
+                    b"$100\r\n" + b"x" * 100 + b"\r\n")
+            held.sendall(wire)
+            deadline = time.time() + 5
+            while not any(
+                    c.get("pending_input_buffer")
+                    for c in self.fake._clients.values()):
+                self.assertLess(time.time(), deadline)
+                time.sleep(0.01)
+            wait_clients(1)
+            info = tool("kv_info", {"section": "clients"}, 21)
+            self.assertEqual(
+                info["client_recent_max_input_buffer"],
+                len(wire))
+            self.assertEqual(
+                tool("kv_client_unpause", {}, 22), "OK")
+            self.assertIn(b"+OK", held.recv(4096))
+            wait_clients(1)
+            info = tool("kv_info", {"section": "clients"}, 23)
+            self.assertEqual(
+                info["client_recent_max_input_buffer"], 0)
+        finally:
+            held.close()
+            tool("kv_client_unpause", {}, 24)
         # Audit names the standing state; RESETSTAT does
         # not zero it (the next ask still counts itself).
         wait_drained()
@@ -31172,7 +31217,7 @@ class McpTests(unittest.TestCase):
                       "0 blocking keys, "
                       "0 blocking keys on missing keys, "
                       "0 clients in timeout table, "
-                      "14 bytes recent max input buffer",
+                      "0 bytes recent max input buffer",
                       text)
         self.assertEqual(tool("kv_config_resetstat", {}, 8),
                          "OK")
@@ -31186,7 +31231,7 @@ class McpTests(unittest.TestCase):
              "total_blocking_keys": 0,
              "total_blocking_keys_on_nokey": 0,
              "clients_in_timeout_table": 0,
-             "client_recent_max_input_buffer": 27})
+             "client_recent_max_input_buffer": 0})
 
     def test_latency_percentiles_config_fake_and_audit(self):
         # latency-tracking-info-percentiles (live cinder
