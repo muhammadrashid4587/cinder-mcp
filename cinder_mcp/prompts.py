@@ -6515,7 +6515,7 @@ def _audit_config_resetstat(client, op):
     total_blocking_keys since 0.157.0,
     total_blocking_keys_on_nokey since 0.158.0,
     live-verified, clients_in_timeout_table since
-    0.159.0) are
+    0.159.0, live-verified) are
     live state, not statistics, so the reset leaves them
     alone; when the probe reports them the audit names
     them as standing (the probe's own connection
