@@ -711,8 +711,8 @@ class FakeCinder(threading.Thread):
         # Their rates (cinder 0.177.0,
         # live-verified):
         # instantaneous_input_repl_kbps /
-        # instantaneous_output_repl_kbps, last in
-        # wire order, sampled from these counters
+        # instantaneous_output_repl_kbps, sampled
+        # from these counters
         # on the same ops ring (each sample also
         # records them), so normal client traffic
         # alone leaves both 0.00 and a seeded
@@ -721,8 +721,30 @@ class FakeCinder(threading.Thread):
         # counters.
         self.stats_net_repl_input_bytes = 0
         self.stats_net_repl_output_bytes = 0
+        # INFO stats concurrent connections peak
+        # (cinder 0.178.0, live-verified):
+        # concurrent_connections_peak, last in wire
+        # order after the replication kbps pair —
+        # the high-water mark of connected_clients
+        # (normal clients only, a dead connection
+        # awaiting the sweep excluded; every
+        # connection here is a normal client, the
+        # fake has no replica links), updated in
+        # _handle right after a connection joins
+        # _clients, as live cinder updates it in
+        # the accept loop, so a client that
+        # connects and disconnects between INFO
+        # calls still moves it. RESETSTAT resets
+        # it to the connected-client count at the
+        # reset, not to 0.
+        self.stats_concurrent_connections_peak = 0
         # Connection ids for HELLO, handed out per connection.
+        # Handler threads race to take the next id, so the
+        # handout (and registration in _clients below, which
+        # the peak counts) is locked: two connections sharing
+        # an id would overwrite each other's state.
         self._conn_seq = 0
+        self._conn_lock = threading.Lock()
         # Live connections for CLIENT LIST (cinder 0.133.0):
         # id -> the state dict that connection's thread keeps
         # current (name, lib labels, last command, MULTI).
@@ -1131,6 +1153,16 @@ class FakeCinder(threading.Thread):
             return
         self.command_stats.setdefault(
             name, [0, 0, 0, 0])[3] += 1
+
+    def _connected_clients_count(self):
+        # INFO clients' connected_clients (cinder
+        # 0.153.0): registered connections not
+        # marked dead; every one here is a normal
+        # client. Also the count
+        # concurrent_connections_peak (0.178.0)
+        # is the high-water mark of.
+        return len([c for c in self._clients.values()
+                    if not c.get("dead")])
 
     def _ops_sample(self):
         # One (ms, commands, net input, net output,
@@ -1743,15 +1775,17 @@ class FakeCinder(threading.Thread):
         # thread-local storage so a queued AUTH / HELLO running
         # at EXEC on this same thread flips it, as in real
         # cinder. A protected server starts it unauthenticated.
-        self._conn_seq += 1
-        self._local.conn_id = self._conn_seq
+        with self._conn_lock:
+            self._conn_seq += 1
+            conn_id = self._conn_seq
+        self._local.conn_id = conn_id
         self._local.authed = self.requirepass is None
         # This connection's CLIENT state (cinder 0.133.0),
         # registered for CLIENT LIST and dropped on close.
         peer = conn.getpeername()
         local = conn.getsockname()
         state = {
-            "id": self._conn_seq,
+            "id": conn_id,
             "addr": "%s:%d" % peer[:2],
             "laddr": "%s:%d" % local[:2],
             "fd": conn.fileno(),
@@ -1809,7 +1843,15 @@ class FakeCinder(threading.Thread):
             "pending_output_buffer": 0,
         }
         self._local.client = state
-        self._clients[state["id"]] = state
+        with self._conn_lock:
+            self._clients[state["id"]] = state
+            # Joining the table can raise the
+            # concurrent_connections_peak high-water
+            # mark (cinder 0.178.0), as in the accept
+            # loop live.
+            self.stats_concurrent_connections_peak = max(
+                self.stats_concurrent_connections_peak,
+                self._connected_clients_count())
         # Keys this connection watches, key -> the version each had
         # when WATCH ran; EXEC aborts when any of them moved.
         watched = {}
@@ -2409,7 +2451,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.177.0")),
+                     ("version", self._bulk("0.178.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4762,6 +4804,13 @@ class FakeCinder(threading.Thread):
                 self.stats_dump_payload_sanitizations = 0
                 self.stats_net_repl_input_bytes = 0
                 self.stats_net_repl_output_bytes = 0
+                # The peak resets to the
+                # connected-client count at the
+                # reset (cinder 0.178.0), this
+                # resetting connection among them,
+                # not to 0, as live.
+                self.stats_concurrent_connections_peak = \
+                    self._connected_clients_count()
                 self.stats_ops_samples = []
                 self.stats_eventloop_cycles = 0
                 self.stats_eventloop_duration_sum = 0
@@ -9588,7 +9637,9 @@ class FakeCinder(threading.Thread):
                 # / total_net_repl_output_bytes and
                 # 0.177.0's
                 # instantaneous_input_repl_kbps /
-                # instantaneous_output_repl_kbps
+                # instantaneous_output_repl_kbps and
+                # 0.178.0's
+                # concurrent_connections_peak
                 # last):
                 # the
                 # CLIENT TRACKING table's size counted
@@ -9608,7 +9659,11 @@ class FakeCinder(threading.Thread):
                 # they hold at their seeded values)
                 # and their sampled rates off the ops
                 # ring (0.00 for normal traffic alone),
-                # all zeroed/cleared by RESETSTAT.
+                # all zeroed/cleared by RESETSTAT, and
+                # the connected-client high-water mark
+                # (updated as connections join, reset
+                # by RESETSTAT to the count at the
+                # reset, not zeroed).
                 # third section after clients, in wire
                 # order. The asking INFO's request
                 # read and its own cycle are counted,
@@ -9645,6 +9700,7 @@ class FakeCinder(threading.Thread):
                     "%.2f\r\n"
                     "instantaneous_output_repl_kbps:"
                     "%.2f\r\n"
+                    "concurrent_connections_peak:%d\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -9695,7 +9751,9 @@ class FakeCinder(threading.Thread):
                         self.
                         _instantaneous_input_repl_kbps(),
                         self.
-                        _instantaneous_output_repl_kbps())),
+                        _instantaneous_output_repl_kbps(),
+                        self.
+                        stats_concurrent_connections_peak)),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -29088,7 +29146,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.177.0")
+        self.assertEqual(hello["version"], "0.178.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -31759,11 +31817,14 @@ class McpTests(unittest.TestCase):
         # (0.177.0, live-verified)
         # instantaneous_input_repl_kbps /
         # instantaneous_output_repl_kbps as
-        # floats, the rest as ints in wire order;
+        # floats, then (0.178.0, live-verified)
+        # concurrent_connections_peak, the rest
+        # as ints in wire order;
         # a value that does not parse stays the
-        # string sent. On cinder 0.176.0 the
-        # replication kbps pair is absent — not
-        # zeroed — as the replication byte pair
+        # string sent. On cinder 0.177.0 the
+        # peak is absent — not zeroed — as the
+        # replication kbps pair is on 0.176.0, as
+        # the replication byte pair
         # is on 0.175.0, as
         # dump_payload_sanitizations is on
         # 0.174.0, as
@@ -31789,7 +31850,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.177.0\r\n"
+            "# Server\r\ncinder_version:0.178.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -31817,6 +31878,7 @@ class McpTests(unittest.TestCase):
             "total_net_repl_output_bytes:12\r\n"
             "instantaneous_input_repl_kbps:12.34\r\n"
             "instantaneous_output_repl_kbps:56.78\r\n"
+            "concurrent_connections_peak:3\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -31846,7 +31908,8 @@ class McpTests(unittest.TestCase):
             "total_net_repl_input_bytes": 148,
             "total_net_repl_output_bytes": 12,
             "instantaneous_input_repl_kbps": 12.34,
-            "instantaneous_output_repl_kbps": 56.78})
+            "instantaneous_output_repl_kbps": 56.78,
+            "concurrent_connections_peak": 3})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -31870,7 +31933,22 @@ class McpTests(unittest.TestCase):
              "total_net_repl_input_bytes",
              "total_net_repl_output_bytes",
              "instantaneous_input_repl_kbps",
-             "instantaneous_output_repl_kbps"])
+             "instantaneous_output_repl_kbps",
+             "concurrent_connections_peak"])
+        # cinder 0.177.0: replication kbps pair
+        # present, the peak absent — not zeroed.
+        stats_177 = _info_result(
+            "# Stats\r\n"
+            "total_net_repl_input_bytes:148\r\n"
+            "total_net_repl_output_bytes:12\r\n"
+            "instantaneous_input_repl_kbps:12.34\r\n"
+            "instantaneous_output_repl_kbps:56.78\r\n",
+            section="stats")
+        self.assertEqual(stats_177, {
+            "total_net_repl_input_bytes": 148,
+            "total_net_repl_output_bytes": 12,
+            "instantaneous_input_repl_kbps": 12.34,
+            "instantaneous_output_repl_kbps": 56.78})
         # cinder 0.176.0: replication byte pair
         # present, the replication kbps pair
         # absent — not zeroed.
@@ -32180,7 +32258,8 @@ class McpTests(unittest.TestCase):
                 "total_net_repl_input_bytes:many\r\n"
                 "total_net_repl_output_bytes:many\r\n"
                 "instantaneous_input_repl_kbps:many\r\n"
-                "instantaneous_output_repl_kbps:inf\r\n",
+                "instantaneous_output_repl_kbps:inf\r\n"
+                "concurrent_connections_peak:many\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -32206,7 +32285,8 @@ class McpTests(unittest.TestCase):
              "total_net_repl_input_bytes": "many",
              "total_net_repl_output_bytes": "many",
              "instantaneous_input_repl_kbps": "many",
-             "instantaneous_output_repl_kbps": "inf"})
+             "instantaneous_output_repl_kbps": "inf",
+             "concurrent_connections_peak": "many"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -32697,15 +32777,57 @@ class McpTests(unittest.TestCase):
         self.assertIn("40 read events", text)
         text = audit("# Stats\r\n")
         self.assertNotIn("replication", text)
+        # Concurrent connections peak (cinder
+        # 0.178.0) named as reset to the
+        # connected-client count at the reset, not
+        # zeroed, exactly as reported (the INFO
+        # probe is a normal client and may have
+        # raised it); absent (0.177.0 and older)
+        # or malformed omitted, never zeroed, and
+        # a lone clean peak still names it.
+        text = audit(
+            "# Stats\r\n"
+            "instantaneous_input_repl_kbps:12.34\r\n"
+            "instantaneous_output_repl_kbps:56.78\r\n"
+            "concurrent_connections_peak:3\r\n")
+        self.assertIn(
+            "56.78 instantaneous replication "
+            "output kbps", text)
+        self.assertIn(
+            "concurrent connections peak resets "
+            "to the connected-client count at the "
+            "reset, not zeroed: 3", text)
+        text = audit(
+            "# Stats\r\n"
+            "concurrent_connections_peak:1\r\n")
+        self.assertIn(
+            "not zeroed: 1", text)
+        text = audit(
+            "# Stats\r\n"
+            "concurrent_connections_peak:many\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("concurrent", text)
+        self.assertIn("40 read events", text)
+        text = audit("# Stats\r\n")
+        self.assertNotIn("concurrent", text)
 
     def test_info_stats_fake_resource_and_reset(self):
-        # Against the fake (cinder 0.177.0 surface): after
+        # Against the fake (cinder 0.178.0 surface): after
         # a reset, INFO stats reads ops 0, kbps
         # 0.00/0.00, sync 0/0/0,
         # error replies 0, unexpected error
         # replies 0, dump payload sanitizations
         # 0, replication input/output bytes 0/0,
-        # replication kbps 0.00/0.00,
+        # replication kbps 0.00/0.00, and a small
+        # concurrent connections peak — the seeded
+        # 9 reset to the connected-client count at
+        # the reset, not zeroed and not left
+        # standing (each tool call is a fresh
+        # connection and a closing one can still
+        # overlap the next at accept, so the exact
+        # small value is timing-dependent, as
+        # live; the exact walk over raw sockets is
+        # test_info_stats_concurrent_peak_fake),
         # events 1/1,
         # eventloop_cycles 2, an
         # eventloop_duration_sum of only the reset
@@ -32758,6 +32880,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_dump_payload_sanitizations = 4
         self.fake.stats_net_repl_input_bytes = 148
         self.fake.stats_net_repl_output_bytes = 12
+        self.fake.stats_concurrent_connections_peak = 9
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
             999999999
@@ -32776,6 +32899,11 @@ class McpTests(unittest.TestCase):
         self.assertGreaterEqual(
             cmd_duration_after_reset, 0)
         self.assertLess(cmd_duration_after_reset, 1000000)
+        peak_after_reset = stats.pop(
+            "concurrent_connections_peak")
+        self.assertIsInstance(peak_after_reset, int)
+        self.assertGreaterEqual(peak_after_reset, 1)
+        self.assertLess(peak_after_reset, 9)
         self.assertEqual(
             stats,
             {"instantaneous_ops_per_sec": 0,
@@ -32837,6 +32965,12 @@ class McpTests(unittest.TestCase):
         self.assertGreaterEqual(
             stats.pop("eventloop_duration_cmd_sum"),
             cmd_duration_after_reset)
+        # The peak never drops below the reset's
+        # reading; fresh tool connections can only
+        # raise it by transient overlap.
+        self.assertGreaterEqual(
+            stats.pop("concurrent_connections_peak"),
+            peak_after_reset)
         self.assertEqual(
             stats,
             {"instantaneous_ops_per_sec": 0,
@@ -32905,6 +33039,8 @@ class McpTests(unittest.TestCase):
             "instantaneous_input_repl_kbps:", raw)
         self.assertIn(
             "instantaneous_output_repl_kbps:", raw)
+        self.assertIn(
+            "concurrent_connections_peak:", raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -32978,12 +33114,13 @@ class McpTests(unittest.TestCase):
             stats["instantaneous_output_kbps"], 250)
         # The same seeded sample's replication
         # counters 25600/51200 behind read as
-        # about 50/100 replication kbps, last in
-        # wire order.
+        # about 50/100 replication kbps, ahead of
+        # the peak, last in wire order.
         self.assertEqual(
-            list(stats)[-2:],
+            list(stats)[-3:],
             ["instantaneous_input_repl_kbps",
-             "instantaneous_output_repl_kbps"])
+             "instantaneous_output_repl_kbps",
+             "concurrent_connections_peak"])
         self.assertGreater(
             stats["instantaneous_input_repl_kbps"],
             35)
@@ -33010,7 +33147,7 @@ class McpTests(unittest.TestCase):
             - 2500)]
         stats = tool("kv_info", {"section": "stats"}, 16)
         self.assertEqual(
-            list(stats)[-9:],
+            list(stats)[-10:],
             ["tracking_total_keys",
              "tracking_total_items",
              "tracking_total_prefixes",
@@ -33019,7 +33156,8 @@ class McpTests(unittest.TestCase):
              "total_net_repl_input_bytes",
              "total_net_repl_output_bytes",
              "instantaneous_input_repl_kbps",
-             "instantaneous_output_repl_kbps"])
+             "instantaneous_output_repl_kbps",
+             "concurrent_connections_peak"])
         self.assertGreater(
             stats["instantaneous_eventloop_cycles_"
                   "per_sec"], 80)
@@ -33052,12 +33190,140 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             after_reset[
                 "instantaneous_output_repl_kbps"], 0.0)
+        # The reset set the peak to the
+        # connected-client count at the reset,
+        # not zero and not the high-water mark
+        # the calls above built up: a small
+        # number, at least this INFO's own
+        # connection.
+        self.assertGreaterEqual(
+            after_reset["concurrent_connections_peak"],
+            1)
+        self.assertLess(
+            after_reset["concurrent_connections_peak"],
+            9)
         self.assertEqual(
             after_reset["instantaneous_eventloop_"
                         "cycles_per_sec"], 0)
         self.assertEqual(
             after_reset["instantaneous_eventloop_"
                         "duration_usec"], 0)
+
+    def test_info_stats_concurrent_peak_fake(self):
+        # Against the fake (cinder 0.178.0 surface):
+        # concurrent_connections_peak, last in
+        # stats, the high-water mark of
+        # connected_clients, updated as each
+        # connection joins — a client that
+        # connects and disconnects between INFO
+        # calls still moves it, disconnects never
+        # lower it, and RESETSTAT resets it to
+        # the connected-client count at the reset,
+        # not to 0. Walked exactly over raw
+        # sockets, synchronising on
+        # connected_clients, as live-verified
+        # against archived cinder 0.178.0 (absent
+        # on 0.177.0; a replica's outbound link
+        # never counts and a connection that
+        # becomes a replica counted at accept —
+        # the fake has no replica links, so that
+        # half is live-only).
+        class Raw:
+            def __init__(self, port):
+                self.sock = socket.create_connection(
+                    ("127.0.0.1", port), timeout=5)
+                self.file = self.sock.makefile("rb")
+            def cmd(self, *args):
+                out = b"*%d\r\n" % len(args)
+                for arg in args:
+                    arg = arg.encode()
+                    out += b"$%d\r\n%s\r\n" % (
+                        len(arg), arg)
+                self.sock.sendall(out)
+                return self._read()
+            def _read(self):
+                line = self.file.readline().rstrip(
+                    b"\r\n")
+                kind, rest = line[:1], line[1:]
+                if kind == b"+":
+                    return rest.decode()
+                if kind == b":":
+                    return int(rest)
+                if kind == b"$":
+                    data = self.file.read(
+                        int(rest) + 2)
+                    return data[:-2].decode()
+                raise AssertionError(line)
+            def info(self, section):
+                fields = {}
+                order = []
+                for line in self.cmd(
+                        "INFO", section).splitlines():
+                    if ":" in line and not \
+                            line.startswith("#"):
+                        key, value = line.split(":", 1)
+                        fields[key] = value
+                        order.append(key)
+                return fields, order
+            def close(self):
+                self.file.close()
+                self.sock.close()
+        def connected(raw, want):
+            fields = {}
+            for _ in range(200):
+                fields, _order = raw.info("clients")
+                if int(fields["connected_clients"]) \
+                        == want:
+                    return
+                time.sleep(0.01)
+            self.fail(
+                "connected_clients never %d: %r"
+                % (want, fields))
+        def peak(raw):
+            fields, order = raw.info("stats")
+            self.assertEqual(
+                order[-1], "concurrent_connections_peak")
+            return int(
+                fields["concurrent_connections_peak"])
+        a = Raw(self.fake.port)
+        try:
+            self.assertEqual(a.cmd("PING"), "PONG")
+            connected(a, 1)
+            self.assertEqual(
+                a.cmd("CONFIG", "RESETSTAT"), "OK")
+            self.assertEqual(peak(a), 1)
+            b = Raw(self.fake.port)
+            c = Raw(self.fake.port)
+            try:
+                self.assertEqual(b.cmd("PING"), "PONG")
+                self.assertEqual(c.cmd("PING"), "PONG")
+                connected(a, 3)
+                self.assertEqual(peak(a), 3)
+            finally:
+                b.close()
+                c.close()
+            connected(a, 1)
+            # Disconnects never lower the peak.
+            self.assertEqual(peak(a), 3)
+            d = Raw(self.fake.port)
+            try:
+                self.assertEqual(d.cmd("PING"), "PONG")
+                connected(a, 2)
+                self.assertEqual(peak(a), 3)
+                # Reset with two connected: the peak
+                # becomes 2, not 0.
+                self.assertEqual(
+                    a.cmd("CONFIG", "RESETSTAT"), "OK")
+                self.assertEqual(peak(a), 2)
+            finally:
+                d.close()
+            connected(a, 1)
+            self.assertEqual(peak(a), 2)
+            self.assertEqual(
+                a.cmd("CONFIG", "RESETSTAT"), "OK")
+            self.assertEqual(peak(a), 1)
+        finally:
+            a.close()
 
     def test_info_stats_tracking_totals_fake(self):
         # Against the fake (cinder 0.174.0 surface):
@@ -33943,7 +34209,8 @@ class McpTests(unittest.TestCase):
         # 0.172.0/0.173.0, unexpected error replies
         # 0.174.0, dump payload sanitizations
         # 0.175.0, replication network bytes
-        # 0.176.0, replication kbps 0.177.0):
+        # 0.176.0, replication kbps 0.177.0,
+        # concurrent connections peak 0.178.0):
         # window
         # under 100 ms so rates are 0, no sync served,
         # no error answered, this INFO's own request
@@ -33965,7 +34232,9 @@ class McpTests(unittest.TestCase):
         # parse, so dump_payload_sanitizations
         # is 0, and this INFO is a normal client,
         # so the replication byte pair is 0/0 and
-        # the replication kbps pair 0.00/0.00.
+        # the replication kbps pair 0.00/0.00, and
+        # this INFO's own connection is the only
+        # client there has been, so the peak is 1.
         self.assertEqual(info["stats"], {
             "instantaneous_ops_per_sec": 0,
             "instantaneous_input_kbps": 0.0,
@@ -33990,7 +34259,8 @@ class McpTests(unittest.TestCase):
             "total_net_repl_input_bytes": 0,
             "total_net_repl_output_bytes": 0,
             "instantaneous_input_repl_kbps": 0.0,
-            "instantaneous_output_repl_kbps": 0.0})
+            "instantaneous_output_repl_kbps": 0.0,
+            "concurrent_connections_peak": 1})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -34286,6 +34556,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_dump_payload_sanitizations = 2
         self.fake.stats_net_repl_input_bytes = 148
         self.fake.stats_net_repl_output_bytes = 12
+        self.fake.stats_concurrent_connections_peak = 9
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
             999999999
@@ -34348,6 +34619,18 @@ class McpTests(unittest.TestCase):
             self.fake.stats_net_repl_input_bytes, 0)
         self.assertEqual(
             self.fake.stats_net_repl_output_bytes, 0)
+        # The peak (0.178.0) reset to the
+        # connected-client count at the reset —
+        # a small number, the resetting
+        # connection and any closing one still
+        # overlapping it — not zeroed and not
+        # left at the seeded 9.
+        self.assertGreaterEqual(
+            self.fake.stats_concurrent_connections_peak,
+            1)
+        self.assertLess(
+            self.fake.stats_concurrent_connections_peak,
+            9)
         self.assertEqual(self.fake.stats_eventloop_cycles, 0)
         self.assertGreaterEqual(
             self.fake.stats_eventloop_duration_sum, 0)
@@ -34496,6 +34779,12 @@ class McpTests(unittest.TestCase):
         # a normal client, so nothing is subtracted.
         self.fake.stats_net_repl_input_bytes = 148
         self.fake.stats_net_repl_output_bytes = 12
+        # A concurrent connections peak held,
+        # seeded likewise: the audit names it as
+        # reset to the connected-client count at
+        # the reset, not zeroed, exactly as
+        # reported (its probe is a normal client).
+        self.fake.stats_concurrent_connections_peak = 4
         # A fresh ops sample, so the audit's INFO probe
         # reads a deterministic 0 rate (window under
         # 100 ms) whatever the clock did before.
@@ -34574,6 +34863,10 @@ class McpTests(unittest.TestCase):
             r"input kbps and "
             r"0\.00 instantaneous replication "
             r"output kbps")
+        self.assertIn(
+            "concurrent connections peak resets "
+            "to the connected-client count at the "
+            "reset, not zeroed: 4", text)
         self.assertIn("the slow log and latency samples "
                       "stand", text)
         self.assertIn("Caution (1)", text)
@@ -39874,6 +40167,7 @@ class McpTests(unittest.TestCase):
             r"total_net_repl_output_bytes|"
             r"instantaneous_input_repl_kbps|"
             r"instantaneous_output_repl_kbps|"
+            r"concurrent_connections_peak|"
             r"total_blocking_keys)"
             r":[\d.]+",
             r"\1:N", text)
@@ -56297,7 +56591,10 @@ class LiveCinderConfigTests(unittest.TestCase):
             # when reported): ints, and
             # instantaneous_input_repl_kbps /
             # instantaneous_output_repl_kbps
-            # (0.177.0, when reported): floats;
+            # (0.177.0, when reported): floats, and
+            # concurrent_connections_peak (0.178.0,
+            # when reported): an int at least the
+            # connected-client count;
             # events
             # both held by now, this INFO's request read
             # included and its reply write not yet.
@@ -56451,6 +56748,18 @@ class LiveCinderConfigTests(unittest.TestCase):
                         info["stats"][field], float)
                     self.assertGreaterEqual(
                         info["stats"][field], 0)
+            if "concurrent_connections_peak" in \
+                    info["stats"]:
+                self.assertIsInstance(
+                    info["stats"]
+                    ["concurrent_connections_peak"], int)
+                # The high-water mark of
+                # connected_clients, so never below
+                # the count this INFO reports.
+                self.assertGreaterEqual(
+                    info["stats"]
+                    ["concurrent_connections_peak"],
+                    info["clients"]["connected_clients"])
             if "tracking_total_keys" in info["stats"] \
                     and "tracking_total_items" in \
                     info["stats"]:

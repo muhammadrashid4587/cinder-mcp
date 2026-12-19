@@ -6693,6 +6693,20 @@ def _audit_config_resetstat(client, op):
     omitted, never an invented zero; the INFO
     probe is a normal client, so it moves
     neither endpoint and nothing is subtracted.
+    The stats concurrent connections peak
+    (concurrent_connections_peak; cinder
+    0.178.0, live-verified), the high-water
+    mark of connected_clients, is not zeroed:
+    the reset resets it to the
+    connected-client count at the reset, and
+    the audit names it as held only when
+    reported cleanly — absent on cinder
+    0.177.0 and older, malformed omitted,
+    never an invented zero. The INFO probe is
+    a normal client whose own connection may
+    have raised the peak, which cannot be
+    separated back out, so it is named
+    exactly as reported.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7005,6 +7019,27 @@ def _audit_config_resetstat(client, op):
                 continue
             if rate == rate and abs(rate) != float("inf"):
                 repl_kbps_rates[field] = max(0.0, rate)
+    # Stats concurrent connections peak from the
+    # same probe (cinder 0.178.0, live-verified):
+    # concurrent_connections_peak, the
+    # high-water mark of connected_clients, last
+    # in stats. The reset does not zero it; it
+    # resets it to the connected-client count at
+    # the reset, so it is named apart from the
+    # zeroed statistics below, only when
+    # reported cleanly — absent (0.177.0 and
+    # older) or malformed gets no invented zero.
+    # The INFO probe is a normal client and may
+    # have raised the peak itself, so it is
+    # named exactly as reported.
+    concurrent_peak = None
+    if "concurrent_connections_peak" in fields:
+        try:
+            concurrent_peak = max(
+                0, int(fields[
+                    "concurrent_connections_peak"]))
+        except ValueError:
+            concurrent_peak = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7291,6 +7326,15 @@ def _audit_config_resetstat(client, op):
             "; INFO stats tracking state stands "
             "(resetstat does not zero it): "
             + ", ".join(tracking_bits))
+    concurrent_peak_part = ""
+    if concurrent_peak is not None:
+        concurrent_peak_part = (
+            "; INFO stats concurrent connections "
+            "peak resets to the connected-client "
+            "count at the reset, not zeroed: %d "
+            "(this audit's own probe connection "
+            "is a normal client and may have "
+            "raised it)" % concurrent_peak)
     histogram = client.command("LATENCY", "HISTOGRAM") or []
     hist_commands = 0
     hist_calls = 0
@@ -7346,7 +7390,8 @@ def _audit_config_resetstat(client, op):
         "excluded; no key changes, and the slow log and "
         "latency samples stand (they have their own "
         "RESETs)" + clients_part
-        + tracking_totals_part)
+        + tracking_totals_part
+        + concurrent_peak_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,
