@@ -6706,7 +6706,18 @@ def _audit_config_resetstat(client, op):
     a normal client whose own connection may
     have raised the peak, which cannot be
     separated back out, so it is named
-    exactly as reported.
+    exactly as reported. The stats completed
+    snapshot saves counter (rdb_saves; cinder
+    0.179.0, live-verified) — a SAVE that wrote
+    dump.rdb or a BGSAVE whose worker landed
+    it, a failed or refused save and a
+    snapshot received over the replication
+    link counting nothing — is zeroed too,
+    named only when reported cleanly — absent
+    on cinder 0.178.0 and older, malformed
+    omitted, never an invented zero; the INFO
+    probe saves nothing, so nothing is
+    subtracted, and last-save state stands.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7040,6 +7051,25 @@ def _audit_config_resetstat(client, op):
                     "concurrent_connections_peak"]))
         except ValueError:
             concurrent_peak = None
+    # Stats completed snapshot saves from the
+    # same probe (cinder 0.179.0, live-verified):
+    # rdb_saves, last in stats after the peak —
+    # a SAVE that wrote dump.rdb or a BGSAVE
+    # whose worker landed it; a failed or
+    # refused save and a snapshot received over
+    # the replication link count nothing. Zeroed
+    # by the reset (last-save state stands),
+    # named only when reported cleanly — absent
+    # (0.178.0 and older) or malformed gets no
+    # invented zero. The INFO probe saves
+    # nothing, so nothing is subtracted.
+    rdb_saves = None
+    if "rdb_saves" in fields:
+        try:
+            rdb_saves = max(
+                0, int(fields["rdb_saves"]))
+        except ValueError:
+            rdb_saves = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7057,7 +7087,8 @@ def _audit_config_resetstat(client, op):
             is not None
             or repl_input_bytes is not None
             or repl_output_bytes is not None
-            or repl_kbps_rates):
+            or repl_kbps_rates
+            or rdb_saves is not None):
         bits = []
         if ops_rate is not None:
             bits.append(
@@ -7155,6 +7186,11 @@ def _audit_config_resetstat(client, op):
                 "output kbps"
                 % repl_kbps_rates[
                     "instantaneous_output_repl_kbps"])
+        if rdb_saves is not None:
+            bits.append(
+                "%d completed snapshot save%s" % (
+                    rdb_saves,
+                    "" if rdb_saves == 1 else "s"))
         stats_part = ", " + (
             ", ".join(bits[:-1])
             + (" and " if len(bits) > 1 else "")
@@ -7366,7 +7402,8 @@ def _audit_config_resetstat(client, op):
             or unexpected_error_replies
             or dump_payload_sanitizations
             or repl_input_bytes
-            or repl_output_bytes):
+            or repl_output_bytes
+            or rdb_saves):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")

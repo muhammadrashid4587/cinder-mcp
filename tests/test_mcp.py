@@ -738,6 +738,20 @@ class FakeCinder(threading.Thread):
         # it to the connected-client count at the
         # reset, not to 0.
         self.stats_concurrent_connections_peak = 0
+        # INFO stats completed snapshot saves
+        # (cinder 0.179.0, live-verified):
+        # rdb_saves, last in wire order after
+        # concurrent_connections_peak — a SAVE
+        # that wrote dump.rdb or a BGSAVE whose
+        # worker landed it, counted where the
+        # save completes (this fake's BGSAVE
+        # lands at once, so it counts at once);
+        # a failed or refused save counts
+        # nothing, and the fake serves no
+        # replication link to receive a snapshot
+        # over. RESETSTAT zeroes it while
+        # last_save stands.
+        self.stats_rdb_saves = 0
         # Connection ids for HELLO, handed out per connection.
         # Handler threads race to take the next id, so the
         # handout (and registration in _clients below, which
@@ -2451,7 +2465,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.178.0")),
+                     ("version", self._bulk("0.179.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4811,6 +4825,10 @@ class FakeCinder(threading.Thread):
                 # not to 0, as live.
                 self.stats_concurrent_connections_peak = \
                     self._connected_clients_count()
+                # Completed snapshot saves zero with
+                # the other counters (cinder
+                # 0.179.0); last_save stands.
+                self.stats_rdb_saves = 0
                 self.stats_ops_samples = []
                 self.stats_eventloop_cycles = 0
                 self.stats_eventloop_duration_sum = 0
@@ -7950,9 +7968,17 @@ class FakeCinder(threading.Thread):
             return ":%d\r\n" % self.last_save
         elif name == "SAVE":
             self.last_save = int(time.time())
+            # A completed save (cinder 0.179.0):
+            # rdb_saves counts it where it lands.
+            self.stats_rdb_saves += 1
             return "+OK\r\n"
         elif name == "BGSAVE":
             self.last_save = int(time.time())
+            # This fake's background save lands at
+            # once, so rdb_saves (0.179.0) counts
+            # it here, where live cinder's worker
+            # counts it on landing.
+            self.stats_rdb_saves += 1
             return "+Background saving started\r\n"
         elif name in ("FLUSHDB", "FLUSHALL"):
             # FLUSHDB / FLUSHALL [ASYNC | SYNC] — cinder has one
@@ -9639,8 +9665,8 @@ class FakeCinder(threading.Thread):
                 # instantaneous_input_repl_kbps /
                 # instantaneous_output_repl_kbps and
                 # 0.178.0's
-                # concurrent_connections_peak
-                # last):
+                # concurrent_connections_peak and
+                # 0.179.0's rdb_saves last):
                 # the
                 # CLIENT TRACKING table's size counted
                 # live off the connection table —
@@ -9663,7 +9689,11 @@ class FakeCinder(threading.Thread):
                 # the connected-client high-water mark
                 # (updated as connections join, reset
                 # by RESETSTAT to the count at the
-                # reset, not zeroed).
+                # reset, not zeroed), and the
+                # completed snapshot saves (SAVE and
+                # this fake's at-once BGSAVE count
+                # where they land; RESETSTAT zeroes
+                # it, last_save standing).
                 # third section after clients, in wire
                 # order. The asking INFO's request
                 # read and its own cycle are counted,
@@ -9701,6 +9731,7 @@ class FakeCinder(threading.Thread):
                     "instantaneous_output_repl_kbps:"
                     "%.2f\r\n"
                     "concurrent_connections_peak:%d\r\n"
+                    "rdb_saves:%d\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -9753,7 +9784,8 @@ class FakeCinder(threading.Thread):
                         self.
                         _instantaneous_output_repl_kbps(),
                         self.
-                        stats_concurrent_connections_peak)),
+                        stats_concurrent_connections_peak,
+                        self.stats_rdb_saves)),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -29146,7 +29178,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.178.0")
+        self.assertEqual(hello["version"], "0.179.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -31818,11 +31850,13 @@ class McpTests(unittest.TestCase):
         # instantaneous_input_repl_kbps /
         # instantaneous_output_repl_kbps as
         # floats, then (0.178.0, live-verified)
-        # concurrent_connections_peak, the rest
-        # as ints in wire order;
+        # concurrent_connections_peak, then
+        # (0.179.0, live-verified) rdb_saves, the
+        # rest as ints in wire order;
         # a value that does not parse stays the
-        # string sent. On cinder 0.177.0 the
-        # peak is absent — not zeroed — as the
+        # string sent. On cinder 0.178.0
+        # rdb_saves is absent — not zeroed — as
+        # the peak is on 0.177.0, as the
         # replication kbps pair is on 0.176.0, as
         # the replication byte pair
         # is on 0.175.0, as
@@ -31850,7 +31884,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.178.0\r\n"
+            "# Server\r\ncinder_version:0.179.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -31879,6 +31913,7 @@ class McpTests(unittest.TestCase):
             "instantaneous_input_repl_kbps:12.34\r\n"
             "instantaneous_output_repl_kbps:56.78\r\n"
             "concurrent_connections_peak:3\r\n"
+            "rdb_saves:4\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -31909,7 +31944,8 @@ class McpTests(unittest.TestCase):
             "total_net_repl_output_bytes": 12,
             "instantaneous_input_repl_kbps": 12.34,
             "instantaneous_output_repl_kbps": 56.78,
-            "concurrent_connections_peak": 3})
+            "concurrent_connections_peak": 3,
+            "rdb_saves": 4})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -31934,7 +31970,20 @@ class McpTests(unittest.TestCase):
              "total_net_repl_output_bytes",
              "instantaneous_input_repl_kbps",
              "instantaneous_output_repl_kbps",
-             "concurrent_connections_peak"])
+             "concurrent_connections_peak",
+             "rdb_saves"])
+        # cinder 0.178.0: the peak present,
+        # rdb_saves absent — not zeroed.
+        stats_178 = _info_result(
+            "# Stats\r\n"
+            "instantaneous_input_repl_kbps:12.34\r\n"
+            "instantaneous_output_repl_kbps:56.78\r\n"
+            "concurrent_connections_peak:3\r\n",
+            section="stats")
+        self.assertEqual(stats_178, {
+            "instantaneous_input_repl_kbps": 12.34,
+            "instantaneous_output_repl_kbps": 56.78,
+            "concurrent_connections_peak": 3})
         # cinder 0.177.0: replication kbps pair
         # present, the peak absent — not zeroed.
         stats_177 = _info_result(
@@ -32259,7 +32308,8 @@ class McpTests(unittest.TestCase):
                 "total_net_repl_output_bytes:many\r\n"
                 "instantaneous_input_repl_kbps:many\r\n"
                 "instantaneous_output_repl_kbps:inf\r\n"
-                "concurrent_connections_peak:many\r\n",
+                "concurrent_connections_peak:many\r\n"
+                "rdb_saves:many\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -32286,7 +32336,8 @@ class McpTests(unittest.TestCase):
              "total_net_repl_output_bytes": "many",
              "instantaneous_input_repl_kbps": "many",
              "instantaneous_output_repl_kbps": "inf",
-             "concurrent_connections_peak": "many"})
+             "concurrent_connections_peak": "many",
+             "rdb_saves": "many"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -32810,15 +32861,45 @@ class McpTests(unittest.TestCase):
         self.assertIn("40 read events", text)
         text = audit("# Stats\r\n")
         self.assertNotIn("concurrent", text)
+        # Completed snapshot saves (cinder
+        # 0.179.0) named last in wire order as
+        # zeroed, no probe subtraction (the INFO
+        # probe saves nothing); absent (0.178.0
+        # and older) or malformed omitted, never
+        # zeroed, and a lone clean count still
+        # names it.
+        text = audit(
+            "# Stats\r\n"
+            "concurrent_connections_peak:3\r\n"
+            "rdb_saves:4\r\n")
+        self.assertIn(
+            "4 completed snapshot saves", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_saves:1\r\n")
+        self.assertIn(
+            "1 completed snapshot save", text)
+        self.assertNotIn(
+            "1 completed snapshot saves", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_saves:many\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("snapshot", text)
+        self.assertIn("40 read events", text)
+        text = audit("# Stats\r\n")
+        self.assertNotIn("snapshot", text)
 
     def test_info_stats_fake_resource_and_reset(self):
-        # Against the fake (cinder 0.178.0 surface): after
+        # Against the fake (cinder 0.179.0 surface): after
         # a reset, INFO stats reads ops 0, kbps
         # 0.00/0.00, sync 0/0/0,
         # error replies 0, unexpected error
         # replies 0, dump payload sanitizations
         # 0, replication input/output bytes 0/0,
-        # replication kbps 0.00/0.00, and a small
+        # replication kbps 0.00/0.00, rdb_saves 0
+        # (the seeded 7 zeroed, last_save
+        # standing), and a small
         # concurrent connections peak — the seeded
         # 9 reset to the connected-client count at
         # the reset, not zeroed and not left
@@ -32881,6 +32962,8 @@ class McpTests(unittest.TestCase):
         self.fake.stats_net_repl_input_bytes = 148
         self.fake.stats_net_repl_output_bytes = 12
         self.fake.stats_concurrent_connections_peak = 9
+        self.fake.stats_rdb_saves = 7
+        self.fake.last_save = 1796405412
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
             999999999
@@ -32927,7 +33010,8 @@ class McpTests(unittest.TestCase):
              "total_net_repl_input_bytes": 0,
              "total_net_repl_output_bytes": 0,
              "instantaneous_input_repl_kbps": 0.0,
-             "instantaneous_output_repl_kbps": 0.0})
+             "instantaneous_output_repl_kbps": 0.0,
+             "rdb_saves": 0})
         self.fake.stats_sync_full = 3
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
@@ -32994,7 +33078,8 @@ class McpTests(unittest.TestCase):
              "total_net_repl_input_bytes": 148,
              "total_net_repl_output_bytes": 12,
              "instantaneous_input_repl_kbps": 0.0,
-             "instantaneous_output_repl_kbps": 0.0})
+             "instantaneous_output_repl_kbps": 0.0,
+             "rdb_saves": 0})
         both = tool("kv_info", {
             "sections": ["keyspace", "stats", "clients"]}, 6)
         self.assertEqual(
@@ -33041,6 +33126,7 @@ class McpTests(unittest.TestCase):
             "instantaneous_output_repl_kbps:", raw)
         self.assertIn(
             "concurrent_connections_peak:", raw)
+        self.assertIn("rdb_saves:0", raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -33115,12 +33201,14 @@ class McpTests(unittest.TestCase):
         # The same seeded sample's replication
         # counters 25600/51200 behind read as
         # about 50/100 replication kbps, ahead of
-        # the peak, last in wire order.
+        # the peak and rdb_saves, last in wire
+        # order.
         self.assertEqual(
-            list(stats)[-3:],
+            list(stats)[-4:],
             ["instantaneous_input_repl_kbps",
              "instantaneous_output_repl_kbps",
-             "concurrent_connections_peak"])
+             "concurrent_connections_peak",
+             "rdb_saves"])
         self.assertGreater(
             stats["instantaneous_input_repl_kbps"],
             35)
@@ -33147,7 +33235,7 @@ class McpTests(unittest.TestCase):
             - 2500)]
         stats = tool("kv_info", {"section": "stats"}, 16)
         self.assertEqual(
-            list(stats)[-10:],
+            list(stats)[-11:],
             ["tracking_total_keys",
              "tracking_total_items",
              "tracking_total_prefixes",
@@ -33157,7 +33245,8 @@ class McpTests(unittest.TestCase):
              "total_net_repl_output_bytes",
              "instantaneous_input_repl_kbps",
              "instantaneous_output_repl_kbps",
-             "concurrent_connections_peak"])
+             "concurrent_connections_peak",
+             "rdb_saves"])
         self.assertGreater(
             stats["instantaneous_eventloop_cycles_"
                   "per_sec"], 80)
@@ -33202,6 +33291,10 @@ class McpTests(unittest.TestCase):
         self.assertLess(
             after_reset["concurrent_connections_peak"],
             9)
+        # The reset zeroed rdb_saves again and
+        # last_save stood through both resets.
+        self.assertEqual(after_reset["rdb_saves"], 0)
+        self.assertEqual(self.fake.last_save, 1796405412)
         self.assertEqual(
             after_reset["instantaneous_eventloop_"
                         "cycles_per_sec"], 0)
@@ -33211,8 +33304,9 @@ class McpTests(unittest.TestCase):
 
     def test_info_stats_concurrent_peak_fake(self):
         # Against the fake (cinder 0.178.0 surface):
-        # concurrent_connections_peak, last in
-        # stats, the high-water mark of
+        # concurrent_connections_peak, ahead of
+        # rdb_saves (0.179.0) last in stats, the
+        # high-water mark of
         # connected_clients, updated as each
         # connection joins — a client that
         # connects and disconnects between INFO
@@ -33282,7 +33376,8 @@ class McpTests(unittest.TestCase):
         def peak(raw):
             fields, order = raw.info("stats")
             self.assertEqual(
-                order[-1], "concurrent_connections_peak")
+                order[-2], "concurrent_connections_peak")
+            self.assertEqual(order[-1], "rdb_saves")
             return int(
                 fields["concurrent_connections_peak"])
         a = Raw(self.fake.port)
@@ -33322,6 +33417,103 @@ class McpTests(unittest.TestCase):
             self.assertEqual(
                 a.cmd("CONFIG", "RESETSTAT"), "OK")
             self.assertEqual(peak(a), 1)
+        finally:
+            a.close()
+
+    def test_info_stats_rdb_saves_fake(self):
+        # Against the fake (cinder 0.179.0
+        # surface): rdb_saves, last in stats
+        # after concurrent_connections_peak, the
+        # completed snapshot saves — a SAVE that
+        # wrote dump.rdb or a BGSAVE whose worker
+        # landed it (this fake's BGSAVE lands at
+        # once), counted where the save
+        # completes; RESETSTAT zeroes it while
+        # LASTSAVE stands. Walked exactly over a
+        # raw socket, as live-verified against
+        # archived cinder 0.179.0 (0 fresh, 1
+        # after a BGSAVE, 3 after two SAVEs, 4
+        # after a second BGSAVE, zeroed by
+        # RESETSTAT with LASTSAVE standing, 1
+        # again after a post-reset SAVE; absent
+        # on 0.178.0. A failed or refused save
+        # and a snapshot received over the
+        # replication link count nothing live —
+        # the fake has neither failure nor a
+        # replication link, so that half is
+        # live-only).
+        class Raw:
+            def __init__(self, port):
+                self.sock = socket.create_connection(
+                    ("127.0.0.1", port), timeout=5)
+                self.file = self.sock.makefile("rb")
+            def cmd(self, *args):
+                out = b"*%d\r\n" % len(args)
+                for arg in args:
+                    arg = arg.encode()
+                    out += b"$%d\r\n%s\r\n" % (
+                        len(arg), arg)
+                self.sock.sendall(out)
+                return self._read()
+            def _read(self):
+                line = self.file.readline().rstrip(
+                    b"\r\n")
+                kind, rest = line[:1], line[1:]
+                if kind == b"+":
+                    return rest.decode()
+                if kind == b":":
+                    return int(rest)
+                if kind == b"$":
+                    data = self.file.read(
+                        int(rest) + 2)
+                    return data[:-2].decode()
+                raise AssertionError(line)
+            def saves(self):
+                fields = {}
+                order = []
+                for line in self.cmd(
+                        "INFO", "stats").splitlines():
+                    if ":" in line and not \
+                            line.startswith("#"):
+                        key, value = line.split(":", 1)
+                        fields[key] = value
+                        order.append(key)
+                if order[-2:] != [
+                        "concurrent_connections_peak",
+                        "rdb_saves"]:
+                    raise AssertionError(order)
+                return int(fields["rdb_saves"])
+            def close(self):
+                self.file.close()
+                self.sock.close()
+        a = Raw(self.fake.port)
+        try:
+            self.assertEqual(a.cmd("PING"), "PONG")
+            self.assertEqual(
+                a.cmd("CONFIG", "RESETSTAT"), "OK")
+            self.assertEqual(a.saves(), 0)
+            self.assertEqual(
+                a.cmd("BGSAVE"),
+                "Background saving started")
+            self.assertEqual(a.saves(), 1)
+            self.assertEqual(a.cmd("SAVE"), "OK")
+            self.assertEqual(a.cmd("SAVE"), "OK")
+            self.assertEqual(a.saves(), 3)
+            self.assertEqual(
+                a.cmd("BGSAVE"),
+                "Background saving started")
+            self.assertEqual(a.saves(), 4)
+            lastsave = a.cmd("LASTSAVE")
+            self.assertGreater(lastsave, 0)
+            self.assertEqual(
+                a.cmd("CONFIG", "RESETSTAT"), "OK")
+            self.assertEqual(a.saves(), 0)
+            # Last-save state stands through the
+            # reset.
+            self.assertEqual(
+                a.cmd("LASTSAVE"), lastsave)
+            self.assertEqual(a.cmd("SAVE"), "OK")
+            self.assertEqual(a.saves(), 1)
         finally:
             a.close()
 
@@ -34210,7 +34402,8 @@ class McpTests(unittest.TestCase):
         # 0.174.0, dump payload sanitizations
         # 0.175.0, replication network bytes
         # 0.176.0, replication kbps 0.177.0,
-        # concurrent connections peak 0.178.0):
+        # concurrent connections peak 0.178.0,
+        # rdb saves 0.179.0):
         # window
         # under 100 ms so rates are 0, no sync served,
         # no error answered, this INFO's own request
@@ -34234,7 +34427,9 @@ class McpTests(unittest.TestCase):
         # so the replication byte pair is 0/0 and
         # the replication kbps pair 0.00/0.00, and
         # this INFO's own connection is the only
-        # client there has been, so the peak is 1.
+        # client there has been, so the peak is 1,
+        # and no save has completed, so rdb_saves
+        # is 0.
         self.assertEqual(info["stats"], {
             "instantaneous_ops_per_sec": 0,
             "instantaneous_input_kbps": 0.0,
@@ -34260,7 +34455,8 @@ class McpTests(unittest.TestCase):
             "total_net_repl_output_bytes": 0,
             "instantaneous_input_repl_kbps": 0.0,
             "instantaneous_output_repl_kbps": 0.0,
-            "concurrent_connections_peak": 1})
+            "concurrent_connections_peak": 1,
+            "rdb_saves": 0})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -34557,6 +34753,8 @@ class McpTests(unittest.TestCase):
         self.fake.stats_net_repl_input_bytes = 148
         self.fake.stats_net_repl_output_bytes = 12
         self.fake.stats_concurrent_connections_peak = 9
+        self.fake.stats_rdb_saves = 7
+        self.fake.last_save = 1796405412
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
             999999999
@@ -34631,6 +34829,10 @@ class McpTests(unittest.TestCase):
         self.assertLess(
             self.fake.stats_concurrent_connections_peak,
             9)
+        # Completed snapshot saves (0.179.0)
+        # zeroed with the rest; last_save stands.
+        self.assertEqual(self.fake.stats_rdb_saves, 0)
+        self.assertEqual(self.fake.last_save, 1796405412)
         self.assertEqual(self.fake.stats_eventloop_cycles, 0)
         self.assertGreaterEqual(
             self.fake.stats_eventloop_duration_sum, 0)
@@ -34785,6 +34987,10 @@ class McpTests(unittest.TestCase):
         # the reset, not zeroed, exactly as
         # reported (its probe is a normal client).
         self.fake.stats_concurrent_connections_peak = 4
+        # Completed snapshot saves held, seeded
+        # likewise: the audit names them as
+        # zeroed, last in wire order.
+        self.fake.stats_rdb_saves = 5
         # A fresh ops sample, so the audit's INFO probe
         # reads a deterministic 0 rate (window under
         # 100 ms) whatever the clock did before.
@@ -34860,9 +35066,10 @@ class McpTests(unittest.TestCase):
             r"148 replication input bytes, "
             r"12 replication output bytes, "
             r"0\.00 instantaneous replication "
-            r"input kbps and "
+            r"input kbps, "
             r"0\.00 instantaneous replication "
-            r"output kbps")
+            r"output kbps and "
+            r"5 completed snapshot saves")
         self.assertIn(
             "concurrent connections peak resets "
             "to the connected-client count at the "
@@ -40168,6 +40375,7 @@ class McpTests(unittest.TestCase):
             r"instantaneous_input_repl_kbps|"
             r"instantaneous_output_repl_kbps|"
             r"concurrent_connections_peak|"
+            r"rdb_saves|"
             r"total_blocking_keys)"
             r":[\d.]+",
             r"\1:N", text)
@@ -56594,7 +56802,9 @@ class LiveCinderConfigTests(unittest.TestCase):
             # (0.177.0, when reported): floats, and
             # concurrent_connections_peak (0.178.0,
             # when reported): an int at least the
-            # connected-client count;
+            # connected-client count, and rdb_saves
+            # (0.179.0, when reported): an int at
+            # least 0;
             # events
             # both held by now, this INFO's request read
             # included and its reply write not yet.
@@ -56760,6 +56970,11 @@ class LiveCinderConfigTests(unittest.TestCase):
                     info["stats"]
                     ["concurrent_connections_peak"],
                     info["clients"]["connected_clients"])
+            if "rdb_saves" in info["stats"]:
+                self.assertIsInstance(
+                    info["stats"]["rdb_saves"], int)
+                self.assertGreaterEqual(
+                    info["stats"]["rdb_saves"], 0)
             if "tracking_total_keys" in info["stats"] \
                     and "tracking_total_items" in \
                     info["stats"]:
