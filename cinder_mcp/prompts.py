@@ -6571,6 +6571,13 @@ def _audit_config_resetstat(client, op):
     0.162.0 and older, malformed omitted, never an
     invented zero; the INFO probe serves no sync,
     so nothing is subtracted.
+    The stats error-reply counter
+    (total_error_replies; cinder 0.164.0,
+    live-verified) is zeroed too, named only when
+    reported cleanly — absent on cinder 0.163.0
+    and older, malformed omitted, never an
+    invented zero; the succeeding INFO probe is
+    not an error, so nothing is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -6658,10 +6665,25 @@ def _audit_config_resetstat(client, op):
                     0, int(fields[field]))
             except ValueError:
                 pass
+    # Stats error-reply counter held before the
+    # audit, from the same probe (cinder 0.164.0,
+    # live-verified): total_error_replies, zeroed
+    # by the reset. Named only when reported
+    # cleanly — absent (0.163.0 and older) or
+    # malformed gets no invented zero. The INFO
+    # probe succeeds, so no subtraction.
+    error_replies = None
+    if "total_error_replies" in fields:
+        try:
+            error_replies = max(
+                0, int(fields["total_error_replies"]))
+        except ValueError:
+            error_replies = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
-            or sync_counts):
+            or sync_counts
+            or error_replies is not None):
         bits = []
         if "sync_full" in sync_counts:
             bits.append("%d full sync%s" % (
@@ -6678,6 +6700,10 @@ def _audit_config_resetstat(client, op):
                 sync_counts["sync_partial_err"],
                 "" if sync_counts["sync_partial_err"] == 1
                 else "s"))
+        if error_replies is not None:
+            bits.append("%d error repl%s" % (
+                error_replies,
+                "y" if error_replies == 1 else "ies"))
         if stats_reads is not None:
             bits.append("%d read event%s" % (
                 stats_reads,
@@ -6839,7 +6865,8 @@ def _audit_config_resetstat(client, op):
             or hits or misses or expired or evicted
             or connections or net_input or net_output
             or stats_reads or stats_writes
-            or any(sync_counts.values())):
+            or any(sync_counts.values())
+            or error_replies):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
