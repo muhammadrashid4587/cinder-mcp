@@ -626,6 +626,30 @@ class FakeCinder(threading.Thread):
         # RESETSTAT zeroes it and the reset call's
         # own execution then restarts it, as live.
         self.stats_eventloop_duration_cmd_sum = 0
+        # INFO stats instantaneous eventloop cycle
+        # rate (cinder 0.170.0, live-verified):
+        # instantaneous_eventloop_cycles_per_sec,
+        # last in wire order after
+        # eventloop_duration_cmd_sum — the recent
+        # turn rate sampled from eventloop_cycles
+        # the same way the ops/net rates are sampled
+        # from their counters (16-entry ring, at
+        # most one sample every 100 ms, growth since
+        # the oldest sample inside the last 1.6 s
+        # over its age, current counter as the
+        # endpoint, so the asking INFO's own cycle
+        # is in it), but fed where the loop turns
+        # rather than where commands are counted:
+        # this fake samples beside each cycle it
+        # counts (the accept turn in run, the
+        # command turn in _handle), so it takes no
+        # idle timeout turns where live cinder reads
+        # about ten a second idle, and a pipeline
+        # counts per command where live counts the
+        # batch once. 0 until the window spans
+        # 100 ms. RESETSTAT clears the ring with
+        # the counter, as live.
+        self.stats_cycles_samples = []
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -667,6 +691,7 @@ class FakeCinder(threading.Thread):
             # The accept turn (eventloop_cycles,
             # cinder 0.167.0).
             self.stats_eventloop_cycles += 1
+            self._cycles_sample()
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def stop(self):
@@ -1077,6 +1102,36 @@ class FakeCinder(threading.Thread):
     def _instantaneous_output_kbps(self):
         return self._instantaneous_rate(
             3, self.stats_net_output_bytes) / 1024
+
+    def _cycles_sample(self):
+        # One (ms, cycles) sample for
+        # instantaneous_eventloop_cycles_per_sec
+        # (cinder 0.170.0), fed where cycles are
+        # counted, at most once every 100 ms, 16
+        # kept, as in cinder.
+        now = int(time.monotonic() * 1000)
+        if (self.stats_cycles_samples
+                and now - self.stats_cycles_samples[-1][0]
+                < 100):
+            return
+        self.stats_cycles_samples.append((
+            now, self.stats_eventloop_cycles))
+        del self.stats_cycles_samples[:-16]
+
+    def _instantaneous_eventloop_cycles_per_sec(self):
+        now = int(time.monotonic() * 1000)
+        for sample in self.stats_cycles_samples:
+            age = now - sample[0]
+            if age > 1600:
+                continue
+            if age < 100:
+                return 0
+            delta = (self.stats_eventloop_cycles
+                     - sample[1])
+            if delta <= 0:
+                return 0
+            return delta * 1000 // age
+        return 0
 
     def _dispatch_tracked(self, cmd):
         """Dispatch one command and record what it changed, so
@@ -1523,6 +1578,7 @@ class FakeCinder(threading.Thread):
                 # per command here, per ready batch
                 # live).
                 self.stats_eventloop_cycles += 1
+                self._cycles_sample()
                 # Its processing clock for
                 # eventloop_duration_sum (cinder
                 # 0.168.0) starts as the read
@@ -2128,7 +2184,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.169.0")),
+                     ("version", self._bulk("0.170.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4477,6 +4533,10 @@ class FakeCinder(threading.Thread):
                 # time, restarting the sum (cinder
                 # 0.169.0), as live.
                 self.stats_eventloop_duration_cmd_sum = 0
+                # The cycle rate's ring clears with
+                # the counter it samples (cinder
+                # 0.170.0), as live.
+                self.stats_cycles_samples = []
                 # Restart the in-progress cycle's
                 # clock at the reset (cinder
                 # 0.168.0), so only its post-reset
@@ -9265,8 +9325,11 @@ class FakeCinder(threading.Thread):
                 # the 0.162.0 read/write event
                 # counters, 0.167.0's
                 # eventloop_cycles, 0.168.0's
-                # eventloop_duration_sum and 0.169.0's
-                # eventloop_duration_cmd_sum last):
+                # eventloop_duration_sum, 0.169.0's
+                # eventloop_duration_cmd_sum and
+                # 0.170.0's
+                # instantaneous_eventloop_cycles_per_sec
+                # last):
                 # third section after clients, in wire
                 # order. The asking INFO's request
                 # read and its own cycle are counted,
@@ -9288,6 +9351,8 @@ class FakeCinder(threading.Thread):
                     "eventloop_cycles:%d\r\n"
                     "eventloop_duration_sum:%d\r\n"
                     "eventloop_duration_cmd_sum:%d\r\n"
+                    "instantaneous_eventloop_cycles_"
+                    "per_sec:%d\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -9300,7 +9365,9 @@ class FakeCinder(threading.Thread):
                         self.stats_writes_processed,
                         self.stats_eventloop_cycles,
                         self.stats_eventloop_duration_sum,
-                        self.stats_eventloop_duration_cmd_sum)),
+                        self.stats_eventloop_duration_cmd_sum,
+                        self.
+                        _instantaneous_eventloop_cycles_per_sec())),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -28693,7 +28760,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.169.0")
+        self.assertEqual(hello["version"], "0.170.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -31346,11 +31413,16 @@ class McpTests(unittest.TestCase):
         # eventloop_cycles, then (0.168.0,
         # live-verified) eventloop_duration_sum, then
         # (0.169.0, live-verified)
-        # eventloop_duration_cmd_sum, as ints in
-        # wire order; a value that does not parse
-        # stays the string sent. On cinder 0.168.0
-        # eventloop_duration_cmd_sum is absent — not
-        # zeroed — as eventloop_duration_sum is on
+        # eventloop_duration_cmd_sum, then (0.170.0,
+        # live-verified)
+        # instantaneous_eventloop_cycles_per_sec, as
+        # ints in wire order; a value that does not
+        # parse stays the string sent. On cinder
+        # 0.169.0
+        # instantaneous_eventloop_cycles_per_sec is
+        # absent — not zeroed — as
+        # eventloop_duration_cmd_sum is on 0.168.0,
+        # as eventloop_duration_sum is on
         # 0.167.0, as eventloop_cycles is on
         # 0.166.0, as on 0.165.0 the kbps
         # pair is, as
@@ -31363,7 +31435,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.169.0\r\n"
+            "# Server\r\ncinder_version:0.170.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -31378,6 +31450,8 @@ class McpTests(unittest.TestCase):
             "eventloop_cycles:123\r\n"
             "eventloop_duration_sum:456789\r\n"
             "eventloop_duration_cmd_sum:234567\r\n"
+            "instantaneous_eventloop_cycles_per_sec:"
+            "11\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -31394,7 +31468,9 @@ class McpTests(unittest.TestCase):
             "total_writes_processed": 40,
             "eventloop_cycles": 123,
             "eventloop_duration_sum": 456789,
-            "eventloop_duration_cmd_sum": 234567})
+            "eventloop_duration_cmd_sum": 234567,
+            "instantaneous_eventloop_cycles_per_sec":
+                11})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -31407,7 +31483,39 @@ class McpTests(unittest.TestCase):
              "total_writes_processed",
              "eventloop_cycles",
              "eventloop_duration_sum",
-             "eventloop_duration_cmd_sum"])
+             "eventloop_duration_cmd_sum",
+             "instantaneous_eventloop_cycles_per_sec"])
+        # cinder 0.169.0: eventloop_duration_cmd_sum
+        # present,
+        # instantaneous_eventloop_cycles_per_sec
+        # absent — not zeroed.
+        self.assertEqual(
+            _info_result(
+                "# Stats\r\n"
+                "instantaneous_ops_per_sec:1138\r\n"
+                "instantaneous_input_kbps:85.73\r\n"
+                "instantaneous_output_kbps:426.45\r\n"
+                "sync_full:3\r\n"
+                "sync_partial_ok:1\r\n"
+                "sync_partial_err:1\r\n"
+                "total_error_replies:7\r\n"
+                "total_reads_processed:41\r\n"
+                "total_writes_processed:40\r\n"
+                "eventloop_cycles:123\r\n"
+                "eventloop_duration_sum:456789\r\n"
+                "eventloop_duration_cmd_sum:234567\r\n",
+                section="stats"),
+            {"instantaneous_ops_per_sec": 1138,
+             "instantaneous_input_kbps": 85.73,
+             "instantaneous_output_kbps": 426.45,
+             "sync_full": 3, "sync_partial_ok": 1,
+             "sync_partial_err": 1,
+             "total_error_replies": 7,
+             "total_reads_processed": 41,
+             "total_writes_processed": 40,
+             "eventloop_cycles": 123,
+             "eventloop_duration_sum": 456789,
+             "eventloop_duration_cmd_sum": 234567})
         # cinder 0.168.0: eventloop_duration_sum
         # present, eventloop_duration_cmd_sum absent
         # — not zeroed.
@@ -31558,7 +31666,9 @@ class McpTests(unittest.TestCase):
                 "total_writes_processed:3\r\n"
                 "eventloop_cycles:many\r\n"
                 "eventloop_duration_sum:many\r\n"
-                "eventloop_duration_cmd_sum:many\r\n",
+                "eventloop_duration_cmd_sum:many\r\n"
+                "instantaneous_eventloop_cycles_per_sec:"
+                "many\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -31571,7 +31681,9 @@ class McpTests(unittest.TestCase):
              "total_writes_processed": 3,
              "eventloop_cycles": "many",
              "eventloop_duration_sum": "many",
-             "eventloop_duration_cmd_sum": "many"})
+             "eventloop_duration_cmd_sum": "many",
+             "instantaneous_eventloop_cycles_per_sec":
+                 "many"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -31823,9 +31935,46 @@ class McpTests(unittest.TestCase):
             "total_reads_processed:41\r\n")
         self.assertNotIn("eventloop", text)
         self.assertIn("40 read events", text)
+        # Instantaneous eventloop cycle rate (cinder
+        # 0.170.0) named last in wire order, its
+        # sample ring cleared by the reset, exactly
+        # as reported (the probe's own cycles are in
+        # the rate's endpoint, no subtraction);
+        # absent or malformed omitted, never zeroed,
+        # and a lone clean rate still names it.
+        text = audit(
+            "# Stats\r\n"
+            "total_reads_processed:41\r\n"
+            "total_writes_processed:40\r\n"
+            "eventloop_cycles:123\r\n"
+            "eventloop_duration_sum:456789\r\n"
+            "eventloop_duration_cmd_sum:234567\r\n"
+            "instantaneous_eventloop_cycles_per_sec:"
+            "11\r\n")
+        self.assertIn(
+            "40 read events, 40 write events, "
+            "121 eventloop cycles, "
+            "456789 usec of eventloop processing, "
+            "234567 usec of eventloop command "
+            "processing and 11 instantaneous "
+            "eventloop cycles per sec", text)
+        text = audit(
+            "# Stats\r\n"
+            "instantaneous_eventloop_cycles_per_sec:"
+            "0\r\n")
+        self.assertIn(
+            "0 instantaneous eventloop cycles per sec",
+            text)
+        text = audit(
+            "# Stats\r\n"
+            "instantaneous_eventloop_cycles_per_sec:"
+            "many\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("eventloop", text)
+        self.assertIn("40 read events", text)
 
     def test_info_stats_fake_resource_and_reset(self):
-        # Against the fake (cinder 0.169.0 surface): after
+        # Against the fake (cinder 0.170.0 surface): after
         # a reset, INFO stats reads ops 0, kbps
         # 0.00/0.00, sync 0/0/0,
         # error replies 0, events 1/1,
@@ -31833,7 +31982,10 @@ class McpTests(unittest.TestCase):
         # eventloop_duration_sum of only the reset
         # cycle's post-reset remainder and an
         # eventloop_duration_cmd_sum of only the
-        # reset call's own execution (both seeded
+        # reset call's own execution and an
+        # instantaneous_eventloop_cycles_per_sec of
+        # 0, its ring cleared with the counter
+        # (both sums seeded
         # large before the reset, so small readings
         # prove the zeroing; the asking INFO's own
         # cycle and execution are not in them) — its
@@ -31889,7 +32041,9 @@ class McpTests(unittest.TestCase):
              "total_error_replies": 0,
              "total_reads_processed": 1,
              "total_writes_processed": 1,
-             "eventloop_cycles": 2})
+             "eventloop_cycles": 2,
+             "instantaneous_eventloop_cycles_per_sec":
+                 0})
         self.fake.stats_sync_full = 3
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
@@ -31906,6 +32060,7 @@ class McpTests(unittest.TestCase):
         # sample window so the rate reads a
         # deterministic 0 (window under 100 ms).
         self.fake.stats_ops_samples = []
+        self.fake.stats_cycles_samples = []
         stats = tool("kv_info", {"section": "STATS"}, 5)
         # Completed SET/GET/INFO cycles since the
         # reset added their processing time, and
@@ -31928,7 +32083,9 @@ class McpTests(unittest.TestCase):
              "total_error_replies": 5,
              "total_reads_processed": 4,
              "total_writes_processed": 4,
-             "eventloop_cycles": 8})
+             "eventloop_cycles": 8,
+             "instantaneous_eventloop_cycles_per_sec":
+                 0})
         both = tool("kv_info", {
             "sections": ["keyspace", "stats", "clients"]}, 6)
         self.assertEqual(
@@ -31951,6 +32108,9 @@ class McpTests(unittest.TestCase):
         self.assertIn("eventloop_duration_sum:", raw)
         self.assertIn(
             "eventloop_duration_cmd_sum:", raw)
+        self.assertIn(
+            "instantaneous_eventloop_cycles_per_sec:",
+            raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -31998,9 +32158,30 @@ class McpTests(unittest.TestCase):
             stats["instantaneous_output_kbps"], 150)
         self.assertLess(
             stats["instantaneous_output_kbps"], 250)
+        # A seeded cycles sample 500 ms back, 50
+        # cycles behind, reports a live rate near
+        # 100/s (the asking INFO's fresh connection
+        # adds its accept + request cycles to the
+        # endpoint); the reset below clears the ring
+        # with the ops window.
+        self.fake.stats_cycles_samples = [(
+            int(time.monotonic() * 1000) - 500,
+            self.fake.stats_eventloop_cycles - 50)]
+        stats = tool("kv_info", {"section": "stats"}, 16)
+        self.assertEqual(
+            list(stats)[-1],
+            "instantaneous_eventloop_cycles_per_sec")
+        self.assertGreater(
+            stats["instantaneous_eventloop_cycles_"
+                  "per_sec"], 80)
+        self.assertLess(
+            stats["instantaneous_eventloop_cycles_"
+                  "per_sec"], 130)
         self.assertEqual(
             tool("kv_config_resetstat", {}, 12), "OK")
         self.assertEqual(self.fake.stats_ops_samples, [])
+        self.assertEqual(
+            self.fake.stats_cycles_samples, [])
         self.assertEqual(
             tool("kv_info", {"section": "stats"}, 13)
             ["instantaneous_ops_per_sec"], 0)
@@ -32010,6 +32191,9 @@ class McpTests(unittest.TestCase):
             after_reset["instantaneous_input_kbps"], 0.0)
         self.assertEqual(
             after_reset["instantaneous_output_kbps"], 0.0)
+        self.assertEqual(
+            after_reset["instantaneous_eventloop_"
+                        "cycles_per_sec"], 0)
 
     def test_info_clients_fake_audit_and_reset(self):
         # Against the fake (cinder 0.153.0 surface): the
@@ -32698,7 +32882,8 @@ class McpTests(unittest.TestCase):
         # 0.163.0, error replies 0.164.0, events
         # 0.162.0, eventloop cycles 0.167.0,
         # eventloop duration 0.168.0, eventloop
-        # command duration 0.169.0): window
+        # command duration 0.169.0, instantaneous
+        # eventloop cycle rate 0.170.0): window
         # under 100 ms so rates are 0, no sync served,
         # no error answered, this INFO's own request
         # read is counted, its reply write is not yet,
@@ -32708,7 +32893,9 @@ class McpTests(unittest.TestCase):
         # the duration sum is 0 (live: the accept and
         # idle turns already closed into it), and
         # the asking INFO's execution has not landed
-        # yet, so the command sum is 0 as live.
+        # yet, so the command sum is 0 as live, and
+        # the cycle-rate window is under 100 ms, so
+        # that rate is 0 too.
         self.assertEqual(info["stats"], {
             "instantaneous_ops_per_sec": 0,
             "instantaneous_input_kbps": 0.0,
@@ -32720,7 +32907,9 @@ class McpTests(unittest.TestCase):
             "total_writes_processed": 0,
             "eventloop_cycles": 2,
             "eventloop_duration_sum": 0,
-            "eventloop_duration_cmd_sum": 0})
+            "eventloop_duration_cmd_sum": 0,
+            "instantaneous_eventloop_cycles_per_sec":
+                0})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -33016,6 +33205,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_eventloop_duration_cmd_sum = \
             999999999
         self.fake.stats_ops_samples = [(0, 0, 0, 0)]
+        self.fake.stats_cycles_samples = [(0, 0)]
         self.assertGreater(self.fake.stats_keyspace_hits, 0)
         self.assertGreater(self.fake.stats_keyspace_misses, 0)
         self.fake.latency_samples = [(1700000000, 5)]
@@ -33054,8 +33244,11 @@ class McpTests(unittest.TestCase):
         # remainder and the reset call's own
         # execution stand, far under the seeded
         # sums); the rates sample window
-        # (0.165.0/0.166.0) cleared.
+        # (0.165.0/0.166.0) and the cycle rate's
+        # ring (0.170.0) cleared.
         self.assertEqual(self.fake.stats_ops_samples, [])
+        self.assertEqual(
+            self.fake.stats_cycles_samples, [])
         self.assertEqual(self.fake.stats_sync_full, 0)
         self.assertEqual(self.fake.stats_sync_partial_ok, 0)
         self.assertEqual(self.fake.stats_sync_partial_err, 0)
@@ -33179,6 +33372,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_eventloop_cycles = 0
         self.fake.stats_eventloop_duration_sum = 0
         self.fake.stats_eventloop_duration_cmd_sum = 0
+        self.fake.stats_cycles_samples = []
         self._call("tools/call", 2, {
             "name": "kv_set",
             "arguments": {"key": "k", "value": "v"}})
@@ -33206,6 +33400,11 @@ class McpTests(unittest.TestCase):
             self.fake.stats_commands_processed,
             self.fake.stats_net_input_bytes,
             self.fake.stats_net_output_bytes)]
+        # Likewise a fresh cycles sample, so the
+        # probe reads a deterministic 0 cycle rate.
+        self.fake.stats_cycles_samples = [(
+            int(time.monotonic() * 1000),
+            self.fake.stats_eventloop_cycles)]
         self.fake.commands.clear()
         text = self._call("prompts/get", 3, {
             "name": "write-safety",
@@ -33248,12 +33447,15 @@ class McpTests(unittest.TestCase):
         # The SET's completed cycle added its
         # processing time and its dispatched
         # execution its command time
-        # (nondeterministic usec).
+        # (nondeterministic usec), and the fresh
+        # cycles sample keeps the named rate at 0.
         self.assertRegex(
             text,
             r"2 eventloop cycles, \d+ usec of "
-            r"eventloop processing and \d+ usec of "
-            r"eventloop command processing")
+            r"eventloop processing, \d+ usec of "
+            r"eventloop command processing and "
+            r"0 instantaneous eventloop cycles "
+            r"per sec")
         self.assertIn("the slow log and latency samples "
                       "stand", text)
         self.assertIn("Caution (1)", text)
@@ -38485,6 +38687,7 @@ class McpTests(unittest.TestCase):
             r"eventloop_cycles|"
             r"eventloop_duration_sum|"
             r"eventloop_duration_cmd_sum|"
+            r"instantaneous_eventloop_cycles_per_sec|"
             r"total_blocking_keys)"
             r":[\d.]+",
             r"\1:N", text)
@@ -54890,7 +55093,9 @@ class LiveCinderConfigTests(unittest.TestCase):
             # eventloop_duration_sum (0.168.0, when
             # reported) and
             # eventloop_duration_cmd_sum (0.169.0,
-            # when reported): ints; events
+            # when reported) and
+            # instantaneous_eventloop_cycles_per_sec
+            # (0.170.0, when reported): ints; events
             # both held by now, this INFO's request read
             # included and its reply write not yet.
             for field in ("sync_full",
@@ -54957,6 +55162,19 @@ class LiveCinderConfigTests(unittest.TestCase):
                 self.assertGreaterEqual(
                     info["stats"]
                     ["eventloop_duration_cmd_sum"], 0)
+            if "instantaneous_eventloop_cycles_" \
+                    "per_sec" in info["stats"]:
+                self.assertIsInstance(
+                    info["stats"][
+                        "instantaneous_eventloop_"
+                        "cycles_per_sec"], int)
+                # Sampled where the loop turns, idle
+                # turns included; 0 only until the
+                # window spans 100 ms.
+                self.assertGreaterEqual(
+                    info["stats"][
+                        "instantaneous_eventloop_"
+                        "cycles_per_sec"], 0)
         expected_sections += [
             "keyspace", "replication", "commandstats",
             "latencystats", "errorstats"]
