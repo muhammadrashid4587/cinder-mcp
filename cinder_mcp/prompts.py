@@ -6573,12 +6573,18 @@ def _audit_config_resetstat(client, op):
     so nothing is subtracted.
     The stats instantaneous ops rate
     (instantaneous_ops_per_sec; cinder 0.165.0,
-    live-verified) has its sample window cleared
-    too, named only when reported cleanly — absent
-    on cinder 0.164.0 and older, malformed omitted,
-    never an invented zero; the INFO probe is one
-    counted command in the rate's endpoint, as any
-    command is, so nothing is subtracted.
+    live-verified) and input/output kbps rates
+    (instantaneous_input_kbps /
+    instantaneous_output_kbps; cinder 0.166.0,
+    live-verified) have their shared sample window
+    cleared too, named only when reported cleanly —
+    absent on cinder 0.164.0 / 0.165.0 and older
+    respectively, malformed omitted, never an
+    invented zero; the INFO probe is one counted
+    command and its request bytes are in the input
+    rate's endpoint (its reply not yet written, so
+    not in the output rate's), as any command's
+    are, so nothing is subtracted.
     The stats error-reply counter
     (total_error_replies; cinder 0.164.0,
     live-verified) is zeroed too, named only when
@@ -6702,16 +6708,46 @@ def _audit_config_resetstat(client, op):
                 0, int(fields["instantaneous_ops_per_sec"]))
         except ValueError:
             ops_rate = None
+    # Stats instantaneous input/output kbps from the
+    # same probe (cinder 0.166.0, live-verified):
+    # instantaneous_input_kbps /
+    # instantaneous_output_kbps, two-decimal floats
+    # off the same sample window, cleared by the
+    # reset. Named only when reported cleanly —
+    # absent (0.165.0 and older), malformed or
+    # non-finite gets no invented zero. The probe's
+    # request bytes are in the input endpoint and
+    # its unwritten reply not in the output one, so
+    # no subtraction.
+    kbps_rates = {}
+    for field in ("instantaneous_input_kbps",
+                  "instantaneous_output_kbps"):
+        if field in fields and "_" not in fields[field]:
+            try:
+                rate = float(fields[field])
+            except ValueError:
+                continue
+            if rate == rate and abs(rate) != float("inf"):
+                kbps_rates[field] = max(0.0, rate)
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
             or sync_counts
             or error_replies is not None
-            or ops_rate is not None):
+            or ops_rate is not None
+            or kbps_rates):
         bits = []
         if ops_rate is not None:
             bits.append(
                 "%d instantaneous ops per sec" % ops_rate)
+        if "instantaneous_input_kbps" in kbps_rates:
+            bits.append(
+                "%.2f instantaneous input kbps"
+                % kbps_rates["instantaneous_input_kbps"])
+        if "instantaneous_output_kbps" in kbps_rates:
+            bits.append(
+                "%.2f instantaneous output kbps"
+                % kbps_rates["instantaneous_output_kbps"])
         if "sync_full" in sync_counts:
             bits.append("%d full sync%s" % (
                 sync_counts["sync_full"],
@@ -6893,7 +6929,8 @@ def _audit_config_resetstat(client, op):
             or connections or net_input or net_output
             or stats_reads or stats_writes
             or any(sync_counts.values())
-            or error_replies or ops_rate):
+            or error_replies or ops_rate
+            or any(kbps_rates.values())):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
