@@ -86,6 +86,8 @@ RESOURCES = [
             "live-verified; eventloop_cycles since "
             "0.167.0, live-verified; "
             "eventloop_duration_sum since 0.168.0, "
+            "live-verified; "
+            "eventloop_duration_cmd_sum since 0.169.0, "
             "live-verified), "
             "and AOF fsync policy. Appends this server's "
             "per-tool latency metrics for the current session. Pass "
