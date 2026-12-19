@@ -6515,19 +6515,26 @@ def _audit_config_resetstat(client, op):
     total_blocking_keys since 0.157.0,
     total_blocking_keys_on_nokey since 0.158.0,
     live-verified, clients_in_timeout_table since
-    0.159.0, live-verified) are
+    0.159.0, live-verified,
+    client_recent_max_input_buffer since 0.160.0) are
     live state, not statistics, so the reset leaves them
     alone; when the probe reports them the audit names
     them as standing (the probe's own connection
     subtracted from connected, as with the connection
     counter; the probe neither tracks nor watches, so
-    those need no subtraction), and an older cinder that
-    reports no such field gets no invented count for it
+    those need no subtraction; the probe's own INFO
+    request can itself be the recent max input buffer
+    when no client sent anything bigger, so that peak
+    is named as reported, not subtracted), and an older
+    cinder that reports no such field gets no invented
+    count for it
     — a missing or malformed tracking_clients /
     watching_clients / total_watching_keys /
     total_blocking_keys /
     total_blocking_keys_on_nokey /
-    clients_in_timeout_table is omitted, not zeroed.
+    clients_in_timeout_table /
+    client_recent_max_input_buffer is omitted, not
+    zeroed.
     The
     connection/network counters
     (total_connections_received, total_net_input_bytes,
@@ -6654,12 +6661,14 @@ def _audit_config_resetstat(client, op):
     # watching_clients 0.155.0, total_watching_keys
     # 0.156.0, total_blocking_keys 0.157.0,
     # total_blocking_keys_on_nokey 0.158.0,
-    # clients_in_timeout_table 0.159.0):
+    # clients_in_timeout_table 0.159.0,
+    # client_recent_max_input_buffer 0.160.0):
     # connected/blocked/tracking/watching normal
     # clients, the total keys they watch and are
     # blocked on (and the subset of those on missing
-    # keys), and how many blocked clients sit in the
-    # timeout table, state the reset
+    # keys), how many blocked clients sit in the
+    # timeout table, and the biggest input buffer
+    # among current clients, state the reset
     # does not zero. The probe's own connection is one of
     # the connected; it is not blocked, tracking or
     # watching. Absent or malformed fields (older cinder)
@@ -6686,7 +6695,10 @@ def _audit_config_resetstat(client, op):
                  "blocking keys on missing keys"),
                 ("clients_in_timeout_table",
                  "client in timeout table",
-                 "clients in timeout table")):
+                 "clients in timeout table"),
+                ("client_recent_max_input_buffer",
+                 "byte recent max input buffer",
+                 "bytes recent max input buffer")):
             if field in fields:
                 try:
                     count = int(fields[field])
@@ -6700,7 +6712,8 @@ def _audit_config_resetstat(client, op):
                 "; INFO clients state stands (resetstat "
                 "does not zero it): %d connected "
                 "client%s, %d blocked%s, this audit's own "
-                "probe connection excluded"
+                "probe connection excluded "
+                "from the connected count"
                 % (max(0, connected - 1),
                    "" if max(0, connected - 1) == 1 else "s",
                    blocked, tracking_part))
