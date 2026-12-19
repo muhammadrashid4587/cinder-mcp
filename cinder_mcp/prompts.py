@@ -6564,6 +6564,13 @@ def _audit_config_resetstat(client, op):
     ahead of it on a credentialed bridge adds one read
     and one write, so exactly those probe events are
     subtracted back out.
+    The stats replication-sync counters (sync_full /
+    sync_partial_ok / sync_partial_err; cinder
+    0.163.0, live-verified) are zeroed too, named
+    only when reported cleanly — absent on cinder
+    0.162.0 and older, malformed omitted, never an
+    invented zero; the INFO probe serves no sync,
+    so nothing is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -6635,9 +6642,42 @@ def _audit_config_resetstat(client, op):
                 - (1 if password else 0))
         except ValueError:
             stats_writes = None
+    # Stats replication-sync counters held before the
+    # audit, from the same probe (cinder 0.163.0,
+    # live-verified): sync_full / sync_partial_ok /
+    # sync_partial_err, zeroed by the reset. Named
+    # only when reported cleanly — absent (0.162.0
+    # and older) or malformed gets no invented zero.
+    # The probe serves no sync, so no subtraction.
+    sync_counts = {}
+    for field in ("sync_full", "sync_partial_ok",
+                  "sync_partial_err"):
+        if field in fields:
+            try:
+                sync_counts[field] = max(
+                    0, int(fields[field]))
+            except ValueError:
+                pass
     stats_part = ""
-    if stats_reads is not None or stats_writes is not None:
+    if (stats_reads is not None
+            or stats_writes is not None
+            or sync_counts):
         bits = []
+        if "sync_full" in sync_counts:
+            bits.append("%d full sync%s" % (
+                sync_counts["sync_full"],
+                "" if sync_counts["sync_full"] == 1
+                else "s"))
+        if "sync_partial_ok" in sync_counts:
+            bits.append("%d partial resync%s ok" % (
+                sync_counts["sync_partial_ok"],
+                "" if sync_counts["sync_partial_ok"] == 1
+                else "s"))
+        if "sync_partial_err" in sync_counts:
+            bits.append("%d partial resync%s refused" % (
+                sync_counts["sync_partial_err"],
+                "" if sync_counts["sync_partial_err"] == 1
+                else "s"))
         if stats_reads is not None:
             bits.append("%d read event%s" % (
                 stats_reads,
@@ -6646,7 +6686,10 @@ def _audit_config_resetstat(client, op):
             bits.append("%d write event%s" % (
                 stats_writes,
                 "" if stats_writes == 1 else "s"))
-        stats_part = ", " + " and ".join(bits)
+        stats_part = ", " + (
+            ", ".join(bits[:-1])
+            + (" and " if len(bits) > 1 else "")
+            + bits[-1])
     # Commandstats held before the audit, from the INFO
     # probe's own reply: cmdstat_<command>:calls=<n>,...
     # lines, the probe's own INFO not among them (the
@@ -6795,7 +6838,8 @@ def _audit_config_resetstat(client, op):
             or latency_commands
             or hits or misses or expired or evicted
             or connections or net_input or net_output
-            or stats_reads or stats_writes):
+            or stats_reads or stats_writes
+            or any(sync_counts.values())):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
