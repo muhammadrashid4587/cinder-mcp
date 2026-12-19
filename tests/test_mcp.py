@@ -696,7 +696,7 @@ class FakeCinder(threading.Thread):
         # INFO stats replication network byte
         # counters (cinder 0.176.0, live-verified):
         # total_net_repl_input_bytes /
-        # total_net_repl_output_bytes, last in wire
+        # total_net_repl_output_bytes, in wire
         # order after dump_payload_sanitizations —
         # the replication share of the server net
         # byte counters, each a subset of its total,
@@ -708,6 +708,17 @@ class FakeCinder(threading.Thread):
         # these hold at zero unless a test seeds
         # them, as the sync counters are seeded.
         # RESETSTAT zeroes both with the totals.
+        # Their rates (cinder 0.177.0,
+        # live-verified):
+        # instantaneous_input_repl_kbps /
+        # instantaneous_output_repl_kbps, last in
+        # wire order, sampled from these counters
+        # on the same ops ring (each sample also
+        # records them), so normal client traffic
+        # alone leaves both 0.00 and a seeded
+        # counter growth reads as its rate;
+        # RESETSTAT clears the window with the
+        # counters.
         self.stats_net_repl_input_bytes = 0
         self.stats_net_repl_output_bytes = 0
         # Connection ids for HELLO, handed out per connection.
@@ -1122,10 +1133,11 @@ class FakeCinder(threading.Thread):
             name, [0, 0, 0, 0])[3] += 1
 
     def _ops_sample(self):
-        # One (ms, commands, net input, net output)
-        # sample for the instantaneous rates (ops
-        # 0.165.0, kbps 0.166.0), at most once every
-        # 100 ms, 16 kept, as in cinder.
+        # One (ms, commands, net input, net output,
+        # repl input, repl output) sample for the
+        # instantaneous rates (ops 0.165.0, kbps
+        # 0.166.0, repl kbps 0.177.0), at most once
+        # every 100 ms, 16 kept, as in cinder.
         now = int(time.monotonic() * 1000)
         if (self.stats_ops_samples
                 and now - self.stats_ops_samples[-1][0]
@@ -1134,7 +1146,9 @@ class FakeCinder(threading.Thread):
         self.stats_ops_samples.append((
             now, self.stats_commands_processed,
             self.stats_net_input_bytes,
-            self.stats_net_output_bytes))
+            self.stats_net_output_bytes,
+            self.stats_net_repl_input_bytes,
+            self.stats_net_repl_output_bytes))
         del self.stats_ops_samples[:-16]
 
     def _instantaneous_rate(self, index, current):
@@ -1162,6 +1176,14 @@ class FakeCinder(threading.Thread):
     def _instantaneous_output_kbps(self):
         return self._instantaneous_rate(
             3, self.stats_net_output_bytes) / 1024
+
+    def _instantaneous_input_repl_kbps(self):
+        return self._instantaneous_rate(
+            4, self.stats_net_repl_input_bytes) / 1024
+
+    def _instantaneous_output_repl_kbps(self):
+        return self._instantaneous_rate(
+            5, self.stats_net_repl_output_bytes) / 1024
 
     def _cycles_sample(self):
         # One (ms, cycles, duration_sum) sample for
@@ -2387,7 +2409,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.176.0")),
+                     ("version", self._bulk("0.177.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -9563,7 +9585,10 @@ class FakeCinder(threading.Thread):
                 # and 0.175.0's
                 # dump_payload_sanitizations and
                 # 0.176.0's total_net_repl_input_bytes
-                # / total_net_repl_output_bytes
+                # / total_net_repl_output_bytes and
+                # 0.177.0's
+                # instantaneous_input_repl_kbps /
+                # instantaneous_output_repl_kbps
                 # last):
                 # the
                 # CLIENT TRACKING table's size counted
@@ -9580,8 +9605,10 @@ class FakeCinder(threading.Thread):
                 # validation, and the replication
                 # share of the net byte counters (this
                 # fake's clients are all normal, so
-                # they hold at their seeded values),
-                # all zeroed by RESETSTAT.
+                # they hold at their seeded values)
+                # and their sampled rates off the ops
+                # ring (0.00 for normal traffic alone),
+                # all zeroed/cleared by RESETSTAT.
                 # third section after clients, in wire
                 # order. The asking INFO's request
                 # read and its own cycle are counted,
@@ -9614,6 +9641,10 @@ class FakeCinder(threading.Thread):
                     "dump_payload_sanitizations:%d\r\n"
                     "total_net_repl_input_bytes:%d\r\n"
                     "total_net_repl_output_bytes:%d\r\n"
+                    "instantaneous_input_repl_kbps:"
+                    "%.2f\r\n"
+                    "instantaneous_output_repl_kbps:"
+                    "%.2f\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -9660,7 +9691,11 @@ class FakeCinder(threading.Thread):
                         stats_dump_payload_sanitizations,
                         self.stats_net_repl_input_bytes,
                         self.
-                        stats_net_repl_output_bytes)),
+                        stats_net_repl_output_bytes,
+                        self.
+                        _instantaneous_input_repl_kbps(),
+                        self.
+                        _instantaneous_output_repl_kbps())),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -29053,7 +29088,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.176.0")
+        self.assertEqual(hello["version"], "0.177.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -31720,11 +31755,16 @@ class McpTests(unittest.TestCase):
         # dump_payload_sanitizations, then
         # (0.176.0, live-verified)
         # total_net_repl_input_bytes /
-        # total_net_repl_output_bytes,
-        # as ints in wire order; a value that does
-        # not parse stays the string sent. On
-        # cinder 0.175.0 the replication byte pair
-        # is absent — not zeroed — as
+        # total_net_repl_output_bytes, then
+        # (0.177.0, live-verified)
+        # instantaneous_input_repl_kbps /
+        # instantaneous_output_repl_kbps as
+        # floats, the rest as ints in wire order;
+        # a value that does not parse stays the
+        # string sent. On cinder 0.176.0 the
+        # replication kbps pair is absent — not
+        # zeroed — as the replication byte pair
+        # is on 0.175.0, as
         # dump_payload_sanitizations is on
         # 0.174.0, as
         # unexpected_error_replies is on 0.173.0, as
@@ -31749,7 +31789,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.176.0\r\n"
+            "# Server\r\ncinder_version:0.177.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -31775,6 +31815,8 @@ class McpTests(unittest.TestCase):
             "dump_payload_sanitizations:5\r\n"
             "total_net_repl_input_bytes:148\r\n"
             "total_net_repl_output_bytes:12\r\n"
+            "instantaneous_input_repl_kbps:12.34\r\n"
+            "instantaneous_output_repl_kbps:56.78\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -31802,7 +31844,9 @@ class McpTests(unittest.TestCase):
             "unexpected_error_replies": 1,
             "dump_payload_sanitizations": 5,
             "total_net_repl_input_bytes": 148,
-            "total_net_repl_output_bytes": 12})
+            "total_net_repl_output_bytes": 12,
+            "instantaneous_input_repl_kbps": 12.34,
+            "instantaneous_output_repl_kbps": 56.78})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -31824,7 +31868,22 @@ class McpTests(unittest.TestCase):
              "unexpected_error_replies",
              "dump_payload_sanitizations",
              "total_net_repl_input_bytes",
-             "total_net_repl_output_bytes"])
+             "total_net_repl_output_bytes",
+             "instantaneous_input_repl_kbps",
+             "instantaneous_output_repl_kbps"])
+        # cinder 0.176.0: replication byte pair
+        # present, the replication kbps pair
+        # absent — not zeroed.
+        stats_176 = _info_result(
+            "# Stats\r\n"
+            "dump_payload_sanitizations:5\r\n"
+            "total_net_repl_input_bytes:148\r\n"
+            "total_net_repl_output_bytes:12\r\n",
+            section="stats")
+        self.assertEqual(stats_176, {
+            "dump_payload_sanitizations": 5,
+            "total_net_repl_input_bytes": 148,
+            "total_net_repl_output_bytes": 12})
         # cinder 0.175.0: dump_payload_sanitizations
         # present, the replication byte pair
         # absent — not zeroed.
@@ -32119,7 +32178,9 @@ class McpTests(unittest.TestCase):
                 "unexpected_error_replies:many\r\n"
                 "dump_payload_sanitizations:many\r\n"
                 "total_net_repl_input_bytes:many\r\n"
-                "total_net_repl_output_bytes:many\r\n",
+                "total_net_repl_output_bytes:many\r\n"
+                "instantaneous_input_repl_kbps:many\r\n"
+                "instantaneous_output_repl_kbps:inf\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -32143,7 +32204,9 @@ class McpTests(unittest.TestCase):
              "unexpected_error_replies": "many",
              "dump_payload_sanitizations": "many",
              "total_net_repl_input_bytes": "many",
-             "total_net_repl_output_bytes": "many"})
+             "total_net_repl_output_bytes": "many",
+             "instantaneous_input_repl_kbps": "many",
+             "instantaneous_output_repl_kbps": "inf"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -32563,7 +32626,7 @@ class McpTests(unittest.TestCase):
         text = audit("# Stats\r\n")
         self.assertNotIn("sanitization", text)
         # Replication network bytes (cinder
-        # 0.176.0) named last in wire order as
+        # 0.176.0) named in wire order as
         # zeroed, the replication share of the net
         # byte counters, no probe subtraction (the
         # INFO probe is a normal client); absent
@@ -32595,14 +32658,54 @@ class McpTests(unittest.TestCase):
         self.assertIn("40 read events", text)
         text = audit("# Stats\r\n")
         self.assertNotIn("replication", text)
+        # Replication kbps rates (cinder 0.177.0)
+        # named last in wire order, sample window
+        # cleared, no probe subtraction (the INFO
+        # probe is a normal client); absent
+        # (0.176.0 and older) or
+        # malformed/non-finite omitted, never
+        # zeroed, and lone clean rates still name
+        # them.
+        text = audit(
+            "# Stats\r\n"
+            "total_net_repl_input_bytes:148\r\n"
+            "total_net_repl_output_bytes:12\r\n"
+            "instantaneous_input_repl_kbps:12.34\r\n"
+            "instantaneous_output_repl_kbps:56.78\r\n")
+        self.assertIn(
+            "148 replication input bytes, "
+            "12 replication output bytes, "
+            "12.34 instantaneous replication "
+            "input kbps and "
+            "56.78 instantaneous replication "
+            "output kbps", text)
+        text = audit(
+            "# Stats\r\n"
+            "instantaneous_input_repl_kbps:0.00\r\n"
+            "instantaneous_output_repl_kbps:0.00\r\n")
+        self.assertIn(
+            "0.00 instantaneous replication "
+            "input kbps and "
+            "0.00 instantaneous replication "
+            "output kbps", text)
+        text = audit(
+            "# Stats\r\n"
+            "instantaneous_input_repl_kbps:many\r\n"
+            "instantaneous_output_repl_kbps:nan\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("replication", text)
+        self.assertIn("40 read events", text)
+        text = audit("# Stats\r\n")
+        self.assertNotIn("replication", text)
 
     def test_info_stats_fake_resource_and_reset(self):
-        # Against the fake (cinder 0.176.0 surface): after
+        # Against the fake (cinder 0.177.0 surface): after
         # a reset, INFO stats reads ops 0, kbps
         # 0.00/0.00, sync 0/0/0,
         # error replies 0, unexpected error
         # replies 0, dump payload sanitizations
         # 0, replication input/output bytes 0/0,
+        # replication kbps 0.00/0.00,
         # events 1/1,
         # eventloop_cycles 2, an
         # eventloop_duration_sum of only the reset
@@ -32694,7 +32797,9 @@ class McpTests(unittest.TestCase):
              "unexpected_error_replies": 0,
              "dump_payload_sanitizations": 0,
              "total_net_repl_input_bytes": 0,
-             "total_net_repl_output_bytes": 0})
+             "total_net_repl_output_bytes": 0,
+             "instantaneous_input_repl_kbps": 0.0,
+             "instantaneous_output_repl_kbps": 0.0})
         self.fake.stats_sync_full = 3
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
@@ -32753,7 +32858,9 @@ class McpTests(unittest.TestCase):
              "unexpected_error_replies": 2,
              "dump_payload_sanitizations": 4,
              "total_net_repl_input_bytes": 148,
-             "total_net_repl_output_bytes": 12})
+             "total_net_repl_output_bytes": 12,
+             "instantaneous_input_repl_kbps": 0.0,
+             "instantaneous_output_repl_kbps": 0.0})
         both = tool("kv_info", {
             "sections": ["keyspace", "stats", "clients"]}, 6)
         self.assertEqual(
@@ -32794,6 +32901,10 @@ class McpTests(unittest.TestCase):
             "total_net_repl_input_bytes:148", raw)
         self.assertIn(
             "total_net_repl_output_bytes:12", raw)
+        self.assertIn(
+            "instantaneous_input_repl_kbps:", raw)
+        self.assertIn(
+            "instantaneous_output_repl_kbps:", raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -32838,7 +32949,11 @@ class McpTests(unittest.TestCase):
             int(time.monotonic() * 1000) - 500,
             self.fake.stats_commands_processed - 100,
             self.fake.stats_net_input_bytes - 51200,
-            self.fake.stats_net_output_bytes - 102400)]
+            self.fake.stats_net_output_bytes - 102400,
+            self.fake.stats_net_repl_input_bytes
+            - 25600,
+            self.fake.stats_net_repl_output_bytes
+            - 51200)]
         stats = tool("kv_info", {"section": "stats"}, 11)
         self.assertEqual(
             list(stats)[:3],
@@ -32861,6 +32976,26 @@ class McpTests(unittest.TestCase):
             stats["instantaneous_output_kbps"], 150)
         self.assertLess(
             stats["instantaneous_output_kbps"], 250)
+        # The same seeded sample's replication
+        # counters 25600/51200 behind read as
+        # about 50/100 replication kbps, last in
+        # wire order.
+        self.assertEqual(
+            list(stats)[-2:],
+            ["instantaneous_input_repl_kbps",
+             "instantaneous_output_repl_kbps"])
+        self.assertGreater(
+            stats["instantaneous_input_repl_kbps"],
+            35)
+        self.assertLess(
+            stats["instantaneous_input_repl_kbps"],
+            65)
+        self.assertGreater(
+            stats["instantaneous_output_repl_kbps"],
+            75)
+        self.assertLess(
+            stats["instantaneous_output_repl_kbps"],
+            125)
         # A seeded cycles sample 500 ms back, 50
         # cycles and 2500 usec of duration behind,
         # reports a live rate near 100/s and a
@@ -32875,14 +33010,16 @@ class McpTests(unittest.TestCase):
             - 2500)]
         stats = tool("kv_info", {"section": "stats"}, 16)
         self.assertEqual(
-            list(stats)[-7:],
+            list(stats)[-9:],
             ["tracking_total_keys",
              "tracking_total_items",
              "tracking_total_prefixes",
              "unexpected_error_replies",
              "dump_payload_sanitizations",
              "total_net_repl_input_bytes",
-             "total_net_repl_output_bytes"])
+             "total_net_repl_output_bytes",
+             "instantaneous_input_repl_kbps",
+             "instantaneous_output_repl_kbps"])
         self.assertGreater(
             stats["instantaneous_eventloop_cycles_"
                   "per_sec"], 80)
@@ -32909,6 +33046,12 @@ class McpTests(unittest.TestCase):
             after_reset["instantaneous_input_kbps"], 0.0)
         self.assertEqual(
             after_reset["instantaneous_output_kbps"], 0.0)
+        self.assertEqual(
+            after_reset["instantaneous_input_repl_kbps"],
+            0.0)
+        self.assertEqual(
+            after_reset[
+                "instantaneous_output_repl_kbps"], 0.0)
         self.assertEqual(
             after_reset["instantaneous_eventloop_"
                         "cycles_per_sec"], 0)
@@ -33800,7 +33943,8 @@ class McpTests(unittest.TestCase):
         # 0.172.0/0.173.0, unexpected error replies
         # 0.174.0, dump payload sanitizations
         # 0.175.0, replication network bytes
-        # 0.176.0): window
+        # 0.176.0, replication kbps 0.177.0):
+        # window
         # under 100 ms so rates are 0, no sync served,
         # no error answered, this INFO's own request
         # read is counted, its reply write is not yet,
@@ -33820,7 +33964,8 @@ class McpTests(unittest.TestCase):
         # is 0, and no client RESTORE reached the
         # parse, so dump_payload_sanitizations
         # is 0, and this INFO is a normal client,
-        # so the replication byte pair is 0/0.
+        # so the replication byte pair is 0/0 and
+        # the replication kbps pair 0.00/0.00.
         self.assertEqual(info["stats"], {
             "instantaneous_ops_per_sec": 0,
             "instantaneous_input_kbps": 0.0,
@@ -33843,7 +33988,9 @@ class McpTests(unittest.TestCase):
             "unexpected_error_replies": 0,
             "dump_payload_sanitizations": 0,
             "total_net_repl_input_bytes": 0,
-            "total_net_repl_output_bytes": 0})
+            "total_net_repl_output_bytes": 0,
+            "instantaneous_input_repl_kbps": 0.0,
+            "instantaneous_output_repl_kbps": 0.0})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -34142,7 +34289,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
             999999999
-        self.fake.stats_ops_samples = [(0, 0, 0, 0)]
+        self.fake.stats_ops_samples = [(0, 0, 0, 0, 0, 0)]
         self.fake.stats_cycles_samples = [(0, 0, 0)]
         self.assertGreater(self.fake.stats_keyspace_hits, 0)
         self.assertGreater(self.fake.stats_keyspace_misses, 0)
@@ -34356,7 +34503,9 @@ class McpTests(unittest.TestCase):
             int(time.monotonic() * 1000),
             self.fake.stats_commands_processed,
             self.fake.stats_net_input_bytes,
-            self.fake.stats_net_output_bytes)]
+            self.fake.stats_net_output_bytes,
+            self.fake.stats_net_repl_input_bytes,
+            self.fake.stats_net_repl_output_bytes)]
         # Likewise a fresh cycles sample, so the
         # probe reads a deterministic 0 cycle rate
         # and duration average.
@@ -34419,8 +34568,12 @@ class McpTests(unittest.TestCase):
             r"eventloop duration, "
             r"1 unexpected error reply, "
             r"2 dump payload sanitizations, "
-            r"148 replication input bytes and "
-            r"12 replication output bytes")
+            r"148 replication input bytes, "
+            r"12 replication output bytes, "
+            r"0\.00 instantaneous replication "
+            r"input kbps and "
+            r"0\.00 instantaneous replication "
+            r"output kbps")
         self.assertIn("the slow log and latency samples "
                       "stand", text)
         self.assertIn("Caution (1)", text)
@@ -39719,6 +39872,8 @@ class McpTests(unittest.TestCase):
             r"dump_payload_sanitizations|"
             r"total_net_repl_input_bytes|"
             r"total_net_repl_output_bytes|"
+            r"instantaneous_input_repl_kbps|"
+            r"instantaneous_output_repl_kbps|"
             r"total_blocking_keys)"
             r":[\d.]+",
             r"\1:N", text)
@@ -56139,7 +56294,11 @@ class LiveCinderConfigTests(unittest.TestCase):
             # when reported) and
             # total_net_repl_input_bytes /
             # total_net_repl_output_bytes (0.176.0,
-            # when reported): ints; events
+            # when reported): ints, and
+            # instantaneous_input_repl_kbps /
+            # instantaneous_output_repl_kbps
+            # (0.177.0, when reported): floats;
+            # events
             # both held by now, this INFO's request read
             # included and its reply write not yet.
             for field in ("sync_full",
@@ -56284,6 +56443,14 @@ class LiveCinderConfigTests(unittest.TestCase):
                     self.assertLessEqual(
                         info["stats"][field],
                         info["server"][total])
+            for field in (
+                    "instantaneous_input_repl_kbps",
+                    "instantaneous_output_repl_kbps"):
+                if field in info["stats"]:
+                    self.assertIsInstance(
+                        info["stats"][field], float)
+                    self.assertGreaterEqual(
+                        info["stats"][field], 0)
             if "tracking_total_keys" in info["stats"] \
                     and "tracking_total_items" in \
                     info["stats"]:

@@ -6681,7 +6681,18 @@ def _audit_config_resetstat(client, op):
     malformed omitted, never an invented zero;
     the INFO probe is a normal client, so its
     bytes count in the totals only and nothing
-    is subtracted.
+    is subtracted. The stats instantaneous
+    replication kbps rates
+    (instantaneous_input_repl_kbps /
+    instantaneous_output_repl_kbps; cinder
+    0.177.0, live-verified), those counters'
+    rates off the same sample window, have
+    their window cleared too, named only when
+    reported cleanly — absent on cinder
+    0.176.0 and older, malformed or non-finite
+    omitted, never an invented zero; the INFO
+    probe is a normal client, so it moves
+    neither endpoint and nothing is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -6952,7 +6963,7 @@ def _audit_config_resetstat(client, op):
     # live-verified): total_net_repl_input_bytes
     # / total_net_repl_output_bytes, the
     # replication share of the server net byte
-    # counters, last in stats and zeroed by the
+    # counters, zeroed by the
     # reset. Named only when reported cleanly
     # — absent (0.175.0 and older) or malformed
     # gets no invented zero. The INFO probe is
@@ -6973,6 +6984,27 @@ def _audit_config_resetstat(client, op):
                     "total_net_repl_output_bytes"]))
         except ValueError:
             repl_output_bytes = None
+    # Stats instantaneous replication kbps rates
+    # from the same probe (cinder 0.177.0,
+    # live-verified): instantaneous_input_repl_kbps
+    # / instantaneous_output_repl_kbps, the
+    # replication counters' two-decimal rates off
+    # the same sample window, last in stats and
+    # cleared by the reset. Named only when
+    # reported cleanly — absent (0.176.0 and
+    # older), malformed or non-finite gets no
+    # invented zero. The INFO probe is a normal
+    # client, so no subtraction.
+    repl_kbps_rates = {}
+    for field in ("instantaneous_input_repl_kbps",
+                  "instantaneous_output_repl_kbps"):
+        if field in fields and "_" not in fields[field]:
+            try:
+                rate = float(fields[field])
+            except ValueError:
+                continue
+            if rate == rate and abs(rate) != float("inf"):
+                repl_kbps_rates[field] = max(0.0, rate)
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -6989,7 +7021,8 @@ def _audit_config_resetstat(client, op):
             or dump_payload_sanitizations
             is not None
             or repl_input_bytes is not None
-            or repl_output_bytes is not None):
+            or repl_output_bytes is not None
+            or repl_kbps_rates):
         bits = []
         if ops_rate is not None:
             bits.append(
@@ -7073,6 +7106,20 @@ def _audit_config_resetstat(client, op):
                     repl_output_bytes,
                     "" if repl_output_bytes == 1
                     else "s"))
+        if "instantaneous_input_repl_kbps" \
+                in repl_kbps_rates:
+            bits.append(
+                "%.2f instantaneous replication "
+                "input kbps"
+                % repl_kbps_rates[
+                    "instantaneous_input_repl_kbps"])
+        if "instantaneous_output_repl_kbps" \
+                in repl_kbps_rates:
+            bits.append(
+                "%.2f instantaneous replication "
+                "output kbps"
+                % repl_kbps_rates[
+                    "instantaneous_output_repl_kbps"])
         stats_part = ", " + (
             ", ".join(bits[:-1])
             + (" and " if len(bits) > 1 else "")
