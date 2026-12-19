@@ -6604,7 +6604,18 @@ def _audit_config_resetstat(client, op):
     so exactly those probe cycles are subtracted
     back out; idle timeout turns the loop took
     before the probe are held statistics and stay
-    named.
+    named. The stats eventloop duration sum
+    (eventloop_duration_sum; cinder 0.168.0,
+    live-verified) is zeroed too, named only when
+    reported cleanly — absent on cinder 0.167.0
+    and older, malformed omitted, never an
+    invented zero. It is named as reported: the
+    probe's INFO cycle is still in progress, so
+    its duration is not in the sum yet, and only
+    the probe connection's accept turn (an AUTH
+    ahead of it likewise) has closed into it, a
+    few microseconds that cannot be separated
+    back out.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -6760,6 +6771,23 @@ def _audit_config_resetstat(client, op):
                 - (3 if password else 2))
         except ValueError:
             eventloop_cycles = None
+    # Stats eventloop duration held before the audit,
+    # from the same probe (cinder 0.168.0,
+    # live-verified): eventloop_duration_sum, the
+    # processing time of completed cycles in
+    # microseconds, zeroed by the reset. Named only
+    # when reported cleanly — absent (0.167.0 and
+    # older) or malformed gets no invented zero.
+    # Named as reported: the probe's INFO cycle is
+    # still in progress and not in the sum; only
+    # its accept turn has closed into it.
+    eventloop_duration = None
+    if "eventloop_duration_sum" in fields:
+        try:
+            eventloop_duration = max(
+                0, int(fields["eventloop_duration_sum"]))
+        except ValueError:
+            eventloop_duration = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -6767,7 +6795,8 @@ def _audit_config_resetstat(client, op):
             or error_replies is not None
             or ops_rate is not None
             or kbps_rates
-            or eventloop_cycles is not None):
+            or eventloop_cycles is not None
+            or eventloop_duration is not None):
         bits = []
         if ops_rate is not None:
             bits.append(
@@ -6811,6 +6840,10 @@ def _audit_config_resetstat(client, op):
             bits.append("%d eventloop cycle%s" % (
                 eventloop_cycles,
                 "" if eventloop_cycles == 1 else "s"))
+        if eventloop_duration is not None:
+            bits.append(
+                "%d usec of eventloop processing"
+                % eventloop_duration)
         stats_part = ", " + (
             ", ".join(bits[:-1])
             + (" and " if len(bits) > 1 else "")
@@ -6967,7 +7000,8 @@ def _audit_config_resetstat(client, op):
             or any(sync_counts.values())
             or error_replies or ops_rate
             or any(kbps_rates.values())
-            or eventloop_cycles):
+            or eventloop_cycles
+            or eventloop_duration):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
