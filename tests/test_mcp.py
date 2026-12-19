@@ -659,6 +659,23 @@ class FakeCinder(threading.Thread):
         # span, blocked wait excluded; 0 until the
         # window spans 100 ms, cleared with the ring.
         self.stats_cycles_samples = []
+        # INFO stats unexpected error-reply counter
+        # (cinder 0.174.0, live-verified):
+        # unexpected_error_replies, last in wire
+        # order after the tracking totals — the
+        # subset of total_error_replies streamed
+        # from a primary. This fake serves no
+        # replication link, so no command arrives
+        # streamed unless a test sets
+        # applying_replication while it sends one,
+        # modeling g_applying_replication in
+        # cinder: _dispatch_tracked then bumps
+        # this beside total_error_replies for a
+        # dispatched top-level error, and a normal
+        # client's error counts in the total only.
+        # RESETSTAT zeroes it with the total.
+        self.stats_unexpected_error_replies = 0
+        self.applying_replication = False
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -1322,6 +1339,12 @@ class FakeCinder(threading.Thread):
             # the same dispatch point, a plain counter
             # rather than a sum over the table above.
             self.stats_error_replies += 1
+            # unexpected_error_replies (0.174.0): the
+            # subset streamed from a primary, bumped
+            # at the same point only while a streamed
+            # command applies, as live.
+            if self.applying_replication:
+                self.stats_unexpected_error_replies += 1
         bumped = set()
         if not reply.startswith("-"):
             name = cmd[0].upper()
@@ -2330,7 +2353,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.173.0")),
+                     ("version", self._bulk("0.174.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4679,6 +4702,7 @@ class FakeCinder(threading.Thread):
                 self.stats_sync_partial_ok = 0
                 self.stats_sync_partial_err = 0
                 self.stats_error_replies = 0
+                self.stats_unexpected_error_replies = 0
                 self.stats_ops_samples = []
                 self.stats_eventloop_cycles = 0
                 self.stats_eventloop_duration_sum = 0
@@ -9489,8 +9513,10 @@ class FakeCinder(threading.Thread):
                 # and 0.171.0's
                 # instantaneous_eventloop_duration_usec,
                 # then 0.172.0's tracking_total_keys /
-                # tracking_total_items and 0.173.0's
-                # tracking_total_prefixes last): the
+                # tracking_total_items, 0.173.0's
+                # tracking_total_prefixes and
+                # 0.174.0's unexpected_error_replies
+                # last): the
                 # CLIENT TRACKING table's size counted
                 # live off the connection table —
                 # distinct tracked read keys, the
@@ -9498,7 +9524,9 @@ class FakeCinder(threading.Thread):
                 # and distinct BCAST prefixes (the
                 # shared empty prefix included);
                 # state, so RESETSTAT leaves all
-                # three standing.
+                # three standing; then the subset of
+                # total_error_replies streamed from a
+                # primary, zeroed by RESETSTAT.
                 # third section after clients, in wire
                 # order. The asking INFO's request
                 # read and its own cycle are counted,
@@ -9527,6 +9555,7 @@ class FakeCinder(threading.Thread):
                     "tracking_total_keys:%d\r\n"
                     "tracking_total_items:%d\r\n"
                     "tracking_total_prefixes:%d\r\n"
+                    "unexpected_error_replies:%d\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -9566,7 +9595,9 @@ class FakeCinder(threading.Thread):
                             if not c.get("dead")
                             and c.get("tracking")
                             and c.get("bcast")]
-                            or [()])))),
+                            or [()])),
+                        self.
+                        stats_unexpected_error_replies)),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -28959,7 +28990,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.173.0")
+        self.assertEqual(hello["version"], "0.174.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -31620,10 +31651,13 @@ class McpTests(unittest.TestCase):
         # (0.172.0, live-verified)
         # tracking_total_keys / tracking_total_items,
         # then (0.173.0, live-verified)
-        # tracking_total_prefixes, as
-        # ints in wire order; a value that does not
-        # parse stays the string sent. On cinder
-        # 0.172.0 tracking_total_prefixes is absent
+        # tracking_total_prefixes, then (0.174.0,
+        # live-verified) unexpected_error_replies,
+        # as ints in wire order; a value that does
+        # not parse stays the string sent. On
+        # cinder 0.173.0 unexpected_error_replies
+        # is absent — not zeroed — as
+        # tracking_total_prefixes is on 0.172.0,
         # — not zeroed — as tracking_total_keys /
         # tracking_total_items are on 0.171.0, as
         # instantaneous_eventloop_duration_usec is
@@ -31644,7 +31678,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.173.0\r\n"
+            "# Server\r\ncinder_version:0.174.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -31666,6 +31700,7 @@ class McpTests(unittest.TestCase):
             "tracking_total_keys:3\r\n"
             "tracking_total_items:4\r\n"
             "tracking_total_prefixes:2\r\n"
+            "unexpected_error_replies:1\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -31689,7 +31724,8 @@ class McpTests(unittest.TestCase):
                 29,
             "tracking_total_keys": 3,
             "tracking_total_items": 4,
-            "tracking_total_prefixes": 2})
+            "tracking_total_prefixes": 2,
+            "unexpected_error_replies": 1})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -31707,7 +31743,21 @@ class McpTests(unittest.TestCase):
              "instantaneous_eventloop_duration_usec",
              "tracking_total_keys",
              "tracking_total_items",
-             "tracking_total_prefixes"])
+             "tracking_total_prefixes",
+             "unexpected_error_replies"])
+        # cinder 0.173.0: tracking totals present,
+        # unexpected_error_replies absent — not
+        # zeroed.
+        stats_173 = _info_result(
+            "# Stats\r\n"
+            "tracking_total_keys:3\r\n"
+            "tracking_total_items:4\r\n"
+            "tracking_total_prefixes:2\r\n",
+            section="stats")
+        self.assertEqual(stats_173, {
+            "tracking_total_keys": 3,
+            "tracking_total_items": 4,
+            "tracking_total_prefixes": 2})
         # cinder 0.172.0: tracking_total_keys /
         # tracking_total_items present,
         # tracking_total_prefixes absent — not
@@ -31959,7 +32009,8 @@ class McpTests(unittest.TestCase):
                 "many\r\n"
                 "tracking_total_keys:many\r\n"
                 "tracking_total_items:4\r\n"
-                "tracking_total_prefixes:many\r\n",
+                "tracking_total_prefixes:many\r\n"
+                "unexpected_error_replies:many\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -31979,7 +32030,8 @@ class McpTests(unittest.TestCase):
                  "many",
              "tracking_total_keys": "many",
              "tracking_total_items": 4,
-             "tracking_total_prefixes": "many"})
+             "tracking_total_prefixes": "many",
+             "unexpected_error_replies": "many"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -32340,12 +32392,42 @@ class McpTests(unittest.TestCase):
         self.assertNotIn("tracking total prefix", text)
         text = audit("# Stats\r\n")
         self.assertNotIn("tracking state stands", text)
+        # Unexpected error replies (cinder 0.174.0)
+        # named last in wire order as zeroed, the
+        # subset of total_error_replies streamed
+        # from a primary, no probe subtraction;
+        # absent (0.173.0 and older) or malformed
+        # omitted, never zeroed, and a lone clean
+        # count still names it.
+        text = audit(
+            "# Stats\r\n"
+            "total_error_replies:7\r\n"
+            "unexpected_error_replies:2\r\n")
+        self.assertIn(
+            "7 error replies and "
+            "2 unexpected error replies", text)
+        text = audit(
+            "# Stats\r\n"
+            "unexpected_error_replies:1\r\n")
+        self.assertIn(
+            "1 unexpected error reply", text)
+        self.assertNotIn(
+            "unexpected error replies", text)
+        text = audit(
+            "# Stats\r\n"
+            "unexpected_error_replies:many\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("unexpected", text)
+        self.assertIn("40 read events", text)
+        text = audit("# Stats\r\n")
+        self.assertNotIn("unexpected", text)
 
     def test_info_stats_fake_resource_and_reset(self):
-        # Against the fake (cinder 0.173.0 surface): after
+        # Against the fake (cinder 0.174.0 surface): after
         # a reset, INFO stats reads ops 0, kbps
         # 0.00/0.00, sync 0/0/0,
-        # error replies 0, events 1/1,
+        # error replies 0, unexpected error
+        # replies 0, events 1/1,
         # eventloop_cycles 2, an
         # eventloop_duration_sum of only the reset
         # cycle's post-reset remainder and an
@@ -32371,7 +32453,12 @@ class McpTests(unittest.TestCase):
         # report as held and a reset zeroes them; a
         # dispatched error (LPUSH on a string) bumps
         # total_error_replies where errorstats records
-        # it; a SET and a GET add one read and one
+        # it and, a normal client's, leaves
+        # unexpected_error_replies standing, while
+        # the same error sent as streamed from a
+        # primary (the fake's applying_replication)
+        # bumps both; a SET and a GET add one read
+        # and one
         # write each; the resource serves the section
         # raw; sections asked out of order answer
         # canonical.
@@ -32388,6 +32475,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 1
         self.fake.stats_error_replies = 5
+        self.fake.stats_unexpected_error_replies = 2
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
             999999999
@@ -32423,11 +32511,13 @@ class McpTests(unittest.TestCase):
                  0,
              "tracking_total_keys": 0,
              "tracking_total_items": 0,
-             "tracking_total_prefixes": 0})
+             "tracking_total_prefixes": 0,
+             "unexpected_error_replies": 0})
         self.fake.stats_sync_full = 3
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
         self.fake.stats_error_replies = 5
+        self.fake.stats_unexpected_error_replies = 2
         tool("kv_set", {"key": "statsk", "value": "v"}, 3)
         self.assertEqual(
             tool("kv_get", {"key": "statsk"}, 4), "v")
@@ -32470,7 +32560,8 @@ class McpTests(unittest.TestCase):
                  0,
              "tracking_total_keys": 0,
              "tracking_total_items": 0,
-             "tracking_total_prefixes": 0})
+             "tracking_total_prefixes": 0,
+             "unexpected_error_replies": 2})
         both = tool("kv_info", {
             "sections": ["keyspace", "stats", "clients"]}, 6)
         self.assertEqual(
@@ -32503,6 +32594,8 @@ class McpTests(unittest.TestCase):
         self.assertIn("tracking_total_items:0", raw)
         self.assertIn(
             "tracking_total_prefixes:0", raw)
+        self.assertIn(
+            "unexpected_error_replies:2", raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -32515,8 +32608,28 @@ class McpTests(unittest.TestCase):
             reply.get("error")
             or reply["result"].get("isError"), reply)
         self.assertEqual(self.fake.stats_error_replies, 6)
+        # A normal client's error is expected: the
+        # unexpected subset stands.
+        self.assertEqual(
+            self.fake.stats_unexpected_error_replies, 2)
         self.assertEqual(
             sum(self.fake.error_stats.values()), 1)
+        # The same error streamed from a primary
+        # counts in both, as live.
+        self.fake.applying_replication = True
+        try:
+            reply = self._call("tools/call", 15, {
+                "name": "kv_lpush",
+                "arguments": {"key": "statsk",
+                              "elements": ["y"]}})
+        finally:
+            self.fake.applying_replication = False
+        self.assertTrue(
+            reply.get("error")
+            or reply["result"].get("isError"), reply)
+        self.assertEqual(self.fake.stats_error_replies, 7)
+        self.assertEqual(
+            self.fake.stats_unexpected_error_replies, 3)
         tool("kv_del", {"key": "statsk"}, 10)
         # A seeded sample 500 ms back, 100 commands
         # behind, reports a live rate near 200/s (the
@@ -32564,10 +32677,11 @@ class McpTests(unittest.TestCase):
             - 2500)]
         stats = tool("kv_info", {"section": "stats"}, 16)
         self.assertEqual(
-            list(stats)[-3:],
+            list(stats)[-4:],
             ["tracking_total_keys",
              "tracking_total_items",
-             "tracking_total_prefixes"])
+             "tracking_total_prefixes",
+             "unexpected_error_replies"])
         self.assertGreater(
             stats["instantaneous_eventloop_cycles_"
                   "per_sec"], 80)
@@ -32602,7 +32716,7 @@ class McpTests(unittest.TestCase):
                         "duration_usec"], 0)
 
     def test_info_stats_tracking_totals_fake(self):
-        # Against the fake (cinder 0.173.0 surface):
+        # Against the fake (cinder 0.174.0 surface):
         # tracking_total_keys / tracking_total_items
         # (0.172.0) and tracking_total_prefixes
         # (0.173.0), last in stats, counted live off
@@ -33482,7 +33596,8 @@ class McpTests(unittest.TestCase):
         # command duration 0.169.0, instantaneous
         # eventloop cycle rate 0.170.0, instantaneous
         # eventloop duration 0.171.0, tracking totals
-        # 0.172.0/0.173.0): window
+        # 0.172.0/0.173.0, unexpected error replies
+        # 0.174.0): window
         # under 100 ms so rates are 0, no sync served,
         # no error answered, this INFO's own request
         # read is counted, its reply write is not yet,
@@ -33497,7 +33612,9 @@ class McpTests(unittest.TestCase):
         # that rate and the duration average read
         # off the same ring are 0 too, and nobody
         # tracks or broadcasts, so the tracking
-        # totals are 0.
+        # totals are 0, and nothing streamed from
+        # a primary, so unexpected_error_replies
+        # is 0.
         self.assertEqual(info["stats"], {
             "instantaneous_ops_per_sec": 0,
             "instantaneous_input_kbps": 0.0,
@@ -33516,7 +33633,8 @@ class McpTests(unittest.TestCase):
                 0,
             "tracking_total_keys": 0,
             "tracking_total_items": 0,
-            "tracking_total_prefixes": 0})
+            "tracking_total_prefixes": 0,
+            "unexpected_error_replies": 0})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -33808,6 +33926,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
         self.fake.stats_error_replies = 4
+        self.fake.stats_unexpected_error_replies = 1
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
             999999999
@@ -33843,7 +33962,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.fake.stats_reads_processed, 0)
         self.assertEqual(self.fake.stats_writes_processed, 1)
         # The sync counters (0.163.0) zeroed too, and
-        # total_error_replies (0.164.0),
+        # total_error_replies (0.164.0) with its
+        # unexpected subset (0.174.0),
         # eventloop_cycles (0.167.0),
         # eventloop_duration_sum (0.168.0) and
         # eventloop_duration_cmd_sum (0.169.0) with
@@ -33860,6 +33980,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.fake.stats_sync_partial_ok, 0)
         self.assertEqual(self.fake.stats_sync_partial_err, 0)
         self.assertEqual(self.fake.stats_error_replies, 0)
+        self.assertEqual(
+            self.fake.stats_unexpected_error_replies, 0)
         self.assertEqual(self.fake.stats_eventloop_cycles, 0)
         self.assertGreaterEqual(
             self.fake.stats_eventloop_duration_sum, 0)
@@ -33999,6 +34121,8 @@ class McpTests(unittest.TestCase):
         self.fake.stats_sync_partial_err = 2
         # Matching the seeded errorstats sum (2 + 1).
         self.fake.stats_error_replies = 3
+        # One of them streamed from a primary.
+        self.fake.stats_unexpected_error_replies = 1
         # A fresh ops sample, so the audit's INFO probe
         # reads a deterministic 0 rate (window under
         # 100 ms) whatever the clock did before.
@@ -34065,8 +34189,9 @@ class McpTests(unittest.TestCase):
             r"eventloop processing, \d+ usec of "
             r"eventloop command processing, "
             r"0 instantaneous eventloop cycles "
-            r"per sec and 0 usec instantaneous "
-            r"eventloop duration")
+            r"per sec, 0 usec instantaneous "
+            r"eventloop duration and "
+            r"1 unexpected error reply")
         self.assertIn("the slow log and latency samples "
                       "stand", text)
         self.assertIn("Caution (1)", text)
@@ -39303,6 +39428,7 @@ class McpTests(unittest.TestCase):
             r"tracking_total_keys|"
             r"tracking_total_items|"
             r"tracking_total_prefixes|"
+            r"unexpected_error_replies|"
             r"total_blocking_keys)"
             r":[\d.]+",
             r"\1:N", text)
@@ -55716,7 +55842,9 @@ class LiveCinderConfigTests(unittest.TestCase):
             # tracking_total_keys /
             # tracking_total_items (0.172.0, when
             # reported) and tracking_total_prefixes
-            # (0.173.0, when reported): ints; events
+            # (0.173.0, when reported) and
+            # unexpected_error_replies (0.174.0,
+            # when reported): ints; events
             # both held by now, this INFO's request read
             # included and its reply write not yet.
             for field in ("sync_full",
@@ -55821,6 +55949,23 @@ class LiveCinderConfigTests(unittest.TestCase):
                     # key has at least one entry).
                     self.assertGreaterEqual(
                         info["stats"][field], 0)
+            if "unexpected_error_replies" in \
+                    info["stats"]:
+                self.assertIsInstance(
+                    info["stats"]
+                    ["unexpected_error_replies"], int)
+                self.assertGreaterEqual(
+                    info["stats"]
+                    ["unexpected_error_replies"], 0)
+                # A subset of total_error_replies
+                # when both are reported.
+                if "total_error_replies" in \
+                        info["stats"]:
+                    self.assertLessEqual(
+                        info["stats"]
+                        ["unexpected_error_replies"],
+                        info["stats"]
+                        ["total_error_replies"])
             if "tracking_total_keys" in info["stats"] \
                     and "tracking_total_items" in \
                     info["stats"]:

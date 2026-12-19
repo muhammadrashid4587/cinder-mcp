@@ -6653,6 +6653,15 @@ def _audit_config_resetstat(client, op):
     absent (tracking_total_prefixes on 0.172.0,
     the keys/items pair on 0.171.0 and older) or
     malformed field is omitted, never zeroed.
+    The stats unexpected error-reply counter
+    (unexpected_error_replies; cinder 0.174.0,
+    live-verified), the subset of
+    total_error_replies streamed from a primary,
+    is zeroed too, named only when reported
+    cleanly — absent on cinder 0.173.0 and older,
+    malformed omitted, never an invented zero;
+    the succeeding INFO probe is not an error,
+    so nothing is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -6883,6 +6892,23 @@ def _audit_config_resetstat(client, op):
                     "duration_usec"]))
         except ValueError:
             eventloop_duration_avg = None
+    # Stats unexpected error-reply counter from
+    # the same probe (cinder 0.174.0,
+    # live-verified): unexpected_error_replies,
+    # the subset of total_error_replies streamed
+    # from a primary, last in stats and zeroed
+    # by the reset. Named only when reported
+    # cleanly — absent (0.173.0 and older) or
+    # malformed gets no invented zero. The INFO
+    # probe succeeds, so no subtraction.
+    unexpected_error_replies = None
+    if "unexpected_error_replies" in fields:
+        try:
+            unexpected_error_replies = max(
+                0, int(fields[
+                    "unexpected_error_replies"]))
+        except ValueError:
+            unexpected_error_replies = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -6894,7 +6920,8 @@ def _audit_config_resetstat(client, op):
             or eventloop_duration is not None
             or eventloop_cmd_duration is not None
             or eventloop_cycles_rate is not None
-            or eventloop_duration_avg is not None):
+            or eventloop_duration_avg is not None
+            or unexpected_error_replies is not None):
         bits = []
         if ops_rate is not None:
             bits.append(
@@ -6954,6 +6981,12 @@ def _audit_config_resetstat(client, op):
             bits.append(
                 "%d usec instantaneous eventloop "
                 "duration" % eventloop_duration_avg)
+        if unexpected_error_replies is not None:
+            bits.append(
+                "%d unexpected error repl%s" % (
+                    unexpected_error_replies,
+                    "y" if unexpected_error_replies == 1
+                    else "ies"))
         stats_part = ", " + (
             ", ".join(bits[:-1])
             + (" and " if len(bits) > 1 else "")
@@ -7152,7 +7185,8 @@ def _audit_config_resetstat(client, op):
             or eventloop_duration
             or eventloop_cmd_duration
             or eventloop_cycles_rate
-            or eventloop_duration_avg):
+            or eventloop_duration_avg
+            or unexpected_error_replies):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
