@@ -499,6 +499,24 @@ class FakeCinder(threading.Thread):
         self.stats_connections_received = 0
         self.stats_net_input_bytes = 0
         self.stats_net_output_bytes = 0
+        # INFO stats read/write event counters (cinder
+        # 0.162.0, live-verified): read/write events on
+        # client sockets, not commands — live cinder
+        # counts one per read()/write() that transferred
+        # bytes (a pipeline in one read answered in one
+        # batch write is one of each, a partial command
+        # its own read). This fake reads synchronously
+        # through a buffered reader, so it counts one
+        # read event per command read in _handle and one
+        # write event per reply written in _reply (a
+        # suppressed or empty reply writes nothing and
+        # counts nothing; MIGRATE's outbound socket is
+        # not a client and counts for neither, as in
+        # cinder). RESETSTAT zeroes both: its own request
+        # read counted away, its +OK the first write, so
+        # an INFO stats right after reads 1/1, as live.
+        self.stats_reads_processed = 0
+        self.stats_writes_processed = 0
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -587,6 +605,12 @@ class FakeCinder(threading.Thread):
         # cinder counts its write() return — so a client
         # that has read the reply already sees it counted.
         self.stats_net_output_bytes += len(raw)
+        if raw:
+            # One write event per reply written (INFO
+            # stats, cinder 0.162.0); an empty reply
+            # (CLIENT REPLY OFF answering itself) writes
+            # nothing.
+            self.stats_writes_processed += 1
         # Pending output (obl, cinder 0.161.0): this
         # reply's wire bytes while the write is in
         # flight — a slow reader leaves it standing.
@@ -1288,6 +1312,10 @@ class FakeCinder(threading.Thread):
                     cmd = self._read_value(f)
                 except (EOFError, ValueError, OSError):
                     return
+                # One read event per command read (INFO
+                # stats, cinder 0.162.0; see the counters'
+                # comment for the buffered-reader limit).
+                self.stats_reads_processed += 1
                 if state["dead"]:
                     # CLIENT KILL (0.134.0) terminated this
                     # connection: its count / EXEC array was
@@ -1887,7 +1915,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.161.0")),
+                     ("version", self._bulk("0.162.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4222,6 +4250,8 @@ class FakeCinder(threading.Thread):
                 self.stats_connections_received = 0
                 self.stats_net_input_bytes = 0
                 self.stats_net_output_bytes = 0
+                self.stats_reads_processed = 0
+                self.stats_writes_processed = 0
                 self._local.stats_last = None
                 return "+OK\r\n"
             if len(args) == 1 and args[0].upper() == "REWRITE":
@@ -8796,12 +8826,12 @@ class FakeCinder(threading.Thread):
             # INFO [section ...] (cinder 0.146.0, commandstats
             # 0.147.0, errorstats 0.148.0, failed_calls
             # 0.149.0, rejected_calls 0.150.0, latencystats
-            # 0.151.0, clients 0.153.0): no argument, or
-            # all/default/everything anywhere in the ask,
-            # answers every section; named sections answer
-            # just those blocks in canonical server/clients/
-            # keyspace/replication/commandstats/
-            # latencystats/errorstats order
+            # 0.151.0, clients 0.153.0, stats 0.162.0): no
+            # argument, or all/default/everything anywhere
+            # in the ask, answers every section; named
+            # sections answer just those blocks in canonical
+            # server/clients/stats/keyspace/replication/
+            # commandstats/latencystats/errorstats order
             # whatever order they were
             # asked in, duplicates collapsed; a name cinder
             # does not emit contributes nothing, so an
@@ -8996,6 +9026,17 @@ class FakeCinder(threading.Thread):
                              if not c.get("dead")
                              and c.get("in_timeout_table")]),
                         )),
+                # Stats (0.162.0, live-verified): the
+                # read/write event counters, third section
+                # after clients, in wire order. The asking
+                # INFO's request read is counted, its reply
+                # write is not yet.
+                "stats": (
+                    "# Stats\r\n"
+                    "total_reads_processed:%d\r\n"
+                    "total_writes_processed:%d\r\n" % (
+                        self.stats_reads_processed,
+                        self.stats_writes_processed)),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -28388,7 +28429,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.161.0")
+        self.assertEqual(hello["version"], "0.162.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -31025,6 +31066,142 @@ class McpTests(unittest.TestCase):
             "4096 bytes recent max input buffer,", text)
         self.assertNotIn("recent max output buffer", text)
 
+    def test_info_stats_present_and_absent(self):
+        # stats (cinder 0.162.0, live-verified): the eighth
+        # section, third in canonical order, holding
+        # total_reads_processed / total_writes_processed as
+        # ints in wire order; a value that does not parse
+        # stays the string sent. On cinder 0.161.0 and older
+        # the section is absent — not empty, not zeroed —
+        # and asking for it fails as not reported, naming
+        # the sections there are.
+        from cinder_mcp.tools import _info_result
+        newer = _info_result(
+            "# Server\r\ncinder_version:0.162.0\r\n"
+            "# Clients\r\nconnected_clients:1\r\n"
+            "# Stats\r\n"
+            "total_reads_processed:41\r\n"
+            "total_writes_processed:40\r\n"
+            "# Keyspace\r\nkeys:0\r\n")
+        self.assertEqual(
+            list(newer),
+            ["server", "clients", "stats", "keyspace"])
+        self.assertEqual(newer["stats"], {
+            "total_reads_processed": 41,
+            "total_writes_processed": 40})
+        self.assertEqual(
+            list(newer["stats"]),
+            ["total_reads_processed",
+             "total_writes_processed"])
+        self.assertEqual(
+            _info_result(
+                "# Stats\r\n"
+                "total_reads_processed:many\r\n"
+                "total_writes_processed:3\r\n",
+                section="STATS"),
+            {"total_reads_processed": "many",
+             "total_writes_processed": 3})
+        older = _info_result(
+            "# Server\r\ncinder_version:0.161.0\r\n"
+            "# Clients\r\nconnected_clients:1\r\n"
+            "# Keyspace\r\nkeys:0\r\n")
+        self.assertNotIn("stats", older)
+        with self.assertRaises(ValueError) as caught:
+            _info_result(
+                "# Server\r\ncinder_version:0.161.0\r\n",
+                section="stats")
+        self.assertIn("'stats' is not reported",
+                      str(caught.exception))
+
+    def test_info_stats_audit(self):
+        # The write-safety audit names the stats read/write
+        # events (cinder 0.162.0) as zeroed by
+        # kv_config_resetstat only when cinder reports them
+        # cleanly, with its own INFO probe's request read
+        # subtracted and its unwritten reply not counted;
+        # absent (0.161.0 and older) or malformed, a field
+        # is omitted, never zeroed.
+        from cinder_mcp.prompts import _audit_config_resetstat
+        def audit(stats_lines):
+            class Stub:
+                password = None
+                def command(self, *args):
+                    if args[0] == "INFO":
+                        return ("# Server\r\n"
+                                "total_commands_processed:5\r\n"
+                                + stats_lines)
+                    return []
+            verdict, text = _audit_config_resetstat(
+                Stub(), {"op": "kv_config_resetstat"})
+            self.assertEqual(verdict, "caution")
+            return text
+        text = audit(
+            "# Stats\r\n"
+            "total_reads_processed:41\r\n"
+            "total_writes_processed:40\r\n")
+        self.assertIn("40 read events and 40 write events",
+                      text)
+        text = audit(
+            "# Stats\r\n"
+            "total_reads_processed:2\r\n"
+            "total_writes_processed:1\r\n")
+        self.assertIn("1 read event and 1 write event", text)
+        text = audit("")
+        self.assertNotIn("read event", text)
+        self.assertNotIn("write event", text)
+        text = audit(
+            "# Stats\r\n"
+            "total_reads_processed:many\r\n"
+            "total_writes_processed:3\r\n")
+        self.assertNotIn("read event", text)
+        self.assertIn("3 write events", text)
+
+    def test_info_stats_fake_resource_and_reset(self):
+        # Against the fake (cinder 0.162.0 surface): after a
+        # reset, INFO stats reads 1/1 — its own request
+        # read and the reset's +OK write — as live cinder
+        # answers; a SET and a GET add one read and one
+        # write each; the resource serves the section raw;
+        # sections asked out of order answer canonical.
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply, (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+        self.assertEqual(
+            tool("kv_config_resetstat", {}, 1), "OK")
+        self.assertEqual(
+            tool("kv_info", {"section": "stats"}, 2),
+            {"total_reads_processed": 1,
+             "total_writes_processed": 1})
+        tool("kv_set", {"key": "statsk", "value": "v"}, 3)
+        self.assertEqual(
+            tool("kv_get", {"key": "statsk"}, 4), "v")
+        # SET, GET, and the previous INFO's reply write
+        # have landed since; this INFO's request read is
+        # in, its reply write is not.
+        self.assertEqual(
+            tool("kv_info", {"section": "STATS"}, 5),
+            {"total_reads_processed": 4,
+             "total_writes_processed": 4})
+        both = tool("kv_info", {
+            "sections": ["keyspace", "stats", "clients"]}, 6)
+        self.assertEqual(
+            list(both), ["clients", "stats", "keyspace"])
+        reply = self._call("resources/read", 7, {
+            "uri": "cinder://info?section=stats"})
+        self.assertNotIn("error", reply)
+        raw = reply["result"]["contents"][0]["text"]
+        self.assertIn("# Stats", raw)
+        self.assertIn("total_reads_processed:", raw)
+        self.assertIn("total_writes_processed:", raw)
+        self.assertNotIn("# Server", raw)
+        tool("kv_del", {"key": "statsk"}, 8)
+
     def test_info_clients_fake_audit_and_reset(self):
         # Against the fake (cinder 0.153.0 surface): the
         # asking connection counts itself, a BLPOP-parked
@@ -31696,17 +31873,23 @@ class McpTests(unittest.TestCase):
             "keys": 0, "keyspace_hits": 0,
             "keyspace_misses": 0, "expired_keys": 0,
             "evicted_keys": 0})
-        # All seven sections in cinder's canonical order
-        # (clients since 0.153.0, commandstats since
-        # 0.147.0, latencystats since 0.151.0, errorstats
-        # since 0.148.0), and the
+        # All eight sections in cinder's canonical order
+        # (clients since 0.153.0, stats since 0.162.0,
+        # commandstats since 0.147.0, latencystats since
+        # 0.151.0, errorstats since 0.148.0), and the
         # stat sections are empty: the recorder runs after
         # dispatch, so this INFO is not in its own reply,
         # and it is not an error.
         self.assertEqual(
             list(info),
-            ["server", "clients", "keyspace", "replication",
-             "commandstats", "latencystats", "errorstats"])
+            ["server", "clients", "stats", "keyspace",
+             "replication", "commandstats", "latencystats",
+             "errorstats"])
+        # Stats (0.162.0): this INFO's own request read is
+        # counted, its reply write is not yet.
+        self.assertEqual(info["stats"], {
+            "total_reads_processed": 1,
+            "total_writes_processed": 0})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -31769,7 +31952,7 @@ class McpTests(unittest.TestCase):
         # sends nothing.
         reply = self._call("tools/call", 14, {
             "name": "kv_info",
-            "arguments": {"section": "stats"}})
+            "arguments": {"section": "memory"}})
         self.assertIn("is not reported by cinder",
                       reply["error"]["message"])
         # all/default/everything answer the whole sectioned
@@ -31779,7 +31962,7 @@ class McpTests(unittest.TestCase):
             whole = tool("kv_info", {"section": alias}, msg_id)
             self.assertEqual(
                 list(whole),
-                ["server", "clients", "keyspace",
+                ["server", "clients", "stats", "keyspace",
                  "replication", "commandstats",
                  "latencystats", "errorstats"], alias)
         # Commandstats (cinder 0.147.0) and several sections
@@ -31849,8 +32032,9 @@ class McpTests(unittest.TestCase):
                      {"sections": ["bogus", "all"]}, 56)
         self.assertEqual(
             list(whole),
-            ["server", "clients", "keyspace", "replication",
-             "commandstats", "latencystats", "errorstats"])
+            ["server", "clients", "stats", "keyspace",
+             "replication", "commandstats", "latencystats",
+             "errorstats"])
         for msg_id, sections in (
                 (57, ["server", "bogus"]),
                 (58, ["bogus", "also-bad"])):
@@ -32017,6 +32201,11 @@ class McpTests(unittest.TestCase):
             self.fake.stats_connections_received, 0)
         self.assertEqual(self.fake.stats_net_input_bytes, 0)
         self.assertEqual(self.fake.stats_net_output_bytes, 5)
+        # The stats read/write events (0.162.0) zeroed
+        # with the rest: the reset's own request read
+        # counted away, its +OK the first write after it.
+        self.assertEqual(self.fake.stats_reads_processed, 0)
+        self.assertEqual(self.fake.stats_writes_processed, 1)
         # Histograms restart at the RESETSTAT call itself;
         # thread-pool and AOF counters are zero; the slow
         # log, latency samples and keys stand.
@@ -32115,6 +32304,8 @@ class McpTests(unittest.TestCase):
         self.fake.stats_connections_received = 0
         self.fake.stats_net_input_bytes = 0
         self.fake.stats_net_output_bytes = 0
+        self.fake.stats_reads_processed = 0
+        self.fake.stats_writes_processed = 0
         self._call("tools/call", 2, {
             "name": "kv_set",
             "arguments": {"key": "k", "value": "v"}})
@@ -32158,7 +32349,8 @@ class McpTests(unittest.TestCase):
                       "1 expired key, 2 evicted keys, "
                       "1 connection received, "
                       "27 network input bytes and "
-                      "5 network output bytes",
+                      "5 network output bytes, "
+                      "1 read event and 1 write event",
                       text)
         self.assertIn("the slow log and latency samples "
                       "stand", text)
@@ -37380,6 +37572,8 @@ class McpTests(unittest.TestCase):
             r"clients_in_timeout_table|"
             r"client_recent_max_input_buffer|"
             r"client_recent_max_output_buffer|"
+            r"total_reads_processed|"
+            r"total_writes_processed|"
             r"total_blocking_keys)"
             r":\d+",
             r"\1:N", text)
@@ -53763,18 +53957,31 @@ class LiveCinderConfigTests(unittest.TestCase):
         self.assertIn("expired_keys", info["keyspace"])
         self.assertIn("evicted_keys", info["keyspace"])
         self.assertIn("role", info["replication"])
-        # Clients (0.153.0) is the second section and
-        # commandstats (0.147.0), latencystats (0.151.0)
-        # and errorstats (0.148.0) the fifth, sixth and
-        # seventh, in canonical order, with
+        # Clients (0.153.0) is the second section, stats
+        # (0.162.0, when the live binary has it) the third,
+        # and commandstats (0.147.0), latencystats
+        # (0.151.0) and errorstats (0.148.0) the last
+        # three, in canonical order, with
         # the SET/GET above recorded
         # as parsed call/usec objects; this INFO is not in
         # its own reply, the recorder running after dispatch
         # (earlier INFO reads in this class may be).
-        self.assertEqual(
-            list(info),
-            ["server", "clients", "keyspace", "replication",
-             "commandstats", "latencystats", "errorstats"])
+        expected_sections = ["server", "clients"]
+        if "stats" in info:
+            expected_sections.append("stats")
+            # Read/write events (0.162.0): ints, both held
+            # by now, this INFO's request read included and
+            # its reply write not yet.
+            for field in ("total_reads_processed",
+                          "total_writes_processed"):
+                self.assertIsInstance(
+                    info["stats"][field], int)
+                self.assertGreaterEqual(
+                    info["stats"][field], 1)
+        expected_sections += [
+            "keyspace", "replication", "commandstats",
+            "latencystats", "errorstats"]
+        self.assertEqual(list(info), expected_sections)
         # Clients (0.153.0): this INFO's own connection
         # counts, blocked is its subset, both ints.
         self.assertIsInstance(

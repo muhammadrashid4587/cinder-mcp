@@ -6552,6 +6552,18 @@ def _audit_config_resetstat(client, op):
     counted when written — so exactly that connection,
     those input bytes, and the AUTH reply's output bytes
     are subtracted back out.
+    The stats read/write event counters
+    (total_reads_processed / total_writes_processed;
+    cinder 0.162.0, live-verified) are zeroed too, and
+    named only when cinder reports them cleanly — an
+    older cinder (0.161.0 and older) reports no stats
+    section and gets no invented zero, and a malformed
+    value is omitted, not zeroed. The INFO probe's own
+    request read is already counted and its reply write
+    is not (a reply counts when written), while an AUTH
+    ahead of it on a credentialed bridge adds one read
+    and one write, so exactly those probe events are
+    subtracted back out.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -6599,6 +6611,42 @@ def _audit_config_resetstat(client, op):
         0, counter("total_net_input_bytes") - probe_input)
     net_output = max(
         0, counter("total_net_output_bytes") - probe_output)
+    # Stats read/write events held before the audit, from
+    # the same probe (cinder 0.162.0, live-verified):
+    # total_reads_processed / total_writes_processed,
+    # zeroed by the reset. Named only when reported
+    # cleanly — absent (0.161.0 and older) or malformed
+    # gets no invented zero. The probe's own INFO request
+    # read is counted and its reply write is not; an AUTH
+    # ahead of it adds one read and one write.
+    stats_reads = None
+    stats_writes = None
+    if "total_reads_processed" in fields:
+        try:
+            stats_reads = max(
+                0, int(fields["total_reads_processed"])
+                - (2 if password else 1))
+        except ValueError:
+            stats_reads = None
+    if "total_writes_processed" in fields:
+        try:
+            stats_writes = max(
+                0, int(fields["total_writes_processed"])
+                - (1 if password else 0))
+        except ValueError:
+            stats_writes = None
+    stats_part = ""
+    if stats_reads is not None or stats_writes is not None:
+        bits = []
+        if stats_reads is not None:
+            bits.append("%d read event%s" % (
+                stats_reads,
+                "" if stats_reads == 1 else "s"))
+        if stats_writes is not None:
+            bits.append("%d write event%s" % (
+                stats_writes,
+                "" if stats_writes == 1 else "s"))
+        stats_part = ", " + " and ".join(bits)
     # Commandstats held before the audit, from the INFO
     # probe's own reply: cmdstat_<command>:calls=<n>,...
     # lines, the probe's own INFO not among them (the
@@ -6746,7 +6794,8 @@ def _audit_config_resetstat(client, op):
             or stat_calls or stat_rejected or error_count
             or latency_commands
             or hits or misses or expired or evicted
-            or connections or net_input or net_output):
+            or connections or net_input or net_output
+            or stats_reads or stats_writes):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
@@ -6765,7 +6814,8 @@ def _audit_config_resetstat(client, op):
         "%d keyspace miss%s, %d expired key%s, "
         "%d evicted key%s, %d connection%s received, "
         "%d network input byte%s and "
-        "%d network output byte%s, this audit's own probes "
+        "%d network output byte%s" + stats_part
+        + ", this audit's own probes "
         "excluded; no key changes, and the slow log and "
         "latency samples stand (they have their own "
         "RESETs)" + clients_part)
