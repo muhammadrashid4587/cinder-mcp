@@ -544,6 +544,20 @@ class FakeCinder(threading.Thread):
         # count nothing, as live) — so it is the sum
         # of error_stats. RESETSTAT zeroes it.
         self.stats_error_replies = 0
+        # INFO stats instantaneous ops rate (cinder
+        # 0.165.0, live-verified):
+        # instantaneous_ops_per_sec, first in wire
+        # order ahead of the sync counters. A sampled
+        # rate, not a counter: _dispatch_tracked
+        # samples stats_commands_processed at most
+        # once every 100 ms into a 16-entry ring, and
+        # INFO divides the commands counted since the
+        # oldest sample still inside the last 1.6 s by
+        # that sample's age, current count as the
+        # endpoint — 0 until the window spans 100 ms
+        # and again once it ages out idle.
+        # RESETSTAT clears the window.
+        self.stats_ops_samples = []
         # Connection ids for HELLO, handed out per connection.
         self._conn_seq = 0
         # Live connections for CLIENT LIST (cinder 0.133.0):
@@ -937,6 +951,33 @@ class FakeCinder(threading.Thread):
         self.command_stats.setdefault(
             name, [0, 0, 0, 0])[3] += 1
 
+    def _ops_sample(self):
+        # One (ms, commands) sample for
+        # instantaneous_ops_per_sec (0.165.0), at most
+        # once every 100 ms, 16 kept, as in cinder.
+        now = int(time.monotonic() * 1000)
+        if (self.stats_ops_samples
+                and now - self.stats_ops_samples[-1][0]
+                < 100):
+            return
+        self.stats_ops_samples.append(
+            (now, self.stats_commands_processed))
+        del self.stats_ops_samples[:-16]
+
+    def _instantaneous_ops_per_sec(self):
+        now = int(time.monotonic() * 1000)
+        for ms, commands in self.stats_ops_samples:
+            age = now - ms
+            if age > 1600:
+                continue
+            if age < 100:
+                return 0
+            delta = self.stats_commands_processed - commands
+            if delta <= 0:
+                return 0
+            return delta * 1000 // age
+        return 0
+
     def _dispatch_tracked(self, cmd):
         """Dispatch one command and record what it changed, so
         WATCH versions track real changes. A SET-family or counter
@@ -950,6 +991,7 @@ class FakeCinder(threading.Thread):
         bumps nothing: it changed nothing."""
         before = self._fingerprint()
         self.stats_commands_processed += 1
+        self._ops_sample()
         # Keyspace lookup counting runs only while a command
         # dispatches, with the back-to-back dedupe starting
         # fresh per command, as in cinder (0.144.0).
@@ -1946,7 +1988,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.164.0")),
+                     ("version", self._bulk("0.165.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4287,6 +4329,7 @@ class FakeCinder(threading.Thread):
                 self.stats_sync_partial_ok = 0
                 self.stats_sync_partial_err = 0
                 self.stats_error_replies = 0
+                self.stats_ops_samples = []
                 self._local.stats_last = None
                 return "+OK\r\n"
             if len(args) == 1 and args[0].upper() == "REWRITE":
@@ -9061,22 +9104,28 @@ class FakeCinder(threading.Thread):
                              if not c.get("dead")
                              and c.get("in_timeout_table")]),
                         )),
-                # Stats (sync counters 0.163.0 and
-                # total_error_replies 0.164.0, both
-                # live-verified, ahead of the 0.162.0
-                # read/write event counters): third
-                # section after clients, in wire order.
-                # The asking INFO's request read is
-                # counted, its reply write is not yet;
-                # it serves no sync and is no error.
+                # Stats (instantaneous_ops_per_sec
+                # 0.165.0 first, then sync counters
+                # 0.163.0 and total_error_replies
+                # 0.164.0, all live-verified, ahead of
+                # the 0.162.0 read/write event
+                # counters): third section after
+                # clients, in wire order. The asking
+                # INFO's request read is counted, its
+                # reply write is not yet; it serves no
+                # sync and is no error, and it is one
+                # counted command in the ops rate's
+                # endpoint.
                 "stats": (
                     "# Stats\r\n"
+                    "instantaneous_ops_per_sec:%d\r\n"
                     "sync_full:%d\r\n"
                     "sync_partial_ok:%d\r\n"
                     "sync_partial_err:%d\r\n"
                     "total_error_replies:%d\r\n"
                     "total_reads_processed:%d\r\n"
                     "total_writes_processed:%d\r\n" % (
+                        self._instantaneous_ops_per_sec(),
                         self.stats_sync_full,
                         self.stats_sync_partial_ok,
                         self.stats_sync_partial_err,
@@ -28475,7 +28524,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.164.0")
+        self.assertEqual(hello["version"], "0.165.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -31114,25 +31163,28 @@ class McpTests(unittest.TestCase):
 
     def test_info_stats_present_and_absent(self):
         # stats: the eighth section, third in canonical
-        # order, holding (cinder 0.163.0, live-verified)
-        # sync_full / sync_partial_ok / sync_partial_err,
-        # then (0.164.0, live-verified)
+        # order, holding (cinder 0.165.0, live-verified)
+        # instantaneous_ops_per_sec, then (0.163.0,
+        # live-verified) sync_full / sync_partial_ok /
+        # sync_partial_err, then (0.164.0, live-verified)
         # total_error_replies, ahead of (0.162.0,
         # live-verified)
         # total_reads_processed / total_writes_processed
         # as ints in wire order; a value that does not
-        # parse stays the string sent. On cinder 0.163.0
-        # total_error_replies is absent — not zeroed —
-        # as the sync counters are on 0.162.0,
+        # parse stays the string sent. On cinder 0.164.0
+        # instantaneous_ops_per_sec is absent — not
+        # zeroed — as total_error_replies is on 0.163.0
+        # and the sync counters are on 0.162.0,
         # and on 0.161.0 and older the section is absent
         # — not empty, not zeroed — and asking for it
         # fails as not reported, naming the sections
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.164.0\r\n"
+            "# Server\r\ncinder_version:0.165.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
+            "instantaneous_ops_per_sec:1138\r\n"
             "sync_full:3\r\n"
             "sync_partial_ok:1\r\n"
             "sync_partial_err:1\r\n"
@@ -31144,6 +31196,7 @@ class McpTests(unittest.TestCase):
             list(newer),
             ["server", "clients", "stats", "keyspace"])
         self.assertEqual(newer["stats"], {
+            "instantaneous_ops_per_sec": 1138,
             "sync_full": 3,
             "sync_partial_ok": 1,
             "sync_partial_err": 1,
@@ -31152,11 +31205,29 @@ class McpTests(unittest.TestCase):
             "total_writes_processed": 40})
         self.assertEqual(
             list(newer["stats"]),
-            ["sync_full", "sync_partial_ok",
+            ["instantaneous_ops_per_sec",
+             "sync_full", "sync_partial_ok",
              "sync_partial_err",
              "total_error_replies",
              "total_reads_processed",
              "total_writes_processed"])
+        # cinder 0.164.0: sync and error replies
+        # present, ops rate absent — not zeroed.
+        self.assertEqual(
+            _info_result(
+                "# Stats\r\n"
+                "sync_full:3\r\n"
+                "sync_partial_ok:1\r\n"
+                "sync_partial_err:1\r\n"
+                "total_error_replies:7\r\n"
+                "total_reads_processed:41\r\n"
+                "total_writes_processed:40\r\n",
+                section="stats"),
+            {"sync_full": 3, "sync_partial_ok": 1,
+             "sync_partial_err": 1,
+             "total_error_replies": 7,
+             "total_reads_processed": 41,
+             "total_writes_processed": 40})
         # cinder 0.163.0: sync present, error replies
         # absent — not zeroed.
         self.assertEqual(
@@ -31184,6 +31255,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             _info_result(
                 "# Stats\r\n"
+                "instantaneous_ops_per_sec:many\r\n"
                 "sync_full:many\r\n"
                 "sync_partial_ok:1\r\n"
                 "sync_partial_err:0\r\n"
@@ -31191,7 +31263,8 @@ class McpTests(unittest.TestCase):
                 "total_reads_processed:many\r\n"
                 "total_writes_processed:3\r\n",
                 section="STATS"),
-            {"sync_full": "many",
+            {"instantaneous_ops_per_sec": "many",
+             "sync_full": "many",
              "sync_partial_ok": 1,
              "sync_partial_err": 0,
              "total_error_replies": "many",
@@ -31304,11 +31377,38 @@ class McpTests(unittest.TestCase):
             "total_reads_processed:41\r\n")
         self.assertNotIn("error repl", text)
         self.assertIn("40 read events", text)
+        # Ops rate (cinder 0.165.0) named first in
+        # wire order, its sample window cleared by
+        # the reset, no probe subtraction; absent or
+        # malformed omitted, never an invented zero,
+        # and a lone clean rate still names it.
+        text = audit(
+            "# Stats\r\n"
+            "instantaneous_ops_per_sec:1138\r\n"
+            "sync_full:3\r\n"
+            "total_error_replies:7\r\n"
+            "total_reads_processed:41\r\n"
+            "total_writes_processed:40\r\n")
+        self.assertIn(
+            "1138 instantaneous ops per sec, "
+            "3 full syncs, 7 error replies, "
+            "40 read events and 40 write events", text)
+        text = audit(
+            "# Stats\r\n"
+            "instantaneous_ops_per_sec:0\r\n")
+        self.assertIn(
+            "0 instantaneous ops per sec", text)
+        text = audit(
+            "# Stats\r\n"
+            "instantaneous_ops_per_sec:many\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("instantaneous ops", text)
+        self.assertIn("40 read events", text)
 
     def test_info_stats_fake_resource_and_reset(self):
-        # Against the fake (cinder 0.164.0 surface): after
-        # a reset, INFO stats reads sync 0/0/0, error
-        # replies 0 and events 1/1 — its own request
+        # Against the fake (cinder 0.165.0 surface): after
+        # a reset, INFO stats reads ops 0, sync 0/0/0,
+        # error replies 0 and events 1/1 — its own request
         # read and the reset's +OK write — as live
         # cinder answers; seeded sync/error counters
         # report as held and a reset zeroes them; a
@@ -31335,7 +31435,8 @@ class McpTests(unittest.TestCase):
             tool("kv_config_resetstat", {}, 1), "OK")
         self.assertEqual(
             tool("kv_info", {"section": "stats"}, 2),
-            {"sync_full": 0, "sync_partial_ok": 0,
+            {"instantaneous_ops_per_sec": 0,
+             "sync_full": 0, "sync_partial_ok": 0,
              "sync_partial_err": 0,
              "total_error_replies": 0,
              "total_reads_processed": 1,
@@ -31349,10 +31450,14 @@ class McpTests(unittest.TestCase):
             tool("kv_get", {"key": "statsk"}, 4), "v")
         # SET, GET, and the previous INFO's reply write
         # have landed since; this INFO's request read is
-        # in, its reply write is not.
+        # in, its reply write is not. Clear the ops
+        # sample window so the rate reads a
+        # deterministic 0 (window under 100 ms).
+        self.fake.stats_ops_samples = []
         self.assertEqual(
             tool("kv_info", {"section": "STATS"}, 5),
-            {"sync_full": 3, "sync_partial_ok": 1,
+            {"instantaneous_ops_per_sec": 0,
+             "sync_full": 3, "sync_partial_ok": 1,
              "sync_partial_err": 2,
              "total_error_replies": 5,
              "total_reads_processed": 4,
@@ -31366,6 +31471,7 @@ class McpTests(unittest.TestCase):
         self.assertNotIn("error", reply)
         raw = reply["result"]["contents"][0]["text"]
         self.assertIn("# Stats", raw)
+        self.assertIn("instantaneous_ops_per_sec:", raw)
         self.assertIn("sync_full:3", raw)
         self.assertIn("sync_partial_ok:1", raw)
         self.assertIn("sync_partial_err:2", raw)
@@ -31387,6 +31493,27 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             sum(self.fake.error_stats.values()), 1)
         tool("kv_del", {"key": "statsk"}, 10)
+        # A seeded sample 500 ms back, 100 commands
+        # behind, reports a live rate near 200/s (the
+        # asking INFO itself one more counted command
+        # in the endpoint); a reset clears the window
+        # and the rate reads 0 again.
+        self.fake.stats_ops_samples = [(
+            int(time.monotonic() * 1000) - 500,
+            self.fake.stats_commands_processed - 100)]
+        stats = tool("kv_info", {"section": "stats"}, 11)
+        self.assertEqual(
+            list(stats)[0], "instantaneous_ops_per_sec")
+        self.assertGreater(
+            stats["instantaneous_ops_per_sec"], 150)
+        self.assertLess(
+            stats["instantaneous_ops_per_sec"], 250)
+        self.assertEqual(
+            tool("kv_config_resetstat", {}, 12), "OK")
+        self.assertEqual(self.fake.stats_ops_samples, [])
+        self.assertEqual(
+            tool("kv_info", {"section": "stats"}, 13)
+            ["instantaneous_ops_per_sec"], 0)
 
     def test_info_clients_fake_audit_and_reset(self):
         # Against the fake (cinder 0.153.0 surface): the
@@ -32071,11 +32198,13 @@ class McpTests(unittest.TestCase):
             ["server", "clients", "stats", "keyspace",
              "replication", "commandstats", "latencystats",
              "errorstats"])
-        # Stats (sync 0.163.0, error replies 0.164.0,
-        # events 0.162.0): no sync served, no error
-        # answered, this INFO's own request read is
-        # counted, its reply write is not yet.
+        # Stats (ops rate 0.165.0, sync 0.163.0, error
+        # replies 0.164.0, events 0.162.0): window under
+        # 100 ms so the rate is 0, no sync served, no
+        # error answered, this INFO's own request read
+        # is counted, its reply write is not yet.
         self.assertEqual(info["stats"], {
+            "instantaneous_ops_per_sec": 0,
             "sync_full": 0, "sync_partial_ok": 0,
             "sync_partial_err": 0,
             "total_error_replies": 0,
@@ -32372,6 +32501,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
         self.fake.stats_error_replies = 4
+        self.fake.stats_ops_samples = [(0, 0)]
         self.assertGreater(self.fake.stats_keyspace_hits, 0)
         self.assertGreater(self.fake.stats_keyspace_misses, 0)
         self.fake.latency_samples = [(1700000000, 5)]
@@ -32402,7 +32532,9 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.fake.stats_reads_processed, 0)
         self.assertEqual(self.fake.stats_writes_processed, 1)
         # The sync counters (0.163.0) zeroed too, and
-        # total_error_replies (0.164.0) with them.
+        # total_error_replies (0.164.0) with them; the
+        # ops sample window (0.165.0) is cleared.
+        self.assertEqual(self.fake.stats_ops_samples, [])
         self.assertEqual(self.fake.stats_sync_full, 0)
         self.assertEqual(self.fake.stats_sync_partial_ok, 0)
         self.assertEqual(self.fake.stats_sync_partial_err, 0)
@@ -32530,6 +32662,12 @@ class McpTests(unittest.TestCase):
         self.fake.stats_sync_partial_err = 2
         # Matching the seeded errorstats sum (2 + 1).
         self.fake.stats_error_replies = 3
+        # A fresh ops sample, so the audit's INFO probe
+        # reads a deterministic 0 rate (window under
+        # 100 ms) whatever the clock did before.
+        self.fake.stats_ops_samples = [(
+            int(time.monotonic() * 1000),
+            self.fake.stats_commands_processed)]
         self.fake.commands.clear()
         text = self._call("prompts/get", 3, {
             "name": "write-safety",
@@ -32560,6 +32698,7 @@ class McpTests(unittest.TestCase):
                       "1 connection received, "
                       "27 network input bytes and "
                       "5 network output bytes, "
+                      "0 instantaneous ops per sec, "
                       "3 full syncs, 1 partial resync ok, "
                       "2 partial resyncs refused, "
                       "3 error replies, "
@@ -37789,6 +37928,7 @@ class McpTests(unittest.TestCase):
             r"total_writes_processed|"
             r"sync_full|sync_partial_ok|"
             r"sync_partial_err|"
+            r"instantaneous_ops_per_sec|"
             r"total_error_replies|"
             r"total_blocking_keys)"
             r":\d+",
@@ -54185,7 +54325,8 @@ class LiveCinderConfigTests(unittest.TestCase):
         expected_sections = ["server", "clients"]
         if "stats" in info:
             expected_sections.append("stats")
-            # Sync counters (0.163.0, when reported),
+            # Ops rate (0.165.0, when reported), sync
+            # counters (0.163.0, when reported),
             # total_error_replies (0.164.0, when
             # reported) and read/write events
             # (0.162.0): ints; events
@@ -54199,6 +54340,13 @@ class LiveCinderConfigTests(unittest.TestCase):
                         info["stats"][field], int)
                     self.assertGreaterEqual(
                         info["stats"][field], 0)
+            if "instantaneous_ops_per_sec" in info["stats"]:
+                self.assertIsInstance(
+                    info["stats"]
+                    ["instantaneous_ops_per_sec"], int)
+                self.assertGreaterEqual(
+                    info["stats"]
+                    ["instantaneous_ops_per_sec"], 0)
             if "total_error_replies" in info["stats"]:
                 self.assertIsInstance(
                     info["stats"]["total_error_replies"],
