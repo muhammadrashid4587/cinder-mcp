@@ -6633,7 +6633,14 @@ def _audit_config_resetstat(client, op):
     malformed omitted, never an invented zero. It
     is named exactly as reported: the probe's own
     cycles are in the rate's endpoint, as any
-    turn's are, so nothing is subtracted.
+    turn's are, so nothing is subtracted. The
+    stats instantaneous eventloop duration
+    average (instantaneous_eventloop_duration_usec;
+    cinder 0.171.0, live-verified) reads the same
+    ring, cleared too, named only when reported
+    cleanly — absent on cinder 0.170.0 and older,
+    malformed omitted, never an invented zero, and
+    named exactly as reported.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -6846,6 +6853,24 @@ def _audit_config_resetstat(client, op):
                     "cycles_per_sec"]))
         except ValueError:
             eventloop_cycles_rate = None
+    # Stats instantaneous eventloop duration
+    # average from the same probe (cinder 0.171.0,
+    # live-verified):
+    # instantaneous_eventloop_duration_usec, read
+    # off the same sample ring the reset clears.
+    # Named only when reported cleanly — absent
+    # (0.170.0 and older) or malformed gets no
+    # invented zero; named exactly as reported.
+    eventloop_duration_avg = None
+    if "instantaneous_eventloop_duration_usec" \
+            in fields:
+        try:
+            eventloop_duration_avg = max(
+                0, int(fields[
+                    "instantaneous_eventloop_"
+                    "duration_usec"]))
+        except ValueError:
+            eventloop_duration_avg = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -6856,7 +6881,8 @@ def _audit_config_resetstat(client, op):
             or eventloop_cycles is not None
             or eventloop_duration is not None
             or eventloop_cmd_duration is not None
-            or eventloop_cycles_rate is not None):
+            or eventloop_cycles_rate is not None
+            or eventloop_duration_avg is not None):
         bits = []
         if ops_rate is not None:
             bits.append(
@@ -6912,6 +6938,10 @@ def _audit_config_resetstat(client, op):
             bits.append(
                 "%d instantaneous eventloop cycles "
                 "per sec" % eventloop_cycles_rate)
+        if eventloop_duration_avg is not None:
+            bits.append(
+                "%d usec instantaneous eventloop "
+                "duration" % eventloop_duration_avg)
         stats_part = ", " + (
             ", ".join(bits[:-1])
             + (" and " if len(bits) > 1 else "")
@@ -7071,7 +7101,8 @@ def _audit_config_resetstat(client, op):
             or eventloop_cycles
             or eventloop_duration
             or eventloop_cmd_duration
-            or eventloop_cycles_rate):
+            or eventloop_cycles_rate
+            or eventloop_duration_avg):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
