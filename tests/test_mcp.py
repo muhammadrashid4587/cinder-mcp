@@ -1163,6 +1163,71 @@ class FakeCinder(threading.Thread):
             return duration // cycles
         return 0
 
+    def _command_readonly(self, cmd):
+        """Cinder's command_runs_during_write_pause:
+        a read, or an admin/connection command Redis
+        does not flag as a write. SORT / GEORADIUS
+        read unless they STORE, GETEX unless it sets
+        a TTL, CONFIG / SLOWLOG / LATENCY by
+        subcommand; everything else, EXEC and
+        unknown names included, is a write."""
+        name = cmd[0].upper()
+        if name in ("SORT", "GEORADIUS",
+                    "GEORADIUSBYMEMBER"):
+            return not any(
+                str(arg).upper() in ("STORE", "STOREDIST")
+                for arg in cmd[1:])
+        if name == "GETEX":
+            return not any(
+                str(arg).upper() in (
+                    "EX", "PX", "EXAT", "PXAT", "PERSIST")
+                for arg in cmd[2:])
+        if name == "CONFIG":
+            return len(cmd) > 1 and \
+                str(cmd[1]).upper() in ("GET", "HELP")
+        if name == "SLOWLOG":
+            return len(cmd) > 1 and \
+                str(cmd[1]).upper() in (
+                    "GET", "LEN", "HELP")
+        if name == "LATENCY":
+            return len(cmd) > 1 and \
+                str(cmd[1]).upper() in (
+                    "LATEST", "HISTORY", "GRAPH",
+                    "DOCTOR", "HISTOGRAM", "HELP")
+        return name in self._WRITE_PAUSE_READONLY
+
+    def _records_tracking(self, cmd, state):
+        """Cinder's command_records_tracking: does
+        this command's key lookups join the running
+        connection's tracked table (INFO stats
+        tracking_total_keys/items, cinder 0.172.0)?
+        A read-only data command — the readonly
+        list minus the admin/connection commands
+        and the key-name listings, whose replies
+        are not cached values — by a default-mode
+        tracking connection, with OPTIN/OPTOUT
+        gating through CLIENT CACHING."""
+        if not state.get("tracking") or \
+                state.get("bcast"):
+            return False
+        if state.get("optin") and \
+                state.get("caching") is not True:
+            return False
+        if state.get("optout") and \
+                state.get("caching") is False:
+            return False
+        if cmd[0].upper() in (
+                "PING", "ECHO", "QUIT", "SHUTDOWN",
+                "KEYS", "SCAN", "RANDOMKEY", "DBSIZE",
+                "INFO", "COMMAND", "SAVE", "BGSAVE",
+                "LASTSAVE", "MULTI", "DISCARD",
+                "WATCH", "UNWATCH", "SELECT", "RESET",
+                "AUTH", "HELLO", "CLIENT", "CONFIG",
+                "SLOWLOG", "LATENCY", "SYNC", "PSYNC",
+                "REPLICAOF", "EXEC"):
+            return False
+        return self._command_readonly(cmd)
+
     def _dispatch_tracked(self, cmd):
         """Dispatch one command and record what it changed, so
         WATCH versions track real changes. A SET-family or counter
@@ -1182,11 +1247,25 @@ class FakeCinder(threading.Thread):
         # fresh per command, as in cinder (0.144.0).
         self._local.stats_counting = True
         self._local.stats_last = None
+        # Tracked-read recording (cinder 0.172.0)
+        # is decided per command, as cinder's
+        # ctx_begin decides it; ctx_end consumes
+        # the CLIENT CACHING flag after one
+        # readonly command, CLIENT/admin commands
+        # in between not consuming it.
+        client_state = getattr(
+            self._local, "client", None) or {}
+        self._local.record_tracking = \
+            self._records_tracking(cmd, client_state)
         started = time.perf_counter()
         try:
             reply = self._dispatch(cmd)
         finally:
             self._local.stats_counting = False
+            self._local.record_tracking = False
+            if cmd[0].upper() != "CLIENT" and \
+                    self._command_readonly(cmd):
+                client_state["caching"] = None
         duration_us = int(
             (time.perf_counter() - started) * 1000000)
         self._slowlog_record(cmd, duration_us)
@@ -1243,22 +1322,64 @@ class FakeCinder(threading.Thread):
             # the same dispatch point, a plain counter
             # rather than a sum over the table above.
             self.stats_error_replies += 1
+        bumped = set()
         if not reply.startswith("-"):
             name = cmd[0].upper()
             if name in ("SETEX", "GETSET", "APPEND", "INCR",
                         "DECR", "INCRBY", "DECRBY"):
                 self._bump(cmd[1])
+                bumped.add(cmd[1])
             elif name == "SET":
                 # A SET that answers +OK wrote; an NX refusal or an
                 # XX miss answers nil and wrote nothing, so it
                 # bumps nothing, as in real cinder.
                 if reply == "+OK\r\n":
                     self._bump(cmd[1])
+                    bumped.add(cmd[1])
             elif name == "MSET":
                 if reply == "+OK\r\n":
                     for key in cmd[1::2]:
                         self._bump(key)
-        self._note_changes(before, self._fingerprint())
+                        bumped.add(key)
+        after = self._fingerprint()
+        self._note_changes(before, after)
+        # Invalidation (INFO stats
+        # tracking_total_keys/items, cinder
+        # 0.172.0): a key that really changed —
+        # fingerprint moved, vanished, or a
+        # SET-family write bumped it at the same
+        # value — leaves every default-mode
+        # tracking connection's table, the
+        # writer's own included unless it is
+        # NOLOOP; a flush clears every table
+        # whole. Prefixes (0.173.0) survive both.
+        # This fake sends no invalidation
+        # messages; only the table the totals
+        # count is modeled.
+        if not reply.startswith("-") and \
+                cmd[0].upper() in ("FLUSHALL",
+                                   "FLUSHDB"):
+            for c in self._clients.values():
+                if c.get("tracking") and not \
+                        c.get("bcast"):
+                    c["tracked_keys"] = set()
+        else:
+            changed = bumped | {
+                key for key, fp in after.items()
+                if before.get(key) != fp} | {
+                key for key in before
+                if key not in after}
+            if changed:
+                for c in self._clients.values():
+                    if not c.get("tracking") or \
+                            c.get("bcast"):
+                        continue
+                    if c is client_state and \
+                            c.get("noloop"):
+                        continue
+                    c.get("tracked_keys",
+                          set()).difference_update(
+                              changed)
         return reply
 
     def _count_lookup(self, key, hit):
@@ -1277,6 +1398,21 @@ class FakeCinder(threading.Thread):
             self.stats_keyspace_misses += 1
 
     def _get(self, key, touch=True):
+        # A read lookup by a default-mode tracking
+        # connection running a read-only data
+        # command joins its tracked table (INFO
+        # stats tracking_total_keys/items, cinder
+        # 0.172.0), misses included, as cinder's
+        # on_access hook records them; the gate is
+        # decided in _dispatch_tracked.
+        if getattr(self._local, "record_tracking",
+                   False):
+            client = getattr(
+                self._local, "client", None) or {}
+            if client.get("tracking") and not \
+                    client.get("bcast"):
+                client.setdefault(
+                    "tracked_keys", set()).add(key)
         entry = self.store.get(key)
         if entry is None:
             self._count_lookup(key, False)
@@ -1547,6 +1683,13 @@ class FakeCinder(threading.Thread):
             # CLIENT TRACKING / NO-EVICT / NO-TOUCH state
             # (cinder 0.136.0), dropped on RESET/disconnect.
             "tracking": False, "bcast": False, "prefixes": [],
+            # Default-mode tracked read keys (INFO
+            # stats tracking_total_keys/items, cinder
+            # 0.172.0; prefixes 0.173.0), recorded in
+            # _get while a read-only data command
+            # dispatches, dropped on invalidation,
+            # TRACKING OFF / re-ON, RESET, disconnect.
+            "tracked_keys": set(),
             "optin": False, "optout": False, "noloop": False,
             "redirect": -1, "caching": None,
             "no_evict": False, "no_touch": False,
@@ -1742,6 +1885,7 @@ class FakeCinder(threading.Thread):
                         state["tracking"] = False
                         state["bcast"] = False
                         state["prefixes"] = []
+                        state["tracked_keys"] = set()
                         state["optin"] = False
                         state["optout"] = False
                         state["noloop"] = False
@@ -1859,41 +2003,13 @@ class FakeCinder(threading.Thread):
                     "RESET"):
             return False
         if self._pause_write_only:
-            if name in ("SORT", "GEORADIUS",
-                        "GEORADIUSBYMEMBER"):
-                return any(
-                    str(arg).upper() in ("STORE", "STOREDIST")
-                    for arg in cmd[1:])
-            if name == "GETEX":
-                return any(
-                    str(arg).upper() in (
-                        "EX", "PX", "EXAT", "PXAT", "PERSIST")
-                    for arg in cmd[2:])
-            if name == "CONFIG":
-                # CONFIG GET / HELP are reads and answer
-                # during a WRITE pause; CONFIG SET and
-                # RESETSTAT are held like other writes
-                # (cinder 0.139.0, RESETSTAT 0.143.0).
-                return not (len(cmd) > 1 and str(cmd[1]).upper()
-                            in ("GET", "HELP"))
-            if name == "SLOWLOG":
-                # SLOWLOG GET / LEN / HELP are reads and
-                # answer during a WRITE pause; RESET is
-                # held like other writes (cinder 0.140.0).
-                return not (len(cmd) > 1 and str(cmd[1]).upper()
-                            in ("GET", "LEN", "HELP"))
-            if name == "LATENCY":
-                # LATENCY LATEST / HISTORY / GRAPH /
-                # DOCTOR / HISTOGRAM / HELP are reads and
-                # answer during a WRITE pause; RESET is
-                # held like other writes (cinder
-                # 0.141.0, HISTOGRAM 0.142.0).
-                return not (len(cmd) > 1 and str(cmd[1]).upper()
-                            in ("LATEST", "HISTORY", "GRAPH",
-                                "DOCTOR", "HISTOGRAM",
-                                "HELP"))
-            if name in self._WRITE_PAUSE_READONLY:
-                return False
+            # Reads answer during a WRITE pause
+            # (CONFIG GET/HELP, SLOWLOG GET/LEN/HELP
+            # and LATENCY reads included; their
+            # SET/RESET forms are held like other
+            # writes) — _command_readonly is
+            # cinder's list.
+            return not self._command_readonly(cmd)
         return True
 
     def _client_line(self, state):
@@ -2214,7 +2330,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.171.0")),
+                     ("version", self._bulk("0.173.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -2519,6 +2635,7 @@ class FakeCinder(threading.Thread):
                     state["tracking"] = False
                     state["bcast"] = False
                     state["prefixes"] = []
+                    state["tracked_keys"] = set()
                     state["optin"] = False
                     state["optout"] = False
                     state["noloop"] = False
@@ -2571,8 +2688,15 @@ class FakeCinder(threading.Thread):
                     redirect = -1
                 state["tracking"] = True
                 state["bcast"] = bcast
+                # A re-issued TRACKING ON drops the
+                # old table whole, as live; prefixes
+                # dedupe within the connection when
+                # parsed (tracking_total_prefixes,
+                # cinder 0.173.0).
+                state["tracked_keys"] = set()
                 state["prefixes"] = \
-                    prefixes if prefixes else \
+                    list(dict.fromkeys(prefixes)) \
+                    if prefixes else \
                     ([""] if bcast else [])
                 state["optin"] = optin
                 state["optout"] = optout
@@ -4566,7 +4690,9 @@ class FakeCinder(threading.Thread):
                 # The cycle rate's ring clears with
                 # the counter it samples (cinder
                 # 0.170.0), and the duration average
-                # read off it (0.171.0), as live.
+                # read off it (0.171.0), as live. The
+                # tracking totals (0.172.0/0.173.0)
+                # are state and stand, as live.
                 self.stats_cycles_samples = []
                 # Restart the in-progress cycle's
                 # clock at the reset (cinder
@@ -9361,8 +9487,18 @@ class FakeCinder(threading.Thread):
                 # 0.170.0's
                 # instantaneous_eventloop_cycles_per_sec
                 # and 0.171.0's
-                # instantaneous_eventloop_duration_usec
-                # last):
+                # instantaneous_eventloop_duration_usec,
+                # then 0.172.0's tracking_total_keys /
+                # tracking_total_items and 0.173.0's
+                # tracking_total_prefixes last): the
+                # CLIENT TRACKING table's size counted
+                # live off the connection table —
+                # distinct tracked read keys, the
+                # per-connection entries behind them,
+                # and distinct BCAST prefixes (the
+                # shared empty prefix included);
+                # state, so RESETSTAT leaves all
+                # three standing.
                 # third section after clients, in wire
                 # order. The asking INFO's request
                 # read and its own cycle are counted,
@@ -9388,6 +9524,9 @@ class FakeCinder(threading.Thread):
                     "per_sec:%d\r\n"
                     "instantaneous_eventloop_duration_"
                     "usec:%d\r\n"
+                    "tracking_total_keys:%d\r\n"
+                    "tracking_total_items:%d\r\n"
+                    "tracking_total_prefixes:%d\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -9404,7 +9543,30 @@ class FakeCinder(threading.Thread):
                         self.
                         _instantaneous_eventloop_cycles_per_sec(),
                         self.
-                        _instantaneous_eventloop_duration_usec())),
+                        _instantaneous_eventloop_duration_usec(),
+                        len(set().union(*[
+                            c.get("tracked_keys") or ()
+                            for c in
+                            self._clients.values()
+                            if not c.get("dead")
+                            and c.get("tracking")
+                            and not c.get("bcast")]
+                            or [()])),
+                        sum(len(c.get("tracked_keys")
+                                or ())
+                            for c in
+                            self._clients.values()
+                            if not c.get("dead")
+                            and c.get("tracking")
+                            and not c.get("bcast")),
+                        len(set().union(*[
+                            c.get("prefixes") or ()
+                            for c in
+                            self._clients.values()
+                            if not c.get("dead")
+                            and c.get("tracking")
+                            and c.get("bcast")]
+                            or [()])))),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -28797,7 +28959,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.171.0")
+        self.assertEqual(hello["version"], "0.173.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -31454,12 +31616,18 @@ class McpTests(unittest.TestCase):
         # live-verified)
         # instantaneous_eventloop_cycles_per_sec, then
         # (0.171.0, live-verified)
-        # instantaneous_eventloop_duration_usec, as
+        # instantaneous_eventloop_duration_usec, then
+        # (0.172.0, live-verified)
+        # tracking_total_keys / tracking_total_items,
+        # then (0.173.0, live-verified)
+        # tracking_total_prefixes, as
         # ints in wire order; a value that does not
         # parse stays the string sent. On cinder
-        # 0.170.0
+        # 0.172.0 tracking_total_prefixes is absent
+        # — not zeroed — as tracking_total_keys /
+        # tracking_total_items are on 0.171.0, as
         # instantaneous_eventloop_duration_usec is
-        # absent — not zeroed — as
+        # on 0.170.0, as
         # instantaneous_eventloop_cycles_per_sec is on
         # 0.169.0, as
         # eventloop_duration_cmd_sum is on 0.168.0,
@@ -31476,7 +31644,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.171.0\r\n"
+            "# Server\r\ncinder_version:0.173.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -31495,6 +31663,9 @@ class McpTests(unittest.TestCase):
             "11\r\n"
             "instantaneous_eventloop_duration_usec:"
             "29\r\n"
+            "tracking_total_keys:3\r\n"
+            "tracking_total_items:4\r\n"
+            "tracking_total_prefixes:2\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -31515,7 +31686,10 @@ class McpTests(unittest.TestCase):
             "instantaneous_eventloop_cycles_per_sec":
                 11,
             "instantaneous_eventloop_duration_usec":
-                29})
+                29,
+            "tracking_total_keys": 3,
+            "tracking_total_items": 4,
+            "tracking_total_prefixes": 2})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -31530,7 +31704,37 @@ class McpTests(unittest.TestCase):
              "eventloop_duration_sum",
              "eventloop_duration_cmd_sum",
              "instantaneous_eventloop_cycles_per_sec",
-             "instantaneous_eventloop_duration_usec"])
+             "instantaneous_eventloop_duration_usec",
+             "tracking_total_keys",
+             "tracking_total_items",
+             "tracking_total_prefixes"])
+        # cinder 0.172.0: tracking_total_keys /
+        # tracking_total_items present,
+        # tracking_total_prefixes absent — not
+        # zeroed.
+        stats_172 = _info_result(
+            "# Stats\r\n"
+            "instantaneous_eventloop_duration_usec:"
+            "29\r\n"
+            "tracking_total_keys:3\r\n"
+            "tracking_total_items:4\r\n",
+            section="stats")
+        self.assertEqual(stats_172, {
+            "instantaneous_eventloop_duration_usec":
+                29,
+            "tracking_total_keys": 3,
+            "tracking_total_items": 4})
+        # cinder 0.171.0: the section ends at
+        # instantaneous_eventloop_duration_usec;
+        # no tracking totals — not zeroed.
+        self.assertEqual(
+            _info_result(
+                "# Stats\r\n"
+                "instantaneous_eventloop_duration_usec:"
+                "29\r\n",
+                section="stats"),
+            {"instantaneous_eventloop_duration_usec":
+                29})
         # cinder 0.170.0:
         # instantaneous_eventloop_cycles_per_sec
         # present,
@@ -31752,7 +31956,10 @@ class McpTests(unittest.TestCase):
                 "instantaneous_eventloop_cycles_per_sec:"
                 "many\r\n"
                 "instantaneous_eventloop_duration_usec:"
-                "many\r\n",
+                "many\r\n"
+                "tracking_total_keys:many\r\n"
+                "tracking_total_items:4\r\n"
+                "tracking_total_prefixes:many\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -31769,7 +31976,10 @@ class McpTests(unittest.TestCase):
              "instantaneous_eventloop_cycles_per_sec":
                  "many",
              "instantaneous_eventloop_duration_usec":
-                 "many"})
+                 "many",
+             "tracking_total_keys": "many",
+             "tracking_total_items": 4,
+             "tracking_total_prefixes": "many"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -32081,9 +32291,58 @@ class McpTests(unittest.TestCase):
             "total_reads_processed:41\r\n")
         self.assertNotIn("eventloop", text)
         self.assertIn("40 read events", text)
+        # Tracking totals (tracking_total_keys /
+        # tracking_total_items cinder 0.172.0,
+        # tracking_total_prefixes 0.173.0) are
+        # state, named as standing under the
+        # reset, exactly as reported (the probe
+        # neither tracks nor broadcasts);
+        # absent or malformed omitted, never
+        # zeroed, and they never make a reset
+        # caution on their own — the audit stub
+        # above always holds commands, so a lone
+        # clean trio still names all three.
+        text = audit(
+            "# Stats\r\n"
+            "tracking_total_keys:3\r\n"
+            "tracking_total_items:4\r\n"
+            "tracking_total_prefixes:2\r\n")
+        self.assertIn(
+            "INFO stats tracking state stands "
+            "(resetstat does not zero it): "
+            "3 tracking total keys, "
+            "4 tracking total items, "
+            "2 tracking total prefixes", text)
+        text = audit(
+            "# Stats\r\n"
+            "tracking_total_keys:1\r\n"
+            "tracking_total_items:1\r\n"
+            "tracking_total_prefixes:1\r\n")
+        self.assertIn(
+            "1 tracking total key, "
+            "1 tracking total item, "
+            "1 tracking total prefix", text)
+        # cinder 0.172.0: no prefixes line, no
+        # invented zero for it.
+        text = audit(
+            "# Stats\r\n"
+            "tracking_total_keys:3\r\n"
+            "tracking_total_items:4\r\n")
+        self.assertIn("3 tracking total keys", text)
+        self.assertNotIn("tracking total prefix", text)
+        text = audit(
+            "# Stats\r\n"
+            "tracking_total_keys:many\r\n"
+            "tracking_total_items:4\r\n"
+            "tracking_total_prefixes:many\r\n")
+        self.assertNotIn("tracking total key", text)
+        self.assertIn("4 tracking total items", text)
+        self.assertNotIn("tracking total prefix", text)
+        text = audit("# Stats\r\n")
+        self.assertNotIn("tracking state stands", text)
 
     def test_info_stats_fake_resource_and_reset(self):
-        # Against the fake (cinder 0.171.0 surface): after
+        # Against the fake (cinder 0.173.0 surface): after
         # a reset, INFO stats reads ops 0, kbps
         # 0.00/0.00, sync 0/0/0,
         # error replies 0, events 1/1,
@@ -32095,7 +32354,12 @@ class McpTests(unittest.TestCase):
         # instantaneous_eventloop_cycles_per_sec of
         # 0 and an
         # instantaneous_eventloop_duration_usec of 0,
-        # their ring cleared with the counters
+        # their ring cleared with the counters, and
+        # tracking_total_keys / tracking_total_items /
+        # tracking_total_prefixes of 0 (0.172.0 /
+        # 0.173.0; state the reset leaves standing —
+        # the tracking scenario itself is
+        # test_info_stats_tracking_totals_fake),
         # (both sums seeded
         # large before the reset, so small readings
         # prove the zeroing; the asking INFO's own
@@ -32156,7 +32420,10 @@ class McpTests(unittest.TestCase):
              "instantaneous_eventloop_cycles_per_sec":
                  0,
              "instantaneous_eventloop_duration_usec":
-                 0})
+                 0,
+             "tracking_total_keys": 0,
+             "tracking_total_items": 0,
+             "tracking_total_prefixes": 0})
         self.fake.stats_sync_full = 3
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
@@ -32200,7 +32467,10 @@ class McpTests(unittest.TestCase):
              "instantaneous_eventloop_cycles_per_sec":
                  0,
              "instantaneous_eventloop_duration_usec":
-                 0})
+                 0,
+             "tracking_total_keys": 0,
+             "tracking_total_items": 0,
+             "tracking_total_prefixes": 0})
         both = tool("kv_info", {
             "sections": ["keyspace", "stats", "clients"]}, 6)
         self.assertEqual(
@@ -32229,6 +32499,10 @@ class McpTests(unittest.TestCase):
         self.assertIn(
             "instantaneous_eventloop_duration_usec:",
             raw)
+        self.assertIn("tracking_total_keys:0", raw)
+        self.assertIn("tracking_total_items:0", raw)
+        self.assertIn(
+            "tracking_total_prefixes:0", raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -32290,8 +32564,10 @@ class McpTests(unittest.TestCase):
             - 2500)]
         stats = tool("kv_info", {"section": "stats"}, 16)
         self.assertEqual(
-            list(stats)[-1],
-            "instantaneous_eventloop_duration_usec")
+            list(stats)[-3:],
+            ["tracking_total_keys",
+             "tracking_total_items",
+             "tracking_total_prefixes"])
         self.assertGreater(
             stats["instantaneous_eventloop_cycles_"
                   "per_sec"], 80)
@@ -32324,6 +32600,197 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             after_reset["instantaneous_eventloop_"
                         "duration_usec"], 0)
+
+    def test_info_stats_tracking_totals_fake(self):
+        # Against the fake (cinder 0.173.0 surface):
+        # tracking_total_keys / tracking_total_items
+        # (0.172.0) and tracking_total_prefixes
+        # (0.173.0), last in stats, counted live off
+        # the connection table — distinct tracked
+        # read keys (misses included, a re-read
+        # counting once), the per-connection entries
+        # behind them (a key two connections track
+        # counting twice), and distinct BCAST
+        # prefixes (duplicates within and across
+        # connections counting once, the shared
+        # empty prefix included); BCAST reads record
+        # nothing, OPTIN records only after CLIENT
+        # CACHING YES, OPTOUT only until CACHING NO;
+        # RESETSTAT leaves all three standing, a
+        # real change invalidates the key out of
+        # both key totals, FLUSHALL clears them but
+        # not the prefixes, and TRACKING OFF /
+        # disconnect drop a connection's entries.
+        # The write-safety audit names them as
+        # standing. Live-verified against archived
+        # cinder 0.173.0 (0.172.0 without prefixes,
+        # 0.171.0 without any of the three).
+        def tool(name, arguments, msg_id=1):
+            reply = self._call("tools/call", msg_id, {
+                "name": name, "arguments": arguments})
+            self.assertNotIn("error", reply,
+                             (name, arguments))
+            text = reply["result"]["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+        def totals(msg_id):
+            stats = tool("kv_info",
+                         {"section": "stats"}, msg_id)
+            return (stats["tracking_total_keys"],
+                    stats["tracking_total_items"],
+                    stats["tracking_total_prefixes"])
+        class Raw:
+            def __init__(self, port):
+                self.sock = socket.create_connection(
+                    ("127.0.0.1", port), timeout=5)
+                self.file = self.sock.makefile("rb")
+            def cmd(self, *args):
+                out = b"*%d\r\n" % len(args)
+                for arg in args:
+                    arg = arg.encode()
+                    out += b"$%d\r\n%s\r\n" % (
+                        len(arg), arg)
+                self.sock.sendall(out)
+                return self._read()
+            def _read(self):
+                line = self.file.readline().rstrip(
+                    b"\r\n")
+                kind, rest = line[:1], line[1:]
+                if kind == b"+":
+                    return rest.decode()
+                if kind == b":":
+                    return int(rest)
+                if kind == b"$":
+                    count = int(rest)
+                    if count == -1:
+                        return None
+                    return self.file.read(
+                        count + 2)[:count].decode()
+                raise AssertionError(line)
+            def close(self):
+                self.file.close()
+                self.sock.close()
+        tool("kv_set", {"key": "trk:k1", "value": "v1"}, 1)
+        tool("kv_set", {"key": "trk:k2", "value": "v2"}, 2)
+        self.assertEqual(totals(3), (0, 0, 0))
+        a = Raw(self.fake.port)
+        b = Raw(self.fake.port)
+        bc = Raw(self.fake.port)
+        bc2 = Raw(self.fake.port)
+        try:
+            self.assertEqual(
+                a.cmd("CLIENT", "TRACKING", "ON"), "OK")
+            self.assertEqual(
+                b.cmd("CLIENT", "TRACKING", "ON"), "OK")
+            self.assertEqual(a.cmd("GET", "trk:k1"), "v1")
+            self.assertEqual(a.cmd("GET", "trk:k2"), "v2")
+            self.assertIsNone(a.cmd("GET", "trk:nope"))
+            self.assertEqual(a.cmd("GET", "trk:k1"), "v1")
+            self.assertEqual(b.cmd("GET", "trk:k1"), "v1")
+            self.assertEqual(totals(4), (3, 4, 0))
+            self.assertEqual(bc.cmd(
+                "CLIENT", "TRACKING", "ON", "BCAST",
+                "PREFIX", "user:", "PREFIX", "user:",
+                "PREFIX", "order:"), "OK")
+            self.assertEqual(bc2.cmd(
+                "CLIENT", "TRACKING", "ON", "BCAST"),
+                "OK")
+            self.assertEqual(totals(5), (3, 4, 3))
+            self.assertEqual(bc.cmd("GET", "trk:k1"),
+                             "v1")
+            self.assertEqual(totals(6), (3, 4, 3))
+            # The audit names them as standing, and
+            # RESETSTAT leaves them alone.
+            text = self._call("prompts/get", 7, {
+                "name": "write-safety", "arguments": {
+                    "plan": json.dumps(
+                        [{"op": "kv_config_resetstat"}])}},
+            )["result"]["messages"][0]["content"]["text"]
+            self.assertIn(
+                "INFO stats tracking state stands "
+                "(resetstat does not zero it): "
+                "3 tracking total keys, "
+                "4 tracking total items, "
+                "3 tracking total prefixes", text)
+            self.assertEqual(
+                tool("kv_config_resetstat", {}, 8), "OK")
+            self.assertEqual(totals(9), (3, 4, 3))
+            # A real change invalidates trk:k1 out of
+            # both A and B; prefixes stand.
+            tool("kv_set",
+                 {"key": "trk:k1", "value": "v9"}, 10)
+            self.assertEqual(totals(11), (2, 2, 3))
+            # OPTIN records only the CACHING YES read.
+            o = Raw(self.fake.port)
+            try:
+                self.assertEqual(o.cmd(
+                    "CLIENT", "TRACKING", "ON", "OPTIN"),
+                    "OK")
+                self.assertEqual(
+                    o.cmd("GET", "trk:k2"), "v2")
+                self.assertEqual(totals(12), (2, 2, 3))
+                self.assertEqual(
+                    o.cmd("CLIENT", "CACHING", "YES"),
+                    "OK")
+                self.assertEqual(
+                    o.cmd("GET", "trk:k2"), "v2")
+                self.assertEqual(totals(13), (2, 3, 3))
+            finally:
+                o.close()
+            # OPTOUT records until CACHING NO; the
+            # flag is consumed by one readonly
+            # command, so the next read records
+            # again — then TRACKING OFF drops the
+            # connection's entries whole. (The OPTIN
+            # connection above has disconnected, so
+            # its item is gone by now.)
+            deadline = time.time() + 5
+            while totals(14) != (2, 2, 3):
+                self.assertLess(time.time(), deadline)
+                time.sleep(0.01)
+            q = Raw(self.fake.port)
+            try:
+                self.assertEqual(q.cmd(
+                    "CLIENT", "TRACKING", "ON", "OPTOUT"),
+                    "OK")
+                self.assertEqual(
+                    q.cmd("GET", "trk:k1"), "v9")
+                self.assertEqual(totals(15), (3, 3, 3))
+                self.assertEqual(
+                    q.cmd("CLIENT", "CACHING", "NO"),
+                    "OK")
+                self.assertIsNone(
+                    q.cmd("GET", "trk:nope2"))
+                self.assertEqual(totals(16), (3, 3, 3))
+                self.assertIsNone(
+                    q.cmd("GET", "trk:nope2"))
+                self.assertEqual(totals(17), (4, 4, 3))
+                self.assertEqual(q.cmd(
+                    "CLIENT", "TRACKING", "OFF"), "OK")
+                self.assertEqual(totals(18), (2, 2, 3))
+            finally:
+                q.close()
+            # FLUSHALL clears keys/items, not
+            # prefixes; TRACKING OFF and disconnect
+            # drop the prefix entries.
+            tool("kv_flushall", {}, 19)
+            self.assertEqual(totals(20), (0, 0, 3))
+            self.assertEqual(a.cmd(
+                "CLIENT", "TRACKING", "OFF"), "OK")
+            self.assertEqual(bc.cmd(
+                "CLIENT", "TRACKING", "OFF"), "OK")
+            self.assertEqual(totals(21), (0, 0, 1))
+        finally:
+            a.close()
+            b.close()
+            bc.close()
+            bc2.close()
+        deadline = time.time() + 5
+        while totals(22) != (0, 0, 0):
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.01)
 
     def test_info_clients_fake_audit_and_reset(self):
         # Against the fake (cinder 0.153.0 surface): the
@@ -33014,7 +33481,8 @@ class McpTests(unittest.TestCase):
         # eventloop duration 0.168.0, eventloop
         # command duration 0.169.0, instantaneous
         # eventloop cycle rate 0.170.0, instantaneous
-        # eventloop duration 0.171.0): window
+        # eventloop duration 0.171.0, tracking totals
+        # 0.172.0/0.173.0): window
         # under 100 ms so rates are 0, no sync served,
         # no error answered, this INFO's own request
         # read is counted, its reply write is not yet,
@@ -33027,7 +33495,9 @@ class McpTests(unittest.TestCase):
         # yet, so the command sum is 0 as live, and
         # the cycle-rate window is under 100 ms, so
         # that rate and the duration average read
-        # off the same ring are 0 too.
+        # off the same ring are 0 too, and nobody
+        # tracks or broadcasts, so the tracking
+        # totals are 0.
         self.assertEqual(info["stats"], {
             "instantaneous_ops_per_sec": 0,
             "instantaneous_input_kbps": 0.0,
@@ -33043,7 +33513,10 @@ class McpTests(unittest.TestCase):
             "instantaneous_eventloop_cycles_per_sec":
                 0,
             "instantaneous_eventloop_duration_usec":
-                0})
+                0,
+            "tracking_total_keys": 0,
+            "tracking_total_items": 0,
+            "tracking_total_prefixes": 0})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -38827,6 +39300,9 @@ class McpTests(unittest.TestCase):
             r"eventloop_duration_cmd_sum|"
             r"instantaneous_eventloop_cycles_per_sec|"
             r"instantaneous_eventloop_duration_usec|"
+            r"tracking_total_keys|"
+            r"tracking_total_items|"
+            r"tracking_total_prefixes|"
             r"total_blocking_keys)"
             r":[\d.]+",
             r"\1:N", text)
@@ -55236,7 +55712,11 @@ class LiveCinderConfigTests(unittest.TestCase):
             # instantaneous_eventloop_cycles_per_sec
             # (0.170.0, when reported) and
             # instantaneous_eventloop_duration_usec
-            # (0.171.0, when reported): ints; events
+            # (0.171.0, when reported) and
+            # tracking_total_keys /
+            # tracking_total_items (0.172.0, when
+            # reported) and tracking_total_prefixes
+            # (0.173.0, when reported): ints; events
             # both held by now, this INFO's request read
             # included and its reply write not yet.
             for field in ("sync_full",
@@ -55330,6 +55810,23 @@ class LiveCinderConfigTests(unittest.TestCase):
                     info["stats"][
                         "instantaneous_eventloop_"
                         "duration_usec"], 0)
+            for field in ("tracking_total_keys",
+                          "tracking_total_items",
+                          "tracking_total_prefixes"):
+                if field in info["stats"]:
+                    self.assertIsInstance(
+                        info["stats"][field], int)
+                    # Live CLIENT TRACKING table size;
+                    # items cover keys (each distinct
+                    # key has at least one entry).
+                    self.assertGreaterEqual(
+                        info["stats"][field], 0)
+            if "tracking_total_keys" in info["stats"] \
+                    and "tracking_total_items" in \
+                    info["stats"]:
+                self.assertGreaterEqual(
+                    info["stats"]["tracking_total_items"],
+                    info["stats"]["tracking_total_keys"])
         expected_sections += [
             "keyspace", "replication", "commandstats",
             "latencystats", "errorstats"]

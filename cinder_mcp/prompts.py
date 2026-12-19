@@ -6640,7 +6640,19 @@ def _audit_config_resetstat(client, op):
     ring, cleared too, named only when reported
     cleanly — absent on cinder 0.170.0 and older,
     malformed omitted, never an invented zero, and
-    named exactly as reported.
+    named exactly as reported. The stats tracking
+    totals (tracking_total_keys /
+    tracking_total_items, cinder 0.172.0,
+    live-verified; tracking_total_prefixes,
+    cinder 0.173.0, live-verified) are live state,
+    not statistics, so the reset leaves them
+    standing, as it leaves tracking_clients; when
+    the probe reports them cleanly the audit names
+    them as standing (the probe neither tracks nor
+    broadcasts, so nothing is subtracted), and an
+    absent (tracking_total_prefixes on 0.172.0,
+    the keys/items pair on 0.171.0 and older) or
+    malformed field is omitted, never zeroed.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7075,6 +7087,44 @@ def _audit_config_resetstat(client, op):
                 % (max(0, connected - 1),
                    "" if max(0, connected - 1) == 1 else "s",
                    blocked, tracking_part))
+    # Stats tracking totals held before the audit,
+    # from the same probe (tracking_total_keys /
+    # tracking_total_items cinder 0.172.0,
+    # tracking_total_prefixes 0.173.0, both
+    # live-verified): the CLIENT TRACKING table's
+    # size, live state the reset does not zero, as
+    # with tracking_clients. Named as standing only
+    # when reported cleanly — absent
+    # (tracking_total_prefixes on 0.172.0, the
+    # keys/items pair on 0.171.0 and older) or
+    # malformed gets no invented zero. The probe
+    # neither tracks nor broadcasts, so no
+    # subtraction.
+    tracking_totals_part = ""
+    tracking_bits = []
+    for field, one, many in (
+            ("tracking_total_keys",
+             "tracking total key",
+             "tracking total keys"),
+            ("tracking_total_items",
+             "tracking total item",
+             "tracking total items"),
+            ("tracking_total_prefixes",
+             "tracking total prefix",
+             "tracking total prefixes")):
+        if field in fields:
+            try:
+                count = int(fields[field])
+            except ValueError:
+                count = -1
+            if count >= 0:
+                tracking_bits.append("%d %s" % (
+                    count, one if count == 1 else many))
+    if tracking_bits:
+        tracking_totals_part = (
+            "; INFO stats tracking state stands "
+            "(resetstat does not zero it): "
+            + ", ".join(tracking_bits))
     histogram = client.command("LATENCY", "HISTOGRAM") or []
     hist_commands = 0
     hist_calls = 0
@@ -7125,7 +7175,8 @@ def _audit_config_resetstat(client, op):
         + ", this audit's own probes "
         "excluded; no key changes, and the slow log and "
         "latency samples stand (they have their own "
-        "RESETs)" + clients_part)
+        "RESETs)" + clients_part
+        + tracking_totals_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,
