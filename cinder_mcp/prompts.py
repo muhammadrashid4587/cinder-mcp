@@ -6718,6 +6718,18 @@ def _audit_config_resetstat(client, op):
     omitted, never an invented zero; the INFO
     probe saves nothing, so nothing is
     subtracted, and last-save state stands.
+    The stats changes since last save
+    (rdb_changes_since_last_save; cinder
+    0.180.0, live-verified), mutating commands
+    propagated since the last snapshot that
+    landed, is persistence state, not a
+    statistic, so the reset leaves it
+    standing; named as standing only when
+    reported cleanly — absent on cinder
+    0.179.0 and older, malformed omitted,
+    never an invented zero; the INFO probe
+    mutates nothing, so nothing is
+    subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7070,6 +7082,29 @@ def _audit_config_resetstat(client, op):
                 0, int(fields["rdb_saves"]))
         except ValueError:
             rdb_saves = None
+    # Stats changes since last save from the
+    # same probe (cinder 0.180.0,
+    # live-verified):
+    # rdb_changes_since_last_save, last in
+    # stats after rdb_saves — mutating
+    # commands propagated since the last
+    # snapshot that landed. Persistence
+    # state, not a statistic: the reset
+    # leaves it standing (only a landed
+    # SAVE/BGSAVE clears it), so it is named
+    # apart from the zeroed statistics
+    # below, only when reported cleanly —
+    # absent (0.179.0 and older) or
+    # malformed gets no invented zero. The
+    # INFO probe mutates nothing, so no
+    # subtraction.
+    rdb_changes = None
+    if "rdb_changes_since_last_save" in fields:
+        try:
+            rdb_changes = max(0, int(fields[
+                "rdb_changes_since_last_save"]))
+        except ValueError:
+            rdb_changes = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7362,6 +7397,17 @@ def _audit_config_resetstat(client, op):
             "; INFO stats tracking state stands "
             "(resetstat does not zero it): "
             + ", ".join(tracking_bits))
+    rdb_changes_part = ""
+    if rdb_changes is not None:
+        rdb_changes_part = (
+            "; INFO stats rdb changes since "
+            "last save stand (resetstat does "
+            "not zero it; persistence state, "
+            "not a statistic): %d change%s "
+            "since the last snapshot that "
+            "landed" % (
+                rdb_changes,
+                "" if rdb_changes == 1 else "s"))
     concurrent_peak_part = ""
     if concurrent_peak is not None:
         concurrent_peak_part = (
@@ -7428,7 +7474,8 @@ def _audit_config_resetstat(client, op):
         "latency samples stand (they have their own "
         "RESETs)" + clients_part
         + tracking_totals_part
-        + concurrent_peak_part)
+        + concurrent_peak_part
+        + rdb_changes_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,
