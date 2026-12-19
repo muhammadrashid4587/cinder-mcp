@@ -6670,6 +6670,17 @@ def _audit_config_resetstat(client, op):
     cleanly — absent on cinder 0.174.0 and older,
     malformed omitted, never an invented zero;
     the INFO probe restores nothing, so nothing
+    is subtracted. The stats replication
+    network byte counters
+    (total_net_repl_input_bytes /
+    total_net_repl_output_bytes; cinder 0.176.0,
+    live-verified), the replication share of
+    the server net byte counters, are zeroed
+    too, named only when reported cleanly —
+    absent on cinder 0.175.0 and older,
+    malformed omitted, never an invented zero;
+    the INFO probe is a normal client, so its
+    bytes count in the totals only and nothing
     is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
@@ -6922,8 +6933,8 @@ def _audit_config_resetstat(client, op):
     # from the same probe (cinder 0.175.0,
     # live-verified): dump_payload_sanitizations,
     # client RESTORE payloads put through deep
-    # whole-payload validation, last in stats
-    # and zeroed by the reset. Named only when
+    # whole-payload validation, zeroed by the
+    # reset. Named only when
     # reported cleanly — absent (0.174.0 and
     # older) or malformed gets no invented
     # zero. The INFO probe restores nothing, so
@@ -6936,6 +6947,32 @@ def _audit_config_resetstat(client, op):
                     "dump_payload_sanitizations"]))
         except ValueError:
             dump_payload_sanitizations = None
+    # Stats replication network byte counters
+    # from the same probe (cinder 0.176.0,
+    # live-verified): total_net_repl_input_bytes
+    # / total_net_repl_output_bytes, the
+    # replication share of the server net byte
+    # counters, last in stats and zeroed by the
+    # reset. Named only when reported cleanly
+    # — absent (0.175.0 and older) or malformed
+    # gets no invented zero. The INFO probe is
+    # a normal client, so no subtraction.
+    repl_input_bytes = None
+    if "total_net_repl_input_bytes" in fields:
+        try:
+            repl_input_bytes = max(
+                0, int(fields[
+                    "total_net_repl_input_bytes"]))
+        except ValueError:
+            repl_input_bytes = None
+    repl_output_bytes = None
+    if "total_net_repl_output_bytes" in fields:
+        try:
+            repl_output_bytes = max(
+                0, int(fields[
+                    "total_net_repl_output_bytes"]))
+        except ValueError:
+            repl_output_bytes = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -6950,7 +6987,9 @@ def _audit_config_resetstat(client, op):
             or eventloop_duration_avg is not None
             or unexpected_error_replies is not None
             or dump_payload_sanitizations
-            is not None):
+            is not None
+            or repl_input_bytes is not None
+            or repl_output_bytes is not None):
         bits = []
         if ops_rate is not None:
             bits.append(
@@ -7021,6 +7060,18 @@ def _audit_config_resetstat(client, op):
                 "%d dump payload sanitization%s" % (
                     dump_payload_sanitizations,
                     "" if dump_payload_sanitizations == 1
+                    else "s"))
+        if repl_input_bytes is not None:
+            bits.append(
+                "%d replication input byte%s" % (
+                    repl_input_bytes,
+                    "" if repl_input_bytes == 1
+                    else "s"))
+        if repl_output_bytes is not None:
+            bits.append(
+                "%d replication output byte%s" % (
+                    repl_output_bytes,
+                    "" if repl_output_bytes == 1
                     else "s"))
         stats_part = ", " + (
             ", ".join(bits[:-1])
@@ -7222,7 +7273,9 @@ def _audit_config_resetstat(client, op):
             or eventloop_cycles_rate
             or eventloop_duration_avg
             or unexpected_error_replies
-            or dump_payload_sanitizations):
+            or dump_payload_sanitizations
+            or repl_input_bytes
+            or repl_output_bytes):
         return "safe", (
             "kv_config_resetstat — no-op, no statistics "
             "are held now beyond this audit's own probes")
