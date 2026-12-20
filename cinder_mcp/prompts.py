@@ -6741,7 +6741,25 @@ def _audit_config_resetstat(client, op):
     malformed or below -1 omitted, never an
     invented zero, and -1 named as -1, not
     clamped; the INFO probe saves nothing,
-    so nothing is subtracted.
+    so nothing is subtracted. The stats
+    current bgsave time
+    (rdb_current_bgsave_time_sec; cinder
+    0.182.0), how long the BGSAVE now in
+    progress has been running in whole
+    seconds, -1 when none is in progress,
+    is persistence state, not a statistic,
+    so the reset leaves it standing — an
+    in-flight BGSAVE's clock keeps running
+    through the reset; named as standing
+    only when reported cleanly — absent on
+    cinder 0.181.0 and older, malformed or
+    below -1 omitted, never an invented
+    zero, and -1 named as -1, not clamped;
+    the INFO probe saves nothing, so
+    nothing is subtracted, and the value
+    is named exactly as reported, since an
+    in-flight clock ticks on and may have
+    finished since the probe.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7144,6 +7162,37 @@ def _audit_config_resetstat(client, op):
                 rdb_last_bgsave_time = None
         except ValueError:
             rdb_last_bgsave_time = None
+    # Stats current bgsave time from the
+    # same probe (cinder 0.182.0):
+    # rdb_current_bgsave_time_sec, last in
+    # stats after rdb_last_bgsave_time_sec
+    # — how long the BGSAVE now in
+    # progress has been running in whole
+    # seconds, -1 when none is in progress
+    # (0 through its first second; a SAVE
+    # does not start it; a finished BGSAVE,
+    # landed or failed, returns it to -1).
+    # Persistence state, not a statistic:
+    # the reset leaves it standing and an
+    # in-flight clock keeps running through
+    # it, so it is named apart from the
+    # zeroed statistics below, only when
+    # reported cleanly — absent (0.181.0
+    # and older), malformed or below -1
+    # gets no invented zero, and -1 is
+    # named as -1, never clamped to 0. The
+    # INFO probe saves nothing, so no
+    # subtraction; named exactly as
+    # reported, since the clock ticks on.
+    rdb_current_bgsave_time = None
+    if "rdb_current_bgsave_time_sec" in fields:
+        try:
+            rdb_current_bgsave_time = int(fields[
+                "rdb_current_bgsave_time_sec"])
+            if rdb_current_bgsave_time < -1:
+                rdb_current_bgsave_time = None
+        except ValueError:
+            rdb_current_bgsave_time = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7463,6 +7512,22 @@ def _audit_config_resetstat(client, op):
             "stands (resetstat does not zero "
             "it; persistence state, not a "
             "statistic): " + held)
+    rdb_current_bgsave_part = ""
+    if rdb_current_bgsave_time is not None:
+        if rdb_current_bgsave_time == -1:
+            held = ("-1 (no BGSAVE is in "
+                    "progress)")
+        else:
+            held = ("%d second%s elapsed on "
+                    "the BGSAVE in progress" % (
+                        rdb_current_bgsave_time,
+                        "" if rdb_current_bgsave_time == 1
+                        else "s"))
+        rdb_current_bgsave_part = (
+            "; INFO stats rdb current bgsave "
+            "time stands (resetstat does not "
+            "zero it; persistence state, not "
+            "a statistic): " + held)
     concurrent_peak_part = ""
     if concurrent_peak is not None:
         concurrent_peak_part = (
@@ -7531,7 +7596,8 @@ def _audit_config_resetstat(client, op):
         + tracking_totals_part
         + concurrent_peak_part
         + rdb_changes_part
-        + rdb_last_bgsave_part)
+        + rdb_last_bgsave_part
+        + rdb_current_bgsave_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,

@@ -793,6 +793,27 @@ class FakeCinder(threading.Thread):
         # cannot fail or be refused, so the
         # failed/refused halves are live-only.
         self.stats_rdb_last_bgsave_time_sec = -1
+        # INFO stats current bgsave time
+        # (cinder 0.182.0):
+        # rdb_current_bgsave_time_sec, last in
+        # wire order after
+        # rdb_last_bgsave_time_sec — how long
+        # the BGSAVE now in progress has been
+        # running in whole seconds, -1 when
+        # none is in progress (0 through its
+        # first second). A SAVE does not start
+        # it; this fake's BGSAVE lands at
+        # once, so it is never in flight here
+        # and reads -1 fresh, after a SAVE
+        # and after a BGSAVE alike — a test
+        # seeds a non-negative value to stand
+        # for an in-flight BGSAVE, which a
+        # BGSAVE finishing here returns to
+        # -1. Persistence state, not a
+        # statistic: RESETSTAT leaves it
+        # standing, an in-flight clock
+        # keeping running through the reset.
+        self.stats_rdb_current_bgsave_time_sec = -1
         # Connection ids for HELLO, handed out per connection.
         # Handler threads race to take the next id, so the
         # handout (and registration in _clients below, which
@@ -2527,7 +2548,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.181.0")),
+                     ("version", self._bulk("0.182.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4893,7 +4914,9 @@ class FakeCinder(threading.Thread):
                 # rdb_changes_since_last_save
                 # (0.180.0) and
                 # rdb_last_bgsave_time_sec
-                # (0.181.0) stand too: persistence
+                # (0.181.0) and
+                # rdb_current_bgsave_time_sec
+                # (0.182.0) stand too: persistence
                 # state, not statistics.
                 self.stats_rdb_saves = 0
                 self.stats_ops_samples = []
@@ -8043,7 +8066,9 @@ class FakeCinder(threading.Thread):
             # (0.180.0) clears. A synchronous
             # SAVE is not a background save, so
             # rdb_last_bgsave_time_sec (0.181.0)
-            # does not move.
+            # does not move and
+            # rdb_current_bgsave_time_sec
+            # (0.182.0) is not started.
             self.stats_rdb_saves += 1
             self.stats_rdb_changes_since_last_save = 0
             return "+OK\r\n"
@@ -8062,10 +8087,16 @@ class FakeCinder(threading.Thread):
             # records the finished BGSAVE's whole
             # seconds — 0 for this at-once save,
             # where live it is -1 until the
-            # worker finishes, then the span.
+            # worker finishes, then the span —
+            # and rdb_current_bgsave_time_sec
+            # (0.182.0) returns to -1, no BGSAVE
+            # being in progress once it lands,
+            # where live it counts the in-flight
+            # worker's elapsed whole seconds.
             self.stats_rdb_saves += 1
             self.stats_rdb_changes_since_last_save = 0
             self.stats_rdb_last_bgsave_time_sec = 0
+            self.stats_rdb_current_bgsave_time_sec = -1
             return "+Background saving started\r\n"
         elif name in ("FLUSHDB", "FLUSHALL"):
             # FLUSHDB / FLUSHALL [ASYNC | SYNC] — cinder has one
@@ -9794,7 +9825,12 @@ class FakeCinder(threading.Thread):
                 # one finishes; SAVE does not move
                 # it, this fake's at-once BGSAVE
                 # records 0, RESETSTAT leaves it
-                # standing).
+                # standing), and the in-progress
+                # BGSAVE's elapsed whole seconds
+                # (-1 when none is in progress,
+                # as this fake's at-once BGSAVE
+                # always leaves it; RESETSTAT
+                # leaves it standing).
                 # third section after clients, in wire
                 # order. The asking INFO's request
                 # read and its own cycle are counted,
@@ -9836,6 +9872,8 @@ class FakeCinder(threading.Thread):
                     "rdb_changes_since_last_save:"
                     "%d\r\n"
                     "rdb_last_bgsave_time_sec:%d\r\n"
+                    "rdb_current_bgsave_time_sec:"
+                    "%d\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -9893,7 +9931,9 @@ class FakeCinder(threading.Thread):
                         self.
                         stats_rdb_changes_since_last_save,
                         self.
-                        stats_rdb_last_bgsave_time_sec)),
+                        stats_rdb_last_bgsave_time_sec,
+                        self.
+                        stats_rdb_current_bgsave_time_sec)),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -29286,7 +29326,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.181.0")
+        self.assertEqual(hello["version"], "0.182.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -31963,12 +32003,15 @@ class McpTests(unittest.TestCase):
         # (0.180.0, live-verified)
         # rdb_changes_since_last_save, then
         # (0.181.0, live-verified)
-        # rdb_last_bgsave_time_sec, the
+        # rdb_last_bgsave_time_sec, then
+        # (0.182.0)
+        # rdb_current_bgsave_time_sec, the
         # rest as ints in wire order;
         # a value that does not parse stays the
-        # string sent. On cinder 0.180.0
-        # rdb_last_bgsave_time_sec is absent
+        # string sent. On cinder 0.181.0
+        # rdb_current_bgsave_time_sec is absent
         # — not zeroed — as
+        # rdb_last_bgsave_time_sec is on
         # rdb_changes_since_last_save is on
         # 0.179.0, as rdb_saves is on
         # 0.178.0, as
@@ -32000,7 +32043,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.181.0\r\n"
+            "# Server\r\ncinder_version:0.182.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -32032,6 +32075,7 @@ class McpTests(unittest.TestCase):
             "rdb_saves:4\r\n"
             "rdb_changes_since_last_save:9\r\n"
             "rdb_last_bgsave_time_sec:2\r\n"
+            "rdb_current_bgsave_time_sec:-1\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -32065,7 +32109,8 @@ class McpTests(unittest.TestCase):
             "concurrent_connections_peak": 3,
             "rdb_saves": 4,
             "rdb_changes_since_last_save": 9,
-            "rdb_last_bgsave_time_sec": 2})
+            "rdb_last_bgsave_time_sec": 2,
+            "rdb_current_bgsave_time_sec": -1})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -32093,7 +32138,27 @@ class McpTests(unittest.TestCase):
              "concurrent_connections_peak",
              "rdb_saves",
              "rdb_changes_since_last_save",
-             "rdb_last_bgsave_time_sec"])
+             "rdb_last_bgsave_time_sec",
+             "rdb_current_bgsave_time_sec"])
+        # cinder 0.181.0: last bgsave time
+        # present, rdb_current_bgsave_time_sec
+        # absent — not zeroed (and 0, an
+        # in-flight BGSAVE's first second on
+        # 0.182.0, parses as the int 0).
+        stats_181 = _info_result(
+            "# Stats\r\n"
+            "rdb_changes_since_last_save:9\r\n"
+            "rdb_last_bgsave_time_sec:2\r\n",
+            section="stats")
+        self.assertEqual(stats_181, {
+            "rdb_changes_since_last_save": 9,
+            "rdb_last_bgsave_time_sec": 2})
+        self.assertEqual(
+            _info_result(
+                "# Stats\r\n"
+                "rdb_current_bgsave_time_sec:0\r\n",
+                section="stats"),
+            {"rdb_current_bgsave_time_sec": 0})
         # cinder 0.180.0: changes present,
         # rdb_last_bgsave_time_sec absent —
         # not zeroed (and -1, its fresh value
@@ -32462,7 +32527,8 @@ class McpTests(unittest.TestCase):
                 "concurrent_connections_peak:many\r\n"
                 "rdb_saves:many\r\n"
                 "rdb_changes_since_last_save:many\r\n"
-                "rdb_last_bgsave_time_sec:many\r\n",
+                "rdb_last_bgsave_time_sec:many\r\n"
+                "rdb_current_bgsave_time_sec:many\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -32492,7 +32558,8 @@ class McpTests(unittest.TestCase):
              "concurrent_connections_peak": "many",
              "rdb_saves": "many",
              "rdb_changes_since_last_save": "many",
-             "rdb_last_bgsave_time_sec": "many"})
+             "rdb_last_bgsave_time_sec": "many",
+             "rdb_current_bgsave_time_sec": "many"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -33128,9 +33195,61 @@ class McpTests(unittest.TestCase):
         self.assertIn("40 read events", text)
         text = audit("# Stats\r\n")
         self.assertNotIn("bgsave time", text)
+        # Current bgsave time (cinder 0.182.0)
+        # named last in wire order as
+        # standing, not zeroed — persistence
+        # state, not a statistic, an in-flight
+        # clock keeping running through the
+        # reset — no probe subtraction (the
+        # INFO probe saves nothing), named
+        # exactly as reported since the clock
+        # ticks on; -1 (no BGSAVE in progress)
+        # named as -1, never clamped to 0;
+        # absent (0.181.0 and older),
+        # malformed or below -1 omitted, never
+        # zeroed.
+        text = audit(
+            "# Stats\r\n"
+            "rdb_last_bgsave_time_sec:2\r\n"
+            "rdb_current_bgsave_time_sec:4\r\n")
+        self.assertIn(
+            "rdb current bgsave time stands "
+            "(resetstat does not zero it; "
+            "persistence state, not a "
+            "statistic): 4 seconds elapsed on "
+            "the BGSAVE in progress", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_saves:1\r\n"
+            "rdb_current_bgsave_time_sec:1\r\n")
+        self.assertIn(
+            "statistic): 1 second elapsed on "
+            "the BGSAVE in progress", text)
+        self.assertNotIn("1 seconds elapsed", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_saves:1\r\n"
+            "rdb_current_bgsave_time_sec:-1\r\n")
+        self.assertIn(
+            "statistic): -1 (no BGSAVE is in "
+            "progress)", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_current_bgsave_time_sec:many\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("current bgsave", text)
+        self.assertIn("40 read events", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_current_bgsave_time_sec:-2\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("current bgsave", text)
+        self.assertIn("40 read events", text)
+        text = audit("# Stats\r\n")
+        self.assertNotIn("current bgsave", text)
 
     def test_info_stats_fake_resource_and_reset(self):
-        # Against the fake (cinder 0.181.0 surface): after
+        # Against the fake (cinder 0.182.0 surface): after
         # a reset, INFO stats reads ops 0, kbps
         # 0.00/0.00, sync 0/0/0,
         # error replies 0, unexpected error
@@ -33146,7 +33265,13 @@ class McpTests(unittest.TestCase):
         # rdb_last_bgsave_time_sec 7 (seeded;
         # the reset leaves it standing through
         # both resets, no BGSAVE finishing
-        # here to move it), and
+        # here to move it),
+        # rdb_current_bgsave_time_sec 4
+        # (seeded, standing for an in-flight
+        # BGSAVE; the reset leaves it standing
+        # through both resets, no BGSAVE
+        # finishing here to return it to -1),
+        # and
         # a small
         # concurrent connections peak — the seeded
         # 9 reset to the connected-client count at
@@ -33212,6 +33337,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_concurrent_connections_peak = 9
         self.fake.stats_rdb_saves = 7
         self.fake.stats_rdb_last_bgsave_time_sec = 7
+        self.fake.stats_rdb_current_bgsave_time_sec = 4
         self.fake.last_save = 1796405412
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
@@ -33262,7 +33388,8 @@ class McpTests(unittest.TestCase):
              "instantaneous_output_repl_kbps": 0.0,
              "rdb_saves": 0,
              "rdb_changes_since_last_save": 0,
-             "rdb_last_bgsave_time_sec": 7})
+             "rdb_last_bgsave_time_sec": 7,
+             "rdb_current_bgsave_time_sec": 4})
         self.fake.stats_sync_full = 3
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
@@ -33332,7 +33459,8 @@ class McpTests(unittest.TestCase):
              "instantaneous_output_repl_kbps": 0.0,
              "rdb_saves": 0,
              "rdb_changes_since_last_save": 1,
-             "rdb_last_bgsave_time_sec": 7})
+             "rdb_last_bgsave_time_sec": 7,
+             "rdb_current_bgsave_time_sec": 4})
         both = tool("kv_info", {
             "sections": ["keyspace", "stats", "clients"]}, 6)
         self.assertEqual(
@@ -33384,6 +33512,8 @@ class McpTests(unittest.TestCase):
             "rdb_changes_since_last_save:1", raw)
         self.assertIn(
             "rdb_last_bgsave_time_sec:7", raw)
+        self.assertIn(
+            "rdb_current_bgsave_time_sec:4", raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -33459,17 +33589,19 @@ class McpTests(unittest.TestCase):
         # counters 25600/51200 behind read as
         # about 50/100 replication kbps, ahead of
         # the peak, rdb_saves,
-        # rdb_changes_since_last_save and
-        # rdb_last_bgsave_time_sec, last in
+        # rdb_changes_since_last_save,
+        # rdb_last_bgsave_time_sec and
+        # rdb_current_bgsave_time_sec, last in
         # wire order.
         self.assertEqual(
-            list(stats)[-6:],
+            list(stats)[-7:],
             ["instantaneous_input_repl_kbps",
              "instantaneous_output_repl_kbps",
              "concurrent_connections_peak",
              "rdb_saves",
              "rdb_changes_since_last_save",
-             "rdb_last_bgsave_time_sec"])
+             "rdb_last_bgsave_time_sec",
+             "rdb_current_bgsave_time_sec"])
         self.assertGreater(
             stats["instantaneous_input_repl_kbps"],
             35)
@@ -33496,7 +33628,7 @@ class McpTests(unittest.TestCase):
             - 2500)]
         stats = tool("kv_info", {"section": "stats"}, 16)
         self.assertEqual(
-            list(stats)[-13:],
+            list(stats)[-14:],
             ["tracking_total_keys",
              "tracking_total_items",
              "tracking_total_prefixes",
@@ -33509,7 +33641,8 @@ class McpTests(unittest.TestCase):
              "concurrent_connections_peak",
              "rdb_saves",
              "rdb_changes_since_last_save",
-             "rdb_last_bgsave_time_sec"])
+             "rdb_last_bgsave_time_sec",
+             "rdb_current_bgsave_time_sec"])
         self.assertGreater(
             stats["instantaneous_eventloop_cycles_"
                   "per_sec"], 80)
@@ -33561,7 +33694,8 @@ class McpTests(unittest.TestCase):
         # DEL since the first reset; the LPUSH
         # errors counted nothing), and the
         # seeded rdb_last_bgsave_time_sec
-        # stood at 7.
+        # stood at 7 and the seeded
+        # rdb_current_bgsave_time_sec at 4.
         self.assertEqual(after_reset["rdb_saves"], 0)
         self.assertEqual(
             after_reset[
@@ -33569,6 +33703,9 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             after_reset[
                 "rdb_last_bgsave_time_sec"], 7)
+        self.assertEqual(
+            after_reset[
+                "rdb_current_bgsave_time_sec"], 4)
         self.assertEqual(self.fake.last_save, 1796405412)
         self.assertEqual(
             after_reset["instantaneous_eventloop_"
@@ -33578,12 +33715,13 @@ class McpTests(unittest.TestCase):
                         "duration_usec"], 0)
 
     def test_info_stats_concurrent_peak_fake(self):
-        # Against the fake (cinder 0.181.0 surface):
+        # Against the fake (cinder 0.182.0 surface):
         # concurrent_connections_peak, ahead of
         # rdb_saves (0.179.0),
-        # rdb_changes_since_last_save (0.180.0)
-        # and rdb_last_bgsave_time_sec
-        # (0.181.0) last in stats, the
+        # rdb_changes_since_last_save (0.180.0),
+        # rdb_last_bgsave_time_sec (0.181.0)
+        # and rdb_current_bgsave_time_sec
+        # (0.182.0) last in stats, the
         # high-water mark of
         # connected_clients, updated as each
         # connection joins — a client that
@@ -33654,14 +33792,17 @@ class McpTests(unittest.TestCase):
         def peak(raw):
             fields, order = raw.info("stats")
             self.assertEqual(
-                order[-4], "concurrent_connections_peak")
-            self.assertEqual(order[-3], "rdb_saves")
+                order[-5], "concurrent_connections_peak")
+            self.assertEqual(order[-4], "rdb_saves")
             self.assertEqual(
-                order[-2],
+                order[-3],
                 "rdb_changes_since_last_save")
             self.assertEqual(
-                order[-1],
+                order[-2],
                 "rdb_last_bgsave_time_sec")
+            self.assertEqual(
+                order[-1],
+                "rdb_current_bgsave_time_sec")
             return int(
                 fields["concurrent_connections_peak"])
         a = Raw(self.fake.port)
@@ -33705,11 +33846,12 @@ class McpTests(unittest.TestCase):
             a.close()
 
     def test_info_stats_rdb_saves_fake(self):
-        # Against the fake (cinder 0.181.0
+        # Against the fake (cinder 0.182.0
         # surface): rdb_saves, ahead of
-        # rdb_changes_since_last_save (0.180.0)
-        # and rdb_last_bgsave_time_sec
-        # (0.181.0) last in stats after
+        # rdb_changes_since_last_save (0.180.0),
+        # rdb_last_bgsave_time_sec (0.181.0)
+        # and rdb_current_bgsave_time_sec
+        # (0.182.0) last in stats after
         # concurrent_connections_peak, the
         # completed snapshot saves — a SAVE that
         # wrote dump.rdb or a BGSAVE whose worker
@@ -33765,11 +33907,12 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-4:] != [
+                if order[-5:] != [
                         "concurrent_connections_peak",
                         "rdb_saves",
                         "rdb_changes_since_last_save",
-                        "rdb_last_bgsave_time_sec"]:
+                        "rdb_last_bgsave_time_sec",
+                        "rdb_current_bgsave_time_sec"]:
                     raise AssertionError(order)
                 return int(fields["rdb_saves"])
             def close(self):
@@ -33807,11 +33950,12 @@ class McpTests(unittest.TestCase):
             a.close()
 
     def test_info_stats_rdb_changes_fake(self):
-        # Against the fake (cinder 0.181.0
+        # Against the fake (cinder 0.182.0
         # surface): rdb_changes_since_last_save,
         # ahead of rdb_last_bgsave_time_sec
-        # (0.181.0) last in stats after
-        # rdb_saves,
+        # (0.181.0) and
+        # rdb_current_bgsave_time_sec (0.182.0)
+        # last in stats after rdb_saves,
         # mutating commands propagated since
         # the last snapshot that landed — one
         # per command that changed state
@@ -33873,10 +34017,11 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-3:] != [
+                if order[-4:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
-                        "rdb_last_bgsave_time_sec"]:
+                        "rdb_last_bgsave_time_sec",
+                        "rdb_current_bgsave_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_changes_since_last_save"])
@@ -33955,9 +34100,10 @@ class McpTests(unittest.TestCase):
             a.close()
 
     def test_info_stats_rdb_last_bgsave_time_fake(self):
-        # Against the fake (cinder 0.181.0
+        # Against the fake (cinder 0.182.0
         # surface): rdb_last_bgsave_time_sec,
-        # last in stats after
+        # ahead of rdb_current_bgsave_time_sec
+        # (0.182.0) last in stats after
         # rdb_changes_since_last_save, how
         # long the last BGSAVE took in whole
         # seconds — -1 until a BGSAVE finishes
@@ -34014,10 +34160,11 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-3:] != [
+                if order[-4:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
-                        "rdb_last_bgsave_time_sec"]:
+                        "rdb_last_bgsave_time_sec",
+                        "rdb_current_bgsave_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_bgsave_time_sec"])
@@ -34055,6 +34202,109 @@ class McpTests(unittest.TestCase):
                 a.cmd("BGSAVE"),
                 "Background saving started")
             self.assertEqual(a.last_bgsave_time(), 0)
+        finally:
+            a.close()
+
+    def test_info_stats_rdb_current_bgsave_time_fake(self):
+        # Against the fake (cinder 0.182.0
+        # surface): rdb_current_bgsave_time_sec,
+        # last in stats after
+        # rdb_last_bgsave_time_sec, how long
+        # the BGSAVE now in progress has been
+        # running in whole seconds — -1 when
+        # none is in progress, 0 through its
+        # first second, a synchronous SAVE not
+        # starting it, RESETSTAT leaving it
+        # standing. Walked exactly over a raw
+        # socket. The fake's BGSAVE lands at
+        # once, so it is never in flight here
+        # and reads -1 fresh, after a SAVE and
+        # after a BGSAVE alike; a seeded
+        # non-negative value stands for an
+        # in-flight BGSAVE, which RESETSTAT
+        # leaves standing and a BGSAVE
+        # finishing here returns to -1. Absent
+        # on 0.181.0, whose section ends at
+        # rdb_last_bgsave_time_sec.
+        class Raw:
+            def __init__(self, port):
+                self.sock = socket.create_connection(
+                    ("127.0.0.1", port), timeout=5)
+                self.file = self.sock.makefile("rb")
+            def cmd(self, *args):
+                out = b"*%d\r\n" % len(args)
+                for arg in args:
+                    arg = arg.encode()
+                    out += b"$%d\r\n%s\r\n" % (
+                        len(arg), arg)
+                self.sock.sendall(out)
+                return self._read()
+            def _read(self):
+                line = self.file.readline().rstrip(
+                    b"\r\n")
+                kind, rest = line[:1], line[1:]
+                if kind == b"+":
+                    return rest.decode()
+                if kind == b":":
+                    return int(rest)
+                if kind == b"$":
+                    data = self.file.read(
+                        int(rest) + 2)
+                    return data[:-2].decode()
+                raise AssertionError(line)
+            def current_bgsave_time(self):
+                fields = {}
+                order = []
+                for line in self.cmd(
+                        "INFO", "stats").splitlines():
+                    if ":" in line and not \
+                            line.startswith("#"):
+                        key, value = line.split(":", 1)
+                        fields[key] = value
+                        order.append(key)
+                if order[-4:] != [
+                        "rdb_saves",
+                        "rdb_changes_since_last_save",
+                        "rdb_last_bgsave_time_sec",
+                        "rdb_current_bgsave_time_sec"]:
+                    raise AssertionError(order)
+                return int(fields[
+                    "rdb_current_bgsave_time_sec"])
+            def close(self):
+                self.file.close()
+                self.sock.close()
+        a = Raw(self.fake.port)
+        try:
+            self.assertEqual(a.cmd("PING"), "PONG")
+            # Fresh: no BGSAVE in progress.
+            self.assertEqual(a.current_bgsave_time(), -1)
+            self.assertEqual(
+                a.cmd("SET", "k", "v"), "OK")
+            # A synchronous SAVE does not start it.
+            self.assertEqual(a.cmd("SAVE"), "OK")
+            self.assertEqual(a.current_bgsave_time(), -1)
+            # RESETSTAT leaves the -1 standing.
+            self.assertEqual(
+                a.cmd("CONFIG", "RESETSTAT"), "OK")
+            self.assertEqual(a.current_bgsave_time(), -1)
+            # This fake's BGSAVE lands at once, so
+            # none is in progress afterwards.
+            self.assertEqual(
+                a.cmd("BGSAVE"),
+                "Background saving started")
+            self.assertEqual(a.current_bgsave_time(), -1)
+            # Seeded in-flight BGSAVE: RESETSTAT
+            # leaves its clock standing, and a
+            # BGSAVE finishing returns it to -1.
+            self.fake.stats_rdb_current_bgsave_time_sec = 4
+            self.assertEqual(a.current_bgsave_time(), 4)
+            self.assertEqual(
+                a.cmd("CONFIG", "RESETSTAT"), "OK")
+            self.assertEqual(a.current_bgsave_time(), 4)
+            self.assertEqual(
+                a.cmd("BGSAVE"),
+                "Background saving started")
+            self.assertEqual(a.current_bgsave_time(), -1)
         finally:
             a.close()
 
@@ -34946,7 +35196,8 @@ class McpTests(unittest.TestCase):
         # concurrent connections peak 0.178.0,
         # rdb saves 0.179.0, rdb changes since
         # last save 0.180.0, rdb last bgsave
-        # time 0.181.0):
+        # time 0.181.0, rdb current bgsave
+        # time 0.182.0):
         # window
         # under 100 ms so rates are 0, no sync served,
         # no error answered, this INFO's own request
@@ -34973,9 +35224,11 @@ class McpTests(unittest.TestCase):
         # client there has been, so the peak is 1,
         # no save has completed, so rdb_saves
         # is 0, nothing has mutated, so
-        # rdb_changes_since_last_save is 0, and
-        # no BGSAVE has finished, so
-        # rdb_last_bgsave_time_sec is -1.
+        # rdb_changes_since_last_save is 0, no
+        # BGSAVE has finished, so
+        # rdb_last_bgsave_time_sec is -1, and
+        # none is in progress, so
+        # rdb_current_bgsave_time_sec is -1.
         self.assertEqual(info["stats"], {
             "instantaneous_ops_per_sec": 0,
             "instantaneous_input_kbps": 0.0,
@@ -35004,7 +35257,8 @@ class McpTests(unittest.TestCase):
             "concurrent_connections_peak": 1,
             "rdb_saves": 0,
             "rdb_changes_since_last_save": 0,
-            "rdb_last_bgsave_time_sec": -1})
+            "rdb_last_bgsave_time_sec": -1,
+            "rdb_current_bgsave_time_sec": -1})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -35303,6 +35557,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_concurrent_connections_peak = 9
         self.fake.stats_rdb_saves = 7
         self.fake.stats_rdb_last_bgsave_time_sec = 7
+        self.fake.stats_rdb_current_bgsave_time_sec = 4
         self.fake.last_save = 1796405412
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
@@ -35384,7 +35639,9 @@ class McpTests(unittest.TestCase):
         # (0.180.0) stands too — the two SETs
         # above — and the seeded
         # rdb_last_bgsave_time_sec (0.181.0)
-        # stands at 7: persistence state, not
+        # stands at 7 and the seeded
+        # rdb_current_bgsave_time_sec (0.182.0)
+        # at 4: persistence state, not
         # statistics.
         self.assertEqual(self.fake.stats_rdb_saves, 0)
         self.assertEqual(
@@ -35393,6 +35650,9 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             self.fake.stats_rdb_last_bgsave_time_sec,
             7)
+        self.assertEqual(
+            self.fake.stats_rdb_current_bgsave_time_sec,
+            4)
         self.assertEqual(self.fake.last_save, 1796405412)
         self.assertEqual(self.fake.stats_eventloop_cycles, 0)
         self.assertGreaterEqual(
@@ -35560,9 +35820,15 @@ class McpTests(unittest.TestCase):
         self.fake.stats_rdb_changes_since_last_save = 6
         # Last bgsave time held, seeded
         # likewise: the audit names it as
+        # standing, not zeroed, ahead of the
+        # current bgsave time in wire order.
+        self.fake.stats_rdb_last_bgsave_time_sec = 3
+        # Current bgsave time held, seeded
+        # likewise, standing for an in-flight
+        # BGSAVE: the audit names it as
         # standing, not zeroed, last in wire
         # order.
-        self.fake.stats_rdb_last_bgsave_time_sec = 3
+        self.fake.stats_rdb_current_bgsave_time_sec = 2
         # A fresh ops sample, so the audit's INFO probe
         # reads a deterministic 0 rate (window under
         # 100 ms) whatever the clock did before.
@@ -35658,6 +35924,12 @@ class McpTests(unittest.TestCase):
             "persistence state, not a "
             "statistic): 3 seconds for the "
             "last BGSAVE that finished", text)
+        self.assertIn(
+            "rdb current bgsave time stands "
+            "(resetstat does not zero it; "
+            "persistence state, not a "
+            "statistic): 2 seconds elapsed on "
+            "the BGSAVE in progress", text)
         self.assertIn("the slow log and latency samples "
                       "stand", text)
         self.assertIn("Caution (1)", text)
@@ -40962,6 +41234,7 @@ class McpTests(unittest.TestCase):
             r"rdb_saves|"
             r"rdb_changes_since_last_save|"
             r"rdb_last_bgsave_time_sec|"
+            r"rdb_current_bgsave_time_sec|"
             r"total_blocking_keys)"
             r":-?[\d.]+",
             r"\1:N", text)
@@ -57396,7 +57669,11 @@ class LiveCinderConfigTests(unittest.TestCase):
             # least 0, and
             # rdb_last_bgsave_time_sec (0.181.0,
             # when reported): an int at least
-            # -1 (-1 until a BGSAVE finishes);
+            # -1 (-1 until a BGSAVE finishes),
+            # and rdb_current_bgsave_time_sec
+            # (0.182.0, when reported): an int
+            # at least -1 (-1 when no BGSAVE is
+            # in progress);
             # events
             # both held by now, this INFO's request read
             # included and its reply write not yet.
@@ -57586,6 +57863,16 @@ class LiveCinderConfigTests(unittest.TestCase):
                 self.assertGreaterEqual(
                     info["stats"][
                         "rdb_last_bgsave_time_sec"],
+                    -1)
+            if "rdb_current_bgsave_time_sec" in \
+                    info["stats"]:
+                self.assertIsInstance(
+                    info["stats"][
+                        "rdb_current_bgsave_time_sec"],
+                    int)
+                self.assertGreaterEqual(
+                    info["stats"][
+                        "rdb_current_bgsave_time_sec"],
                     -1)
             if "tracking_total_keys" in info["stats"] \
                     and "tracking_total_items" in \
