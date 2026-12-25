@@ -6759,7 +6759,22 @@ def _audit_config_resetstat(client, op):
     nothing is subtracted, and the value
     is named exactly as reported, since an
     in-flight clock ticks on and may have
-    finished since the probe.
+    finished since the probe. The stats
+    last cow size (rdb_last_cow_size;
+    cinder 0.183.0), the byte size of the
+    last BGSAVE's serialized snapshot
+    buffer — cinder does not fork, so that
+    buffer is its copy-on-write
+    counterpart — 0 until a BGSAVE
+    finishes in this process, is
+    persistence state, not a statistic,
+    so the reset leaves it standing;
+    named as standing only when reported
+    cleanly — absent on cinder 0.182.0
+    and older, malformed or negative
+    omitted, never an invented zero; the
+    INFO probe saves nothing, so nothing
+    is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7193,6 +7208,36 @@ def _audit_config_resetstat(client, op):
                 rdb_current_bgsave_time = None
         except ValueError:
             rdb_current_bgsave_time = None
+    # Stats last cow size from the same
+    # probe (cinder 0.183.0):
+    # rdb_last_cow_size, last in stats
+    # after rdb_current_bgsave_time_sec
+    # — the byte size of the last
+    # BGSAVE's serialized snapshot
+    # buffer, cinder's copy-on-write
+    # counterpart since it does not fork
+    # (exactly the landed dump.rdb size),
+    # 0 until a BGSAVE finishes in this
+    # process (a SAVE does not move it; a
+    # BGSAVE finishing either way installs
+    # its buffer's size). Persistence
+    # state, not a statistic: the reset
+    # leaves it standing, so it is named
+    # apart from the zeroed statistics
+    # below, only when reported cleanly
+    # — absent (0.182.0 and older),
+    # malformed or negative gets no
+    # invented zero. The INFO probe saves
+    # nothing, so no subtraction.
+    rdb_last_cow_size = None
+    if "rdb_last_cow_size" in fields:
+        try:
+            rdb_last_cow_size = int(fields[
+                "rdb_last_cow_size"])
+            if rdb_last_cow_size < 0:
+                rdb_last_cow_size = None
+        except ValueError:
+            rdb_last_cow_size = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7528,6 +7573,19 @@ def _audit_config_resetstat(client, op):
             "time stands (resetstat does not "
             "zero it; persistence state, not "
             "a statistic): " + held)
+    rdb_last_cow_part = ""
+    if rdb_last_cow_size is not None:
+        held = ("%d byte%s (the last "
+                "BGSAVE's serialized snapshot "
+                "buffer)" % (
+                    rdb_last_cow_size,
+                    "" if rdb_last_cow_size == 1
+                    else "s"))
+        rdb_last_cow_part = (
+            "; INFO stats rdb last cow size "
+            "stands (resetstat does not zero "
+            "it; persistence state, not a "
+            "statistic): " + held)
     concurrent_peak_part = ""
     if concurrent_peak is not None:
         concurrent_peak_part = (
@@ -7597,7 +7655,8 @@ def _audit_config_resetstat(client, op):
         + concurrent_peak_part
         + rdb_changes_part
         + rdb_last_bgsave_part
-        + rdb_current_bgsave_part)
+        + rdb_current_bgsave_part
+        + rdb_last_cow_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,
