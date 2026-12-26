@@ -6774,7 +6774,22 @@ def _audit_config_resetstat(client, op):
     and older, malformed or negative
     omitted, never an invented zero; the
     INFO probe saves nothing, so nothing
-    is subtracted.
+    is subtracted. The stats last load
+    keys expired
+    (rdb_last_load_keys_expired; cinder
+    0.184.0), how many keys the snapshot
+    load at startup dropped as already
+    expired — 0 when there was no
+    snapshot to load, set once by that
+    load and never moved again in this
+    process — is persistence state, not
+    a statistic, so the reset leaves it
+    standing; named as standing only
+    when reported cleanly — absent on
+    cinder 0.183.0 and older, malformed
+    or negative omitted, never an
+    invented zero; the INFO probe loads
+    nothing, so nothing is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7238,6 +7253,39 @@ def _audit_config_resetstat(client, op):
                 rdb_last_cow_size = None
         except ValueError:
             rdb_last_cow_size = None
+    # Stats last load keys expired from
+    # the same probe (cinder 0.184.0):
+    # rdb_last_load_keys_expired, last in
+    # stats after rdb_last_cow_size —
+    # how many keys the snapshot load at
+    # startup dropped as already expired
+    # (their TTL had passed while the
+    # snapshot sat on disk, or a hash
+    # left with no field once its
+    # fields' expiries had all passed),
+    # 0 when there was no snapshot to
+    # load, set once by that load and
+    # never moved again in this process
+    # (a SAVE or BGSAVE is not a load).
+    # Persistence state, not a
+    # statistic: the reset leaves it
+    # standing, so it is named apart
+    # from the zeroed statistics below,
+    # only when reported cleanly —
+    # absent (0.183.0 and older),
+    # malformed or negative gets no
+    # invented zero. The INFO probe
+    # loads nothing, so no subtraction.
+    rdb_last_load_keys_expired = None
+    if "rdb_last_load_keys_expired" in fields:
+        try:
+            rdb_last_load_keys_expired = int(
+                fields[
+                    "rdb_last_load_keys_expired"])
+            if rdb_last_load_keys_expired < 0:
+                rdb_last_load_keys_expired = None
+        except ValueError:
+            rdb_last_load_keys_expired = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7586,6 +7634,20 @@ def _audit_config_resetstat(client, op):
             "stands (resetstat does not zero "
             "it; persistence state, not a "
             "statistic): " + held)
+    rdb_last_load_expired_part = ""
+    if rdb_last_load_keys_expired is not None:
+        held = ("%d key%s dropped as "
+                "already expired by the "
+                "startup snapshot load" % (
+                    rdb_last_load_keys_expired,
+                    "" if
+                    rdb_last_load_keys_expired == 1
+                    else "s"))
+        rdb_last_load_expired_part = (
+            "; INFO stats rdb last load keys "
+            "expired stands (resetstat does "
+            "not zero it; persistence state, "
+            "not a statistic): " + held)
     concurrent_peak_part = ""
     if concurrent_peak is not None:
         concurrent_peak_part = (
@@ -7656,7 +7718,8 @@ def _audit_config_resetstat(client, op):
         + rdb_changes_part
         + rdb_last_bgsave_part
         + rdb_current_bgsave_part
-        + rdb_last_cow_part)
+        + rdb_last_cow_part
+        + rdb_last_load_expired_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,

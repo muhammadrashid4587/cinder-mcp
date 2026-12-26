@@ -835,6 +835,28 @@ class FakeCinder(threading.Thread):
         # state, not a statistic: RESETSTAT
         # leaves it standing.
         self.stats_rdb_last_cow_size = 0
+        # INFO stats last load keys expired
+        # (cinder 0.184.0, live-verified):
+        # rdb_last_load_keys_expired, last in
+        # wire order after rdb_last_cow_size
+        # — how many keys the snapshot load
+        # at startup dropped as already
+        # expired (their TTL had passed
+        # while the snapshot sat on disk, or
+        # a hash left with no field once its
+        # fields' expiries had all passed),
+        # 0 when there was no snapshot to
+        # load. Set once by that load and
+        # never moved again in this process:
+        # a SAVE or BGSAVE is not a load, and
+        # this fake loads no snapshot at
+        # startup, so it reads 0 fresh — a
+        # test seeds a non-zero value to
+        # stand for a load that dropped
+        # expired keys. Persistence state,
+        # not a statistic: RESETSTAT leaves
+        # it standing.
+        self.stats_rdb_last_load_keys_expired = 0
         # Connection ids for HELLO, handed out per connection.
         # Handler threads race to take the next id, so the
         # handout (and registration in _clients below, which
@@ -2569,7 +2591,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.183.0")),
+                     ("version", self._bulk("0.184.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4938,7 +4960,9 @@ class FakeCinder(threading.Thread):
                 # (0.181.0) and
                 # rdb_current_bgsave_time_sec
                 # (0.182.0) and rdb_last_cow_size
-                # (0.183.0) stand too: persistence
+                # (0.183.0) and
+                # rdb_last_load_keys_expired
+                # (0.184.0) stand too: persistence
                 # state, not statistics.
                 self.stats_rdb_saves = 0
                 self.stats_ops_samples = []
@@ -8092,7 +8116,9 @@ class FakeCinder(threading.Thread):
             # rdb_current_bgsave_time_sec
             # (0.182.0) is not started and
             # rdb_last_cow_size (0.183.0) does
-            # not move.
+            # not move, and neither does
+            # rdb_last_load_keys_expired
+            # (0.184.0): a SAVE is not a load.
             self.stats_rdb_saves += 1
             self.stats_rdb_changes_since_last_save = 0
             return "+OK\r\n"
@@ -8123,7 +8149,10 @@ class FakeCinder(threading.Thread):
             # fake's stand-in serialization
             # (keys and value reprs), where
             # live it is exactly the landed
-            # dump.rdb size.
+            # dump.rdb size, and
+            # rdb_last_load_keys_expired
+            # (0.184.0) does not move: a
+            # BGSAVE is not a load.
             self.stats_rdb_saves += 1
             self.stats_rdb_changes_since_last_save = 0
             self.stats_rdb_last_bgsave_time_sec = 0
@@ -9871,6 +9900,12 @@ class FakeCinder(threading.Thread):
                 # size in bytes (0 until one
                 # finishes; SAVE does not move
                 # it, RESETSTAT leaves it
+                # standing), and the keys the
+                # startup snapshot load dropped
+                # as already expired (0 when
+                # there was no snapshot to load;
+                # SAVE and BGSAVE do not move
+                # it, RESETSTAT leaves it
                 # standing).
                 # third section after clients, in wire
                 # order. The asking INFO's request
@@ -9916,6 +9951,8 @@ class FakeCinder(threading.Thread):
                     "rdb_current_bgsave_time_sec:"
                     "%d\r\n"
                     "rdb_last_cow_size:%d\r\n"
+                    "rdb_last_load_keys_expired:"
+                    "%d\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -9977,7 +10014,9 @@ class FakeCinder(threading.Thread):
                         self.
                         stats_rdb_current_bgsave_time_sec,
                         self.
-                        stats_rdb_last_cow_size)),
+                        stats_rdb_last_cow_size,
+                        self.
+                        stats_rdb_last_load_keys_expired)),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -29370,7 +29409,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.183.0")
+        self.assertEqual(hello["version"], "0.184.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -32051,12 +32090,15 @@ class McpTests(unittest.TestCase):
         # (0.182.0, live-verified)
         # rdb_current_bgsave_time_sec, then
         # (0.183.0, live-verified)
-        # rdb_last_cow_size, the
+        # rdb_last_cow_size, then
+        # (0.184.0, live-verified)
+        # rdb_last_load_keys_expired, the
         # rest as ints in wire order;
         # a value that does not parse stays the
-        # string sent. On cinder 0.182.0
-        # rdb_last_cow_size is absent
-        # — not zeroed — as
+        # string sent. On cinder 0.183.0
+        # rdb_last_load_keys_expired is
+        # absent — not zeroed — as
+        # rdb_last_cow_size is on 0.182.0, as
         # rdb_current_bgsave_time_sec is on
         # 0.181.0, as
         # rdb_last_bgsave_time_sec is on
@@ -32091,7 +32133,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.183.0\r\n"
+            "# Server\r\ncinder_version:0.184.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -32125,6 +32167,7 @@ class McpTests(unittest.TestCase):
             "rdb_last_bgsave_time_sec:2\r\n"
             "rdb_current_bgsave_time_sec:-1\r\n"
             "rdb_last_cow_size:137\r\n"
+            "rdb_last_load_keys_expired:2\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -32160,7 +32203,8 @@ class McpTests(unittest.TestCase):
             "rdb_changes_since_last_save": 9,
             "rdb_last_bgsave_time_sec": 2,
             "rdb_current_bgsave_time_sec": -1,
-            "rdb_last_cow_size": 137})
+            "rdb_last_cow_size": 137,
+            "rdb_last_load_keys_expired": 2})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -32190,7 +32234,28 @@ class McpTests(unittest.TestCase):
              "rdb_changes_since_last_save",
              "rdb_last_bgsave_time_sec",
              "rdb_current_bgsave_time_sec",
-             "rdb_last_cow_size"])
+             "rdb_last_cow_size",
+             "rdb_last_load_keys_expired"])
+        # cinder 0.183.0: last cow size
+        # present, rdb_last_load_keys_expired
+        # absent — not zeroed (and 0, its
+        # value when there was no snapshot
+        # to load on 0.184.0, parses as the
+        # int 0).
+        stats_183 = _info_result(
+            "# Stats\r\n"
+            "rdb_current_bgsave_time_sec:-1\r\n"
+            "rdb_last_cow_size:137\r\n",
+            section="stats")
+        self.assertEqual(stats_183, {
+            "rdb_current_bgsave_time_sec": -1,
+            "rdb_last_cow_size": 137})
+        self.assertEqual(
+            _info_result(
+                "# Stats\r\n"
+                "rdb_last_load_keys_expired:0\r\n",
+                section="stats"),
+            {"rdb_last_load_keys_expired": 0})
         # cinder 0.182.0: current bgsave time
         # present, rdb_last_cow_size absent
         # — not zeroed (and 0, its value
@@ -32599,7 +32664,8 @@ class McpTests(unittest.TestCase):
                 "rdb_changes_since_last_save:many\r\n"
                 "rdb_last_bgsave_time_sec:many\r\n"
                 "rdb_current_bgsave_time_sec:many\r\n"
-                "rdb_last_cow_size:many\r\n",
+                "rdb_last_cow_size:many\r\n"
+                "rdb_last_load_keys_expired:many\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -32631,7 +32697,8 @@ class McpTests(unittest.TestCase):
              "rdb_changes_since_last_save": "many",
              "rdb_last_bgsave_time_sec": "many",
              "rdb_current_bgsave_time_sec": "many",
-             "rdb_last_cow_size": "many"})
+             "rdb_last_cow_size": "many",
+             "rdb_last_load_keys_expired": "many"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -33371,9 +33438,61 @@ class McpTests(unittest.TestCase):
         self.assertIn("40 read events", text)
         text = audit("# Stats\r\n")
         self.assertNotIn("last cow", text)
+        # Last load keys expired (cinder
+        # 0.184.0, live-verified) named last
+        # in wire order as standing, not
+        # zeroed — persistence state, not a
+        # statistic — no probe subtraction
+        # (the INFO probe loads nothing); 0
+        # (no snapshot to load at startup)
+        # named as 0; absent (0.183.0 and
+        # older), malformed or negative
+        # omitted, never zeroed.
+        text = audit(
+            "# Stats\r\n"
+            "rdb_last_cow_size:137\r\n"
+            "rdb_last_load_keys_expired:2\r\n")
+        self.assertIn(
+            "rdb last load keys expired stands "
+            "(resetstat does not zero it; "
+            "persistence state, not a "
+            "statistic): 2 keys dropped as "
+            "already expired by the startup "
+            "snapshot load", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_saves:1\r\n"
+            "rdb_last_load_keys_expired:1\r\n")
+        self.assertIn(
+            "statistic): 1 key dropped as "
+            "already expired by the startup "
+            "snapshot load", text)
+        self.assertNotIn("1 keys", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_saves:0\r\n"
+            "rdb_last_load_keys_expired:0\r\n")
+        self.assertIn(
+            "statistic): 0 keys dropped as "
+            "already expired by the startup "
+            "snapshot load", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_last_load_keys_expired:many\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("last load", text)
+        self.assertIn("40 read events", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_last_load_keys_expired:-1\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("last load", text)
+        self.assertIn("40 read events", text)
+        text = audit("# Stats\r\n")
+        self.assertNotIn("last load", text)
 
     def test_info_stats_fake_resource_and_reset(self):
-        # Against the fake (cinder 0.183.0 surface): after
+        # Against the fake (cinder 0.184.0 surface): after
         # a reset, INFO stats reads ops 0, kbps
         # 0.00/0.00, sync 0/0/0,
         # error replies 0, unexpected error
@@ -33398,7 +33517,14 @@ class McpTests(unittest.TestCase):
         # rdb_last_cow_size 137 (seeded; the
         # reset leaves it standing through
         # both resets, no BGSAVE finishing
-        # here to move it), and
+        # here to move it),
+        # rdb_last_load_keys_expired 2
+        # (seeded, standing for a startup
+        # snapshot load that dropped two
+        # expired keys; the reset leaves it
+        # standing through both resets, no
+        # load happening here to move it),
+        # and
         # a small
         # concurrent connections peak — the seeded
         # 9 reset to the connected-client count at
@@ -33466,6 +33592,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_rdb_last_bgsave_time_sec = 7
         self.fake.stats_rdb_current_bgsave_time_sec = 4
         self.fake.stats_rdb_last_cow_size = 137
+        self.fake.stats_rdb_last_load_keys_expired = 2
         self.fake.last_save = 1796405412
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
@@ -33518,7 +33645,8 @@ class McpTests(unittest.TestCase):
              "rdb_changes_since_last_save": 0,
              "rdb_last_bgsave_time_sec": 7,
              "rdb_current_bgsave_time_sec": 4,
-             "rdb_last_cow_size": 137})
+             "rdb_last_cow_size": 137,
+             "rdb_last_load_keys_expired": 2})
         self.fake.stats_sync_full = 3
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
@@ -33590,7 +33718,8 @@ class McpTests(unittest.TestCase):
              "rdb_changes_since_last_save": 1,
              "rdb_last_bgsave_time_sec": 7,
              "rdb_current_bgsave_time_sec": 4,
-             "rdb_last_cow_size": 137})
+             "rdb_last_cow_size": 137,
+             "rdb_last_load_keys_expired": 2})
         both = tool("kv_info", {
             "sections": ["keyspace", "stats", "clients"]}, 6)
         self.assertEqual(
@@ -33646,6 +33775,8 @@ class McpTests(unittest.TestCase):
             "rdb_current_bgsave_time_sec:4", raw)
         self.assertIn(
             "rdb_last_cow_size:137", raw)
+        self.assertIn(
+            "rdb_last_load_keys_expired:2", raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -33723,11 +33854,12 @@ class McpTests(unittest.TestCase):
         # the peak, rdb_saves,
         # rdb_changes_since_last_save,
         # rdb_last_bgsave_time_sec,
-        # rdb_current_bgsave_time_sec and
-        # rdb_last_cow_size, last in
-        # wire order.
+        # rdb_current_bgsave_time_sec,
+        # rdb_last_cow_size and
+        # rdb_last_load_keys_expired, last
+        # in wire order.
         self.assertEqual(
-            list(stats)[-8:],
+            list(stats)[-9:],
             ["instantaneous_input_repl_kbps",
              "instantaneous_output_repl_kbps",
              "concurrent_connections_peak",
@@ -33735,7 +33867,8 @@ class McpTests(unittest.TestCase):
              "rdb_changes_since_last_save",
              "rdb_last_bgsave_time_sec",
              "rdb_current_bgsave_time_sec",
-             "rdb_last_cow_size"])
+             "rdb_last_cow_size",
+             "rdb_last_load_keys_expired"])
         self.assertGreater(
             stats["instantaneous_input_repl_kbps"],
             35)
@@ -33762,7 +33895,7 @@ class McpTests(unittest.TestCase):
             - 2500)]
         stats = tool("kv_info", {"section": "stats"}, 16)
         self.assertEqual(
-            list(stats)[-15:],
+            list(stats)[-16:],
             ["tracking_total_keys",
              "tracking_total_items",
              "tracking_total_prefixes",
@@ -33777,7 +33910,8 @@ class McpTests(unittest.TestCase):
              "rdb_changes_since_last_save",
              "rdb_last_bgsave_time_sec",
              "rdb_current_bgsave_time_sec",
-             "rdb_last_cow_size"])
+             "rdb_last_cow_size",
+             "rdb_last_load_keys_expired"])
         self.assertGreater(
             stats["instantaneous_eventloop_cycles_"
                   "per_sec"], 80)
@@ -33830,9 +33964,10 @@ class McpTests(unittest.TestCase):
         # errors counted nothing), and the
         # seeded rdb_last_bgsave_time_sec
         # stood at 7, the seeded
-        # rdb_current_bgsave_time_sec at 4
-        # and the seeded rdb_last_cow_size
-        # at 137.
+        # rdb_current_bgsave_time_sec at 4,
+        # the seeded rdb_last_cow_size
+        # at 137 and the seeded
+        # rdb_last_load_keys_expired at 2.
         self.assertEqual(after_reset["rdb_saves"], 0)
         self.assertEqual(
             after_reset[
@@ -33845,6 +33980,9 @@ class McpTests(unittest.TestCase):
                 "rdb_current_bgsave_time_sec"], 4)
         self.assertEqual(
             after_reset["rdb_last_cow_size"], 137)
+        self.assertEqual(
+            after_reset[
+                "rdb_last_load_keys_expired"], 2)
         self.assertEqual(self.fake.last_save, 1796405412)
         self.assertEqual(
             after_reset["instantaneous_eventloop_"
@@ -33854,14 +33992,16 @@ class McpTests(unittest.TestCase):
                         "duration_usec"], 0)
 
     def test_info_stats_concurrent_peak_fake(self):
-        # Against the fake (cinder 0.183.0 surface):
+        # Against the fake (cinder 0.184.0 surface):
         # concurrent_connections_peak, ahead of
         # rdb_saves (0.179.0),
         # rdb_changes_since_last_save (0.180.0),
         # rdb_last_bgsave_time_sec (0.181.0)
         # rdb_current_bgsave_time_sec
-        # (0.182.0) and rdb_last_cow_size
-        # (0.183.0) last in stats, the
+        # (0.182.0), rdb_last_cow_size
+        # (0.183.0) and
+        # rdb_last_load_keys_expired (0.184.0)
+        # last in stats, the
         # high-water mark of
         # connected_clients, updated as each
         # connection joins — a client that
@@ -33932,20 +34072,23 @@ class McpTests(unittest.TestCase):
         def peak(raw):
             fields, order = raw.info("stats")
             self.assertEqual(
-                order[-6], "concurrent_connections_peak")
-            self.assertEqual(order[-5], "rdb_saves")
+                order[-7], "concurrent_connections_peak")
+            self.assertEqual(order[-6], "rdb_saves")
             self.assertEqual(
-                order[-4],
+                order[-5],
                 "rdb_changes_since_last_save")
             self.assertEqual(
-                order[-3],
+                order[-4],
                 "rdb_last_bgsave_time_sec")
             self.assertEqual(
-                order[-2],
+                order[-3],
                 "rdb_current_bgsave_time_sec")
             self.assertEqual(
-                order[-1],
+                order[-2],
                 "rdb_last_cow_size")
+            self.assertEqual(
+                order[-1],
+                "rdb_last_load_keys_expired")
             return int(
                 fields["concurrent_connections_peak"])
         a = Raw(self.fake.port)
@@ -33989,13 +34132,15 @@ class McpTests(unittest.TestCase):
             a.close()
 
     def test_info_stats_rdb_saves_fake(self):
-        # Against the fake (cinder 0.183.0
+        # Against the fake (cinder 0.184.0
         # surface): rdb_saves, ahead of
         # rdb_changes_since_last_save (0.180.0),
         # rdb_last_bgsave_time_sec (0.181.0)
         # rdb_current_bgsave_time_sec
-        # (0.182.0) and rdb_last_cow_size
-        # (0.183.0) last in stats after
+        # (0.182.0), rdb_last_cow_size
+        # (0.183.0) and
+        # rdb_last_load_keys_expired (0.184.0)
+        # last in stats after
         # concurrent_connections_peak, the
         # completed snapshot saves — a SAVE that
         # wrote dump.rdb or a BGSAVE whose worker
@@ -34051,13 +34196,14 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-6:] != [
+                if order[-7:] != [
                         "concurrent_connections_peak",
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
-                        "rdb_last_cow_size"]:
+                        "rdb_last_cow_size",
+                        "rdb_last_load_keys_expired"]:
                     raise AssertionError(order)
                 return int(fields["rdb_saves"])
             def close(self):
@@ -34095,13 +34241,15 @@ class McpTests(unittest.TestCase):
             a.close()
 
     def test_info_stats_rdb_changes_fake(self):
-        # Against the fake (cinder 0.183.0
+        # Against the fake (cinder 0.184.0
         # surface): rdb_changes_since_last_save,
         # ahead of rdb_last_bgsave_time_sec
         # (0.181.0) and
         # rdb_current_bgsave_time_sec (0.182.0)
         # and rdb_last_cow_size (0.183.0)
-        # last in stats after rdb_saves,
+        # and rdb_last_load_keys_expired
+        # (0.184.0) last in stats after
+        # rdb_saves,
         # mutating commands propagated since
         # the last snapshot that landed — one
         # per command that changed state
@@ -34163,12 +34311,13 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-5:] != [
+                if order[-6:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
-                        "rdb_last_cow_size"]:
+                        "rdb_last_cow_size",
+                        "rdb_last_load_keys_expired"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_changes_since_last_save"])
@@ -34247,11 +34396,13 @@ class McpTests(unittest.TestCase):
             a.close()
 
     def test_info_stats_rdb_last_bgsave_time_fake(self):
-        # Against the fake (cinder 0.183.0
+        # Against the fake (cinder 0.184.0
         # surface): rdb_last_bgsave_time_sec,
         # ahead of rdb_current_bgsave_time_sec
-        # (0.182.0) and rdb_last_cow_size
-        # (0.183.0) last in stats after
+        # (0.182.0), rdb_last_cow_size
+        # (0.183.0) and
+        # rdb_last_load_keys_expired (0.184.0)
+        # last in stats after
         # rdb_changes_since_last_save, how
         # long the last BGSAVE took in whole
         # seconds — -1 until a BGSAVE finishes
@@ -34308,12 +34459,13 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-5:] != [
+                if order[-6:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
-                        "rdb_last_cow_size"]:
+                        "rdb_last_cow_size",
+                        "rdb_last_load_keys_expired"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_bgsave_time_sec"])
@@ -34355,10 +34507,11 @@ class McpTests(unittest.TestCase):
             a.close()
 
     def test_info_stats_rdb_current_bgsave_time_fake(self):
-        # Against the fake (cinder 0.183.0
+        # Against the fake (cinder 0.184.0
         # surface): rdb_current_bgsave_time_sec,
         # ahead of rdb_last_cow_size (0.183.0)
-        # last in stats after
+        # and rdb_last_load_keys_expired
+        # (0.184.0) last in stats after
         # rdb_last_bgsave_time_sec, how long
         # the BGSAVE now in progress has been
         # running in whole seconds — -1 when
@@ -34418,12 +34571,13 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-5:] != [
+                if order[-6:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
-                        "rdb_last_cow_size"]:
+                        "rdb_last_cow_size",
+                        "rdb_last_load_keys_expired"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_current_bgsave_time_sec"])
@@ -34466,9 +34620,10 @@ class McpTests(unittest.TestCase):
             a.close()
 
     def test_info_stats_rdb_last_cow_size_fake(self):
-        # Against the fake (cinder 0.183.0
-        # surface): rdb_last_cow_size, last in
-        # stats after
+        # Against the fake (cinder 0.184.0
+        # surface): rdb_last_cow_size, ahead
+        # of rdb_last_load_keys_expired
+        # (0.184.0) last in stats after
         # rdb_current_bgsave_time_sec, the
         # byte size of the last BGSAVE's
         # serialized snapshot buffer —
@@ -34537,12 +34692,13 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-5:] != [
+                if order[-6:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
-                        "rdb_last_cow_size"]:
+                        "rdb_last_cow_size",
+                        "rdb_last_load_keys_expired"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_cow_size"])
@@ -34587,6 +34743,118 @@ class McpTests(unittest.TestCase):
                 a.cmd("BGSAVE"),
                 "Background saving started")
             self.assertEqual(a.last_cow_size(), 109)
+        finally:
+            a.close()
+
+    def test_info_stats_rdb_last_load_keys_expired_fake(self):
+        # Against the fake (cinder 0.184.0
+        # surface): rdb_last_load_keys_expired,
+        # last in stats after
+        # rdb_last_cow_size, how many keys the
+        # snapshot load at startup dropped as
+        # already expired — 0 when there was
+        # no snapshot to load, set once by
+        # that load and never moved again in
+        # this process, a synchronous SAVE
+        # and a BGSAVE alike not moving it,
+        # RESETSTAT leaving it standing.
+        # Walked exactly over a raw socket, as
+        # live-verified against archived
+        # cinder 0.184.0 (0 fresh and after a
+        # SAVE seeding two PX 400 keys and a
+        # keeper; on restart past their TTL
+        # with the AOF removed so the
+        # snapshot load alone decided, 2 —
+        # both expiring keys gone, the keeper
+        # loaded — standing at 2 through
+        # RESETSTAT while rdb_saves zeroed,
+        # and through a later SAVE and a
+        # BGSAVE; absent on 0.183.0, whose
+        # section ends at rdb_last_cow_size.
+        # The fake loads no snapshot at
+        # startup, so a seeded 2 stands for
+        # that load's count here).
+        class Raw:
+            def __init__(self, port):
+                self.sock = socket.create_connection(
+                    ("127.0.0.1", port), timeout=5)
+                self.file = self.sock.makefile("rb")
+            def cmd(self, *args):
+                out = b"*%d\r\n" % len(args)
+                for arg in args:
+                    arg = arg.encode()
+                    out += b"$%d\r\n%s\r\n" % (
+                        len(arg), arg)
+                self.sock.sendall(out)
+                return self._read()
+            def _read(self):
+                line = self.file.readline().rstrip(
+                    b"\r\n")
+                kind, rest = line[:1], line[1:]
+                if kind == b"+":
+                    return rest.decode()
+                if kind == b":":
+                    return int(rest)
+                if kind == b"$":
+                    data = self.file.read(
+                        int(rest) + 2)
+                    return data[:-2].decode()
+                raise AssertionError(line)
+            def last_load_keys_expired(self):
+                fields = {}
+                order = []
+                for line in self.cmd(
+                        "INFO", "stats").splitlines():
+                    if ":" in line and not \
+                            line.startswith("#"):
+                        key, value = line.split(":", 1)
+                        fields[key] = value
+                        order.append(key)
+                if order[-6:] != [
+                        "rdb_saves",
+                        "rdb_changes_since_last_save",
+                        "rdb_last_bgsave_time_sec",
+                        "rdb_current_bgsave_time_sec",
+                        "rdb_last_cow_size",
+                        "rdb_last_load_keys_expired"]:
+                    raise AssertionError(order)
+                return int(fields[
+                    "rdb_last_load_keys_expired"])
+            def close(self):
+                self.file.close()
+                self.sock.close()
+        a = Raw(self.fake.port)
+        try:
+            self.assertEqual(a.cmd("PING"), "PONG")
+            # Fresh: no snapshot was loaded.
+            self.assertEqual(
+                a.last_load_keys_expired(), 0)
+            self.assertEqual(
+                a.cmd("SET", "k", "v"), "OK")
+            # A synchronous SAVE is not a load.
+            self.assertEqual(a.cmd("SAVE"), "OK")
+            self.assertEqual(
+                a.last_load_keys_expired(), 0)
+            # Seed the startup load's count: two
+            # keys dropped as already expired.
+            self.fake.stats_rdb_last_load_keys_expired = 2
+            self.assertEqual(
+                a.last_load_keys_expired(), 2)
+            # RESETSTAT leaves it standing.
+            self.assertEqual(
+                a.cmd("CONFIG", "RESETSTAT"), "OK")
+            self.assertEqual(
+                a.last_load_keys_expired(), 2)
+            # Neither a SAVE nor a BGSAVE is a
+            # load, so neither moves it.
+            self.assertEqual(a.cmd("SAVE"), "OK")
+            self.assertEqual(
+                a.last_load_keys_expired(), 2)
+            self.assertEqual(
+                a.cmd("BGSAVE"),
+                "Background saving started")
+            self.assertEqual(
+                a.last_load_keys_expired(), 2)
         finally:
             a.close()
 
@@ -35480,7 +35748,8 @@ class McpTests(unittest.TestCase):
         # last save 0.180.0, rdb last bgsave
         # time 0.181.0, rdb current bgsave
         # time 0.182.0, rdb last cow size
-        # 0.183.0):
+        # 0.183.0, rdb last load keys
+        # expired 0.184.0):
         # window
         # under 100 ms so rates are 0, no sync served,
         # no error answered, this INFO's own request
@@ -35513,7 +35782,10 @@ class McpTests(unittest.TestCase):
         # none is in progress, so
         # rdb_current_bgsave_time_sec is -1,
         # and no BGSAVE has finished, so
-        # rdb_last_cow_size is 0.
+        # rdb_last_cow_size is 0, and this
+        # fake loaded no snapshot at
+        # startup, so
+        # rdb_last_load_keys_expired is 0.
         self.assertEqual(info["stats"], {
             "instantaneous_ops_per_sec": 0,
             "instantaneous_input_kbps": 0.0,
@@ -35544,7 +35816,8 @@ class McpTests(unittest.TestCase):
             "rdb_changes_since_last_save": 0,
             "rdb_last_bgsave_time_sec": -1,
             "rdb_current_bgsave_time_sec": -1,
-            "rdb_last_cow_size": 0})
+            "rdb_last_cow_size": 0,
+            "rdb_last_load_keys_expired": 0})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -35845,6 +36118,7 @@ class McpTests(unittest.TestCase):
         self.fake.stats_rdb_last_bgsave_time_sec = 7
         self.fake.stats_rdb_current_bgsave_time_sec = 4
         self.fake.stats_rdb_last_cow_size = 137
+        self.fake.stats_rdb_last_load_keys_expired = 2
         self.fake.last_save = 1796405412
         self.fake.stats_eventloop_duration_sum = 999999999
         self.fake.stats_eventloop_duration_cmd_sum = \
@@ -35928,9 +36202,12 @@ class McpTests(unittest.TestCase):
         # rdb_last_bgsave_time_sec (0.181.0)
         # stands at 7 and the seeded
         # rdb_current_bgsave_time_sec (0.182.0)
-        # at 4 and the seeded
-        # rdb_last_cow_size (0.183.0) at 137:
-        # persistence state, not statistics.
+        # at 4, the seeded
+        # rdb_last_cow_size (0.183.0) at 137
+        # and the seeded
+        # rdb_last_load_keys_expired (0.184.0)
+        # at 2: persistence state, not
+        # statistics.
         self.assertEqual(self.fake.stats_rdb_saves, 0)
         self.assertEqual(
             self.fake.stats_rdb_changes_since_last_save,
@@ -35943,6 +36220,9 @@ class McpTests(unittest.TestCase):
             4)
         self.assertEqual(
             self.fake.stats_rdb_last_cow_size, 137)
+        self.assertEqual(
+            self.fake.
+            stats_rdb_last_load_keys_expired, 2)
         self.assertEqual(self.fake.last_save, 1796405412)
         self.assertEqual(self.fake.stats_eventloop_cycles, 0)
         self.assertGreaterEqual(
@@ -36121,9 +36401,15 @@ class McpTests(unittest.TestCase):
         self.fake.stats_rdb_current_bgsave_time_sec = 2
         # Last cow size held, seeded
         # likewise: the audit names it as
-        # standing, not zeroed, last in wire
+        # standing, not zeroed, ahead of the
+        # last load keys expired in wire
         # order.
         self.fake.stats_rdb_last_cow_size = 137
+        # Last load keys expired held, seeded
+        # likewise: the audit names it as
+        # standing, not zeroed, last in wire
+        # order.
+        self.fake.stats_rdb_last_load_keys_expired = 2
         # A fresh ops sample, so the audit's INFO probe
         # reads a deterministic 0 rate (window under
         # 100 ms) whatever the clock did before.
@@ -36232,6 +36518,13 @@ class McpTests(unittest.TestCase):
             "statistic): 137 bytes (the last "
             "BGSAVE's serialized snapshot "
             "buffer)", text)
+        self.assertIn(
+            "rdb last load keys expired stands "
+            "(resetstat does not zero it; "
+            "persistence state, not a "
+            "statistic): 2 keys dropped as "
+            "already expired by the startup "
+            "snapshot load", text)
         self.assertIn("the slow log and latency samples "
                       "stand", text)
         self.assertIn("Caution (1)", text)
@@ -41538,6 +41831,7 @@ class McpTests(unittest.TestCase):
             r"rdb_last_bgsave_time_sec|"
             r"rdb_current_bgsave_time_sec|"
             r"rdb_last_cow_size|"
+            r"rdb_last_load_keys_expired|"
             r"total_blocking_keys)"
             r":-?[\d.]+",
             r"\1:N", text)
@@ -57979,7 +58273,11 @@ class LiveCinderConfigTests(unittest.TestCase):
             # in progress), and
             # rdb_last_cow_size (0.183.0, when
             # reported): an int at least 0 (0
-            # until a BGSAVE finishes);
+            # until a BGSAVE finishes), and
+            # rdb_last_load_keys_expired
+            # (0.184.0, when reported): an int
+            # at least 0 (0 when there was no
+            # snapshot to load at startup);
             # events
             # both held by now, this INFO's request read
             # included and its reply write not yet.
@@ -58186,6 +58484,16 @@ class LiveCinderConfigTests(unittest.TestCase):
                     int)
                 self.assertGreaterEqual(
                     info["stats"]["rdb_last_cow_size"],
+                    0)
+            if "rdb_last_load_keys_expired" in \
+                    info["stats"]:
+                self.assertIsInstance(
+                    info["stats"][
+                        "rdb_last_load_keys_expired"],
+                    int)
+                self.assertGreaterEqual(
+                    info["stats"][
+                        "rdb_last_load_keys_expired"],
                     0)
             if "tracking_total_keys" in info["stats"] \
                     and "tracking_total_items" in \
