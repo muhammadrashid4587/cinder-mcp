@@ -6808,6 +6808,21 @@ def _audit_config_resetstat(client, op):
     or negative omitted, never an
     invented zero; the INFO probe loads
     nothing, so nothing is subtracted.
+    The stats aof enabled (aof_enabled;
+    cinder 0.186.0), whether the
+    append-only file is on — always 1
+    in cinder, the AOF opened at
+    startup and CONFIG SET appendonly
+    refused, so nothing turns it off —
+    is persistence state, not a
+    statistic, so the reset leaves it
+    standing; named as standing only
+    when reported cleanly as 0 or 1 —
+    absent on cinder 0.185.0 and older,
+    malformed or out of range omitted,
+    never an invented zero; the INFO
+    probe changes nothing, so nothing
+    is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7339,6 +7354,33 @@ def _audit_config_resetstat(client, op):
                 rdb_last_load_keys_loaded = None
         except ValueError:
             rdb_last_load_keys_loaded = None
+    # Stats aof enabled from the same
+    # probe (cinder 0.186.0):
+    # aof_enabled, last in stats after
+    # rdb_last_load_keys_loaded —
+    # whether the append-only file is
+    # on, always 1 in cinder (the AOF
+    # is opened at startup, CONFIG GET
+    # appendonly answers yes and CONFIG
+    # SET appendonly is refused, so
+    # nothing turns it off).
+    # Persistence state, not a
+    # statistic: the reset leaves it
+    # standing, so it is named apart
+    # from the zeroed statistics below,
+    # only when reported cleanly as 0
+    # or 1 — absent (0.185.0 and
+    # older), malformed or out of
+    # range gets no invented zero.
+    aof_enabled = None
+    if "aof_enabled" in fields:
+        try:
+            aof_enabled = int(
+                fields["aof_enabled"])
+            if aof_enabled not in (0, 1):
+                aof_enabled = None
+        except ValueError:
+            aof_enabled = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7714,6 +7756,16 @@ def _audit_config_resetstat(client, op):
             "loaded stands (resetstat does "
             "not zero it; persistence state, "
             "not a statistic): " + held)
+    aof_enabled_part = ""
+    if aof_enabled is not None:
+        held = ("%d (append-only file %s)"
+                % (aof_enabled,
+                   "on" if aof_enabled else "off"))
+        aof_enabled_part = (
+            "; INFO stats aof enabled "
+            "stands (resetstat does "
+            "not zero it; persistence state, "
+            "not a statistic): " + held)
     concurrent_peak_part = ""
     if concurrent_peak is not None:
         concurrent_peak_part = (
@@ -7786,7 +7838,8 @@ def _audit_config_resetstat(client, op):
         + rdb_current_bgsave_part
         + rdb_last_cow_part
         + rdb_last_load_expired_part
-        + rdb_last_load_loaded_part)
+        + rdb_last_load_loaded_part
+        + aof_enabled_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,

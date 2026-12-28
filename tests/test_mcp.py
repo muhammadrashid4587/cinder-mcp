@@ -879,6 +879,22 @@ class FakeCinder(threading.Thread):
         # not a statistic: RESETSTAT leaves
         # it standing.
         self.stats_rdb_last_load_keys_loaded = 0
+        # INFO stats aof enabled (cinder
+        # 0.186.0, live-verified):
+        # aof_enabled, last in wire order
+        # after rdb_last_load_keys_loaded
+        # — whether the append-only file
+        # is on, always 1 in cinder (the
+        # AOF is opened at startup and
+        # CONFIG SET appendonly is
+        # refused, so nothing turns it
+        # off). A SAVE or BGSAVE does not
+        # move it. Persistence state, not
+        # a statistic: RESETSTAT leaves
+        # it standing. A test may seed 0
+        # to stand for a server reporting
+        # it off; live cinder never does.
+        self.stats_aof_enabled = 1
         # Connection ids for HELLO, handed out per connection.
         # Handler threads race to take the next id, so the
         # handout (and registration in _clients below, which
@@ -2613,7 +2629,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.185.0")),
+                     ("version", self._bulk("0.186.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -4986,7 +5002,8 @@ class FakeCinder(threading.Thread):
                 # rdb_last_load_keys_expired
                 # (0.184.0) and
                 # rdb_last_load_keys_loaded
-                # (0.185.0) stand too: persistence
+                # (0.185.0) and aof_enabled
+                # (0.186.0) stand too: persistence
                 # state, not statistics.
                 self.stats_rdb_saves = 0
                 self.stats_ops_samples = []
@@ -8144,7 +8161,9 @@ class FakeCinder(threading.Thread):
             # rdb_last_load_keys_expired
             # (0.184.0) and neither does
             # rdb_last_load_keys_loaded
-            # (0.185.0): a SAVE is not a load.
+            # (0.185.0): a SAVE is not a load,
+            # and aof_enabled (0.186.0) stays
+            # 1.
             self.stats_rdb_saves += 1
             self.stats_rdb_changes_since_last_save = 0
             return "+OK\r\n"
@@ -8181,7 +8200,8 @@ class FakeCinder(threading.Thread):
             # neither does
             # rdb_last_load_keys_loaded
             # (0.185.0): a BGSAVE is not a
-            # load.
+            # load, and aof_enabled
+            # (0.186.0) stays 1.
             self.stats_rdb_saves += 1
             self.stats_rdb_changes_since_last_save = 0
             self.stats_rdb_last_bgsave_time_sec = 0
@@ -9989,6 +10009,7 @@ class FakeCinder(threading.Thread):
                     "%d\r\n"
                     "rdb_last_load_keys_loaded:"
                     "%d\r\n"
+                    "aof_enabled:%d\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -10054,7 +10075,8 @@ class FakeCinder(threading.Thread):
                         self.
                         stats_rdb_last_load_keys_expired,
                         self.
-                        stats_rdb_last_load_keys_loaded)),
+                        stats_rdb_last_load_keys_loaded,
+                        self.stats_aof_enabled)),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -29447,7 +29469,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.185.0")
+        self.assertEqual(hello["version"], "0.186.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -32132,12 +32154,16 @@ class McpTests(unittest.TestCase):
         # (0.184.0, live-verified)
         # rdb_last_load_keys_expired, then
         # (0.185.0, live-verified)
-        # rdb_last_load_keys_loaded, the
+        # rdb_last_load_keys_loaded, then
+        # (0.186.0, live-verified)
+        # aof_enabled, the
         # rest as ints in wire order;
         # a value that does not parse stays the
-        # string sent. On cinder 0.184.0
-        # rdb_last_load_keys_loaded is
+        # string sent. On cinder 0.185.0
+        # aof_enabled is
         # absent — not zeroed — as
+        # rdb_last_load_keys_loaded is on
+        # 0.184.0, as
         # rdb_last_load_keys_expired is on
         # 0.183.0, as
         # rdb_last_cow_size is on 0.182.0, as
@@ -32175,7 +32201,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.185.0\r\n"
+            "# Server\r\ncinder_version:0.186.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -32211,6 +32237,7 @@ class McpTests(unittest.TestCase):
             "rdb_last_cow_size:137\r\n"
             "rdb_last_load_keys_expired:2\r\n"
             "rdb_last_load_keys_loaded:3\r\n"
+            "aof_enabled:1\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -32248,7 +32275,8 @@ class McpTests(unittest.TestCase):
             "rdb_current_bgsave_time_sec": -1,
             "rdb_last_cow_size": 137,
             "rdb_last_load_keys_expired": 2,
-            "rdb_last_load_keys_loaded": 3})
+            "rdb_last_load_keys_loaded": 3,
+            "aof_enabled": 1})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -32280,7 +32308,34 @@ class McpTests(unittest.TestCase):
              "rdb_current_bgsave_time_sec",
              "rdb_last_cow_size",
              "rdb_last_load_keys_expired",
-             "rdb_last_load_keys_loaded"])
+             "rdb_last_load_keys_loaded",
+             "aof_enabled"])
+        # cinder 0.185.0: last load keys
+        # loaded present, aof_enabled
+        # absent — not zeroed (and 1, its
+        # always-on value on 0.186.0,
+        # parses as the int 1; a reported
+        # 0 parses as the int 0).
+        stats_185 = _info_result(
+            "# Stats\r\n"
+            "rdb_last_load_keys_expired:2\r\n"
+            "rdb_last_load_keys_loaded:3\r\n",
+            section="stats")
+        self.assertEqual(stats_185, {
+            "rdb_last_load_keys_expired": 2,
+            "rdb_last_load_keys_loaded": 3})
+        self.assertEqual(
+            _info_result(
+                "# Stats\r\n"
+                "aof_enabled:1\r\n",
+                section="stats"),
+            {"aof_enabled": 1})
+        self.assertEqual(
+            _info_result(
+                "# Stats\r\n"
+                "aof_enabled:0\r\n",
+                section="stats"),
+            {"aof_enabled": 0})
         # cinder 0.184.0: last load keys
         # expired present,
         # rdb_last_load_keys_loaded absent
@@ -32732,7 +32787,8 @@ class McpTests(unittest.TestCase):
                 "rdb_current_bgsave_time_sec:many\r\n"
                 "rdb_last_cow_size:many\r\n"
                 "rdb_last_load_keys_expired:many\r\n"
-                "rdb_last_load_keys_loaded:many\r\n",
+                "rdb_last_load_keys_loaded:many\r\n"
+                "aof_enabled:many\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -32766,7 +32822,8 @@ class McpTests(unittest.TestCase):
              "rdb_current_bgsave_time_sec": "many",
              "rdb_last_cow_size": "many",
              "rdb_last_load_keys_expired": "many",
-             "rdb_last_load_keys_loaded": "many"})
+             "rdb_last_load_keys_loaded": "many",
+             "aof_enabled": "many"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -33607,6 +33664,53 @@ class McpTests(unittest.TestCase):
         self.assertIn("40 read events", text)
         text = audit("# Stats\r\n")
         self.assertNotIn("last load", text)
+        # Aof enabled (cinder 0.186.0,
+        # live-verified) named last in
+        # wire order as standing, not
+        # zeroed — persistence state, not
+        # a statistic — no probe
+        # subtraction; 1 (always on in
+        # cinder) named as 1, a reported
+        # 0 named as 0; absent (0.185.0
+        # and older), malformed or out of
+        # range omitted, never zeroed.
+        text = audit(
+            "# Stats\r\n"
+            "rdb_last_load_keys_loaded:3\r\n"
+            "aof_enabled:1\r\n")
+        self.assertIn(
+            "aof enabled stands "
+            "(resetstat does not zero it; "
+            "persistence state, not a "
+            "statistic): 1 (append-only "
+            "file on)", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_saves:1\r\n"
+            "aof_enabled:0\r\n")
+        self.assertIn(
+            "statistic): 0 (append-only "
+            "file off)", text)
+        text = audit(
+            "# Stats\r\n"
+            "aof_enabled:many\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("aof enabled", text)
+        self.assertIn("40 read events", text)
+        text = audit(
+            "# Stats\r\n"
+            "aof_enabled:2\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("aof enabled", text)
+        self.assertIn("40 read events", text)
+        text = audit(
+            "# Stats\r\n"
+            "aof_enabled:-1\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn("aof enabled", text)
+        self.assertIn("40 read events", text)
+        text = audit("# Stats\r\n")
+        self.assertNotIn("aof enabled", text)
 
     def test_info_stats_fake_resource_and_reset(self):
         # Against the fake (cinder 0.185.0 surface): after
@@ -33771,7 +33875,8 @@ class McpTests(unittest.TestCase):
              "rdb_current_bgsave_time_sec": 4,
              "rdb_last_cow_size": 137,
              "rdb_last_load_keys_expired": 2,
-             "rdb_last_load_keys_loaded": 3})
+             "rdb_last_load_keys_loaded": 3,
+             "aof_enabled": 1})
         self.fake.stats_sync_full = 3
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
@@ -33845,7 +33950,8 @@ class McpTests(unittest.TestCase):
              "rdb_current_bgsave_time_sec": 4,
              "rdb_last_cow_size": 137,
              "rdb_last_load_keys_expired": 2,
-             "rdb_last_load_keys_loaded": 3})
+             "rdb_last_load_keys_loaded": 3,
+             "aof_enabled": 1})
         both = tool("kv_info", {
             "sections": ["keyspace", "stats", "clients"]}, 6)
         self.assertEqual(
@@ -33905,6 +34011,7 @@ class McpTests(unittest.TestCase):
             "rdb_last_load_keys_expired:2", raw)
         self.assertIn(
             "rdb_last_load_keys_loaded:3", raw)
+        self.assertIn("aof_enabled:1", raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -33988,7 +34095,7 @@ class McpTests(unittest.TestCase):
         # rdb_last_load_keys_loaded, last
         # in wire order.
         self.assertEqual(
-            list(stats)[-10:],
+            list(stats)[-11:],
             ["instantaneous_input_repl_kbps",
              "instantaneous_output_repl_kbps",
              "concurrent_connections_peak",
@@ -33998,7 +34105,8 @@ class McpTests(unittest.TestCase):
              "rdb_current_bgsave_time_sec",
              "rdb_last_cow_size",
              "rdb_last_load_keys_expired",
-             "rdb_last_load_keys_loaded"])
+             "rdb_last_load_keys_loaded",
+             "aof_enabled"])
         self.assertGreater(
             stats["instantaneous_input_repl_kbps"],
             35)
@@ -34025,7 +34133,7 @@ class McpTests(unittest.TestCase):
             - 2500)]
         stats = tool("kv_info", {"section": "stats"}, 16)
         self.assertEqual(
-            list(stats)[-17:],
+            list(stats)[-18:],
             ["tracking_total_keys",
              "tracking_total_items",
              "tracking_total_prefixes",
@@ -34042,7 +34150,8 @@ class McpTests(unittest.TestCase):
              "rdb_current_bgsave_time_sec",
              "rdb_last_cow_size",
              "rdb_last_load_keys_expired",
-             "rdb_last_load_keys_loaded"])
+             "rdb_last_load_keys_loaded",
+             "aof_enabled"])
         self.assertGreater(
             stats["instantaneous_eventloop_cycles_"
                   "per_sec"], 80)
@@ -34209,26 +34318,28 @@ class McpTests(unittest.TestCase):
         def peak(raw):
             fields, order = raw.info("stats")
             self.assertEqual(
-                order[-8], "concurrent_connections_peak")
-            self.assertEqual(order[-7], "rdb_saves")
+                order[-9], "concurrent_connections_peak")
+            self.assertEqual(order[-8], "rdb_saves")
             self.assertEqual(
-                order[-6],
+                order[-7],
                 "rdb_changes_since_last_save")
             self.assertEqual(
-                order[-5],
+                order[-6],
                 "rdb_last_bgsave_time_sec")
             self.assertEqual(
-                order[-4],
+                order[-5],
                 "rdb_current_bgsave_time_sec")
             self.assertEqual(
-                order[-3],
+                order[-4],
                 "rdb_last_cow_size")
             self.assertEqual(
-                order[-2],
+                order[-3],
                 "rdb_last_load_keys_expired")
             self.assertEqual(
-                order[-1],
+                order[-2],
                 "rdb_last_load_keys_loaded")
+            self.assertEqual(
+                order[-1], "aof_enabled")
             return int(
                 fields["concurrent_connections_peak"])
         a = Raw(self.fake.port)
@@ -34337,7 +34448,7 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-8:] != [
+                if order[-9:] != [
                         "concurrent_connections_peak",
                         "rdb_saves",
                         "rdb_changes_since_last_save",
@@ -34345,7 +34456,8 @@ class McpTests(unittest.TestCase):
                         "rdb_current_bgsave_time_sec",
                         "rdb_last_cow_size",
                         "rdb_last_load_keys_expired",
-                        "rdb_last_load_keys_loaded"]:
+                        "rdb_last_load_keys_loaded",
+                        "aof_enabled"]:
                     raise AssertionError(order)
                 return int(fields["rdb_saves"])
             def close(self):
@@ -34455,14 +34567,15 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-7:] != [
+                if order[-8:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
                         "rdb_last_cow_size",
                         "rdb_last_load_keys_expired",
-                        "rdb_last_load_keys_loaded"]:
+                        "rdb_last_load_keys_loaded",
+                        "aof_enabled"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_changes_since_last_save"])
@@ -34605,14 +34718,15 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-7:] != [
+                if order[-8:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
                         "rdb_last_cow_size",
                         "rdb_last_load_keys_expired",
-                        "rdb_last_load_keys_loaded"]:
+                        "rdb_last_load_keys_loaded",
+                        "aof_enabled"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_bgsave_time_sec"])
@@ -34720,14 +34834,15 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-7:] != [
+                if order[-8:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
                         "rdb_last_cow_size",
                         "rdb_last_load_keys_expired",
-                        "rdb_last_load_keys_loaded"]:
+                        "rdb_last_load_keys_loaded",
+                        "aof_enabled"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_current_bgsave_time_sec"])
@@ -34844,14 +34959,15 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-7:] != [
+                if order[-8:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
                         "rdb_last_cow_size",
                         "rdb_last_load_keys_expired",
-                        "rdb_last_load_keys_loaded"]:
+                        "rdb_last_load_keys_loaded",
+                        "aof_enabled"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_cow_size"])
@@ -34964,14 +35080,15 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-7:] != [
+                if order[-8:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
                         "rdb_last_cow_size",
                         "rdb_last_load_keys_expired",
-                        "rdb_last_load_keys_loaded"]:
+                        "rdb_last_load_keys_loaded",
+                        "aof_enabled"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_load_keys_expired"])
@@ -35079,14 +35196,15 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-7:] != [
+                if order[-8:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
                         "rdb_current_bgsave_time_sec",
                         "rdb_last_cow_size",
                         "rdb_last_load_keys_expired",
-                        "rdb_last_load_keys_loaded"]:
+                        "rdb_last_load_keys_loaded",
+                        "aof_enabled"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_load_keys_loaded"])
@@ -35125,6 +35243,98 @@ class McpTests(unittest.TestCase):
                 "Background saving started")
             self.assertEqual(
                 a.last_load_keys_loaded(), 2)
+        finally:
+            a.close()
+
+    def test_info_stats_aof_enabled_fake(self):
+        # Against the fake (cinder 0.186.0
+        # surface): aof_enabled, last in
+        # stats after
+        # rdb_last_load_keys_loaded,
+        # whether the append-only file is
+        # on — always 1 in cinder, the AOF
+        # opened at startup and CONFIG SET
+        # appendonly refused, so a SAVE, a
+        # BGSAVE and RESETSTAT alike leave
+        # it standing at 1. Walked exactly
+        # over a raw socket, as
+        # live-verified against archived
+        # cinder 0.186.0 (1 fresh, after a
+        # SAVE and after a BGSAVE,
+        # standing at 1 through RESETSTAT
+        # while rdb_saves zeroed, CONFIG
+        # GET appendonly answering yes and
+        # CONFIG SET appendonly refused;
+        # absent on 0.185.0, whose section
+        # ends at
+        # rdb_last_load_keys_loaded).
+        class Raw:
+            def __init__(self, port):
+                self.sock = socket.create_connection(
+                    ("127.0.0.1", port), timeout=5)
+                self.file = self.sock.makefile("rb")
+            def cmd(self, *args):
+                out = b"*%d\r\n" % len(args)
+                for arg in args:
+                    arg = arg.encode()
+                    out += b"$%d\r\n%s\r\n" % (
+                        len(arg), arg)
+                self.sock.sendall(out)
+                return self._read()
+            def _read(self):
+                line = self.file.readline().rstrip(
+                    b"\r\n")
+                kind, rest = line[:1], line[1:]
+                if kind == b"+":
+                    return rest.decode()
+                if kind == b":":
+                    return int(rest)
+                if kind == b"$":
+                    data = self.file.read(
+                        int(rest) + 2)
+                    return data[:-2].decode()
+                if kind == b"*":
+                    return [self._read()
+                            for _ in range(int(rest))]
+                raise AssertionError(line)
+            def aof_enabled(self):
+                fields = {}
+                order = []
+                for line in self.cmd(
+                        "INFO", "stats").splitlines():
+                    if ":" in line and not \
+                            line.startswith("#"):
+                        key, value = line.split(":", 1)
+                        fields[key] = value
+                        order.append(key)
+                if order[-2:] != [
+                        "rdb_last_load_keys_loaded",
+                        "aof_enabled"]:
+                    raise AssertionError(order)
+                return int(fields["aof_enabled"])
+            def close(self):
+                self.file.close()
+                self.sock.close()
+        a = Raw(self.fake.port)
+        try:
+            self.assertEqual(a.cmd("PING"), "PONG")
+            # Fresh: the AOF is on.
+            self.assertEqual(a.aof_enabled(), 1)
+            self.assertEqual(
+                a.cmd("CONFIG", "GET", "appendonly"),
+                ["appendonly", "yes"])
+            self.assertEqual(
+                a.cmd("SET", "k", "v"), "OK")
+            self.assertEqual(a.cmd("SAVE"), "OK")
+            self.assertEqual(a.aof_enabled(), 1)
+            self.assertEqual(
+                a.cmd("BGSAVE"),
+                "Background saving started")
+            self.assertEqual(a.aof_enabled(), 1)
+            # RESETSTAT leaves it standing.
+            self.assertEqual(
+                a.cmd("CONFIG", "RESETSTAT"), "OK")
+            self.assertEqual(a.aof_enabled(), 1)
         finally:
             a.close()
 
@@ -36091,7 +36301,8 @@ class McpTests(unittest.TestCase):
             "rdb_current_bgsave_time_sec": -1,
             "rdb_last_cow_size": 0,
             "rdb_last_load_keys_expired": 0,
-            "rdb_last_load_keys_loaded": 0})
+            "rdb_last_load_keys_loaded": 0,
+            "aof_enabled": 1})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -36503,6 +36714,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             self.fake.
             stats_rdb_last_load_keys_loaded, 3)
+        self.assertEqual(
+            self.fake.stats_aof_enabled, 1)
         self.assertEqual(self.fake.last_save, 1796405412)
         self.assertEqual(self.fake.stats_eventloop_cycles, 0)
         self.assertGreaterEqual(
@@ -36817,6 +37030,12 @@ class McpTests(unittest.TestCase):
             "persistence state, not a "
             "statistic): 3 keys restored by "
             "the startup snapshot load", text)
+        self.assertIn(
+            "aof enabled stands "
+            "(resetstat does not zero it; "
+            "persistence state, not a "
+            "statistic): 1 (append-only "
+            "file on)", text)
         self.assertIn("the slow log and latency samples "
                       "stand", text)
         self.assertIn("Caution (1)", text)
@@ -42125,6 +42344,7 @@ class McpTests(unittest.TestCase):
             r"rdb_last_cow_size|"
             r"rdb_last_load_keys_expired|"
             r"rdb_last_load_keys_loaded|"
+            r"aof_enabled|"
             r"total_blocking_keys)"
             r":-?[\d.]+",
             r"\1:N", text)
@@ -58802,6 +59022,12 @@ class LiveCinderConfigTests(unittest.TestCase):
                     info["stats"][
                         "rdb_last_load_keys_loaded"],
                     0)
+            if "aof_enabled" in info["stats"]:
+                # Always 1 in cinder (0.186.0):
+                # the AOF is opened at startup
+                # and nothing turns it off.
+                self.assertEqual(
+                    info["stats"]["aof_enabled"], 1)
             if "tracking_total_keys" in info["stats"] \
                     and "tracking_total_items" in \
                     info["stats"]:
