@@ -6823,6 +6823,24 @@ def _audit_config_resetstat(client, op):
     never an invented zero; the INFO
     probe changes nothing, so nothing
     is subtracted.
+    The stats aof rewrite in progress
+    (aof_rewrite_in_progress;
+    cinder 0.187.0), whether an AOF
+    rewrite is running — always 0
+    in cinder, which has no AOF
+    rewrite (no BGREWRITEAOF; the
+    AOF is only appended to and
+    replayed), so none is ever in
+    flight, SAVE/BGSAVE included —
+    is persistence state, not a
+    statistic, so the reset leaves it
+    standing; named as standing only
+    when reported cleanly as 0 or 1 —
+    absent on cinder 0.186.0 and older,
+    malformed or out of range omitted,
+    never an invented zero; the INFO
+    probe changes nothing, so nothing
+    is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7381,6 +7399,34 @@ def _audit_config_resetstat(client, op):
                 aof_enabled = None
         except ValueError:
             aof_enabled = None
+    # Stats aof rewrite in progress
+    # from the same probe (cinder
+    # 0.187.0): aof_rewrite_in_progress,
+    # last in stats after aof_enabled —
+    # whether an AOF rewrite is
+    # running, always 0 in cinder (it
+    # has no AOF rewrite, no
+    # BGREWRITEAOF; the AOF is only
+    # appended to and replayed, so
+    # none is ever in flight,
+    # SAVE/BGSAVE included).
+    # Persistence state, not a
+    # statistic: the reset leaves it
+    # standing, so it is named apart
+    # from the zeroed statistics below,
+    # only when reported cleanly as 0
+    # or 1 — absent (0.186.0 and
+    # older), malformed or out of
+    # range gets no invented zero.
+    aof_rewrite_in_progress = None
+    if "aof_rewrite_in_progress" in fields:
+        try:
+            aof_rewrite_in_progress = int(
+                fields["aof_rewrite_in_progress"])
+            if aof_rewrite_in_progress not in (0, 1):
+                aof_rewrite_in_progress = None
+        except ValueError:
+            aof_rewrite_in_progress = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7766,6 +7812,18 @@ def _audit_config_resetstat(client, op):
             "stands (resetstat does "
             "not zero it; persistence state, "
             "not a statistic): " + held)
+    aof_rewrite_in_progress_part = ""
+    if aof_rewrite_in_progress is not None:
+        held = ("%d (%s)"
+                % (aof_rewrite_in_progress,
+                   "AOF rewrite running"
+                   if aof_rewrite_in_progress
+                   else "no AOF rewrite running"))
+        aof_rewrite_in_progress_part = (
+            "; INFO stats aof rewrite in "
+            "progress stands (resetstat does "
+            "not zero it; persistence state, "
+            "not a statistic): " + held)
     concurrent_peak_part = ""
     if concurrent_peak is not None:
         concurrent_peak_part = (
@@ -7839,7 +7897,8 @@ def _audit_config_resetstat(client, op):
         + rdb_last_cow_part
         + rdb_last_load_expired_part
         + rdb_last_load_loaded_part
-        + aof_enabled_part)
+        + aof_enabled_part
+        + aof_rewrite_in_progress_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,
