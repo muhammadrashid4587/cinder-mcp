@@ -6841,6 +6841,24 @@ def _audit_config_resetstat(client, op):
     never an invented zero; the INFO
     probe changes nothing, so nothing
     is subtracted.
+    The stats aof rewrite scheduled
+    (aof_rewrite_scheduled;
+    cinder 0.188.0), whether an AOF
+    rewrite is scheduled to run —
+    always 0 in cinder, which has no
+    AOF rewrite to schedule (in Redis
+    a rewrite asked for during a
+    BGSAVE waits; cinder's SAVE/BGSAVE
+    schedule no rewrite either) — is
+    persistence state, not a
+    statistic, so the reset leaves it
+    standing; named as standing only
+    when reported cleanly as 0 or 1 —
+    absent on cinder 0.187.0 and older,
+    malformed or out of range omitted,
+    never an invented zero; the INFO
+    probe changes nothing, so nothing
+    is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7427,6 +7445,33 @@ def _audit_config_resetstat(client, op):
                 aof_rewrite_in_progress = None
         except ValueError:
             aof_rewrite_in_progress = None
+    # Stats aof rewrite scheduled
+    # from the same probe (cinder
+    # 0.188.0): aof_rewrite_scheduled,
+    # last in stats after
+    # aof_rewrite_in_progress —
+    # whether an AOF rewrite is
+    # scheduled to run, always 0 in
+    # cinder (it has no AOF rewrite to
+    # schedule; SAVE/BGSAVE schedule
+    # none either).
+    # Persistence state, not a
+    # statistic: the reset leaves it
+    # standing, so it is named apart
+    # from the zeroed statistics below,
+    # only when reported cleanly as 0
+    # or 1 — absent (0.187.0 and
+    # older), malformed or out of
+    # range gets no invented zero.
+    aof_rewrite_scheduled = None
+    if "aof_rewrite_scheduled" in fields:
+        try:
+            aof_rewrite_scheduled = int(
+                fields["aof_rewrite_scheduled"])
+            if aof_rewrite_scheduled not in (0, 1):
+                aof_rewrite_scheduled = None
+        except ValueError:
+            aof_rewrite_scheduled = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7824,6 +7869,18 @@ def _audit_config_resetstat(client, op):
             "progress stands (resetstat does "
             "not zero it; persistence state, "
             "not a statistic): " + held)
+    aof_rewrite_scheduled_part = ""
+    if aof_rewrite_scheduled is not None:
+        held = ("%d (%s)"
+                % (aof_rewrite_scheduled,
+                   "AOF rewrite scheduled"
+                   if aof_rewrite_scheduled
+                   else "no AOF rewrite scheduled"))
+        aof_rewrite_scheduled_part = (
+            "; INFO stats aof rewrite "
+            "scheduled stands (resetstat "
+            "does not zero it; persistence "
+            "state, not a statistic): " + held)
     concurrent_peak_part = ""
     if concurrent_peak is not None:
         concurrent_peak_part = (
@@ -7898,7 +7955,8 @@ def _audit_config_resetstat(client, op):
         + rdb_last_load_expired_part
         + rdb_last_load_loaded_part
         + aof_enabled_part
-        + aof_rewrite_in_progress_part)
+        + aof_rewrite_in_progress_part
+        + aof_rewrite_scheduled_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,
