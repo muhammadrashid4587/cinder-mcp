@@ -6859,6 +6859,27 @@ def _audit_config_resetstat(client, op):
     never an invented zero; the INFO
     probe changes nothing, so nothing
     is subtracted.
+    The stats aof last rewrite time
+    (aof_last_rewrite_time_sec;
+    cinder 0.189.0), how long the
+    last AOF rewrite took in whole
+    seconds — always -1 in cinder,
+    which has no AOF rewrite, so
+    none has ever finished (in Redis
+    -1 stands until the first
+    rewrite completes; a SAVE or
+    BGSAVE is a snapshot, not a
+    rewrite, and does not move it)
+    — is persistence state, not a
+    statistic, so the reset leaves it
+    standing; named as standing only
+    when reported cleanly — absent on
+    cinder 0.188.0 and older,
+    malformed or below -1 omitted,
+    never an invented zero, and -1
+    named as -1, not clamped; the
+    INFO probe changes nothing, so
+    nothing is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7472,6 +7493,35 @@ def _audit_config_resetstat(client, op):
                 aof_rewrite_scheduled = None
         except ValueError:
             aof_rewrite_scheduled = None
+    # Stats aof last rewrite time
+    # from the same probe (cinder
+    # 0.189.0): aof_last_rewrite_time_sec,
+    # last in stats after
+    # aof_rewrite_scheduled — how
+    # long the last AOF rewrite took
+    # in whole seconds, always -1 in
+    # cinder (it has no AOF rewrite,
+    # so none has ever finished;
+    # SAVE/BGSAVE are snapshots, not
+    # rewrites, and do not move it).
+    # Persistence state, not a
+    # statistic: the reset leaves it
+    # standing, so it is named apart
+    # from the zeroed statistics below,
+    # only when reported cleanly —
+    # absent (0.188.0 and older),
+    # malformed or below -1 gets no
+    # invented zero, and -1 is named
+    # as -1, never clamped to 0.
+    aof_last_rewrite_time = None
+    if "aof_last_rewrite_time_sec" in fields:
+        try:
+            aof_last_rewrite_time = int(
+                fields["aof_last_rewrite_time_sec"])
+            if aof_last_rewrite_time < -1:
+                aof_last_rewrite_time = None
+        except ValueError:
+            aof_last_rewrite_time = None
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -7881,6 +7931,22 @@ def _audit_config_resetstat(client, op):
             "scheduled stands (resetstat "
             "does not zero it; persistence "
             "state, not a statistic): " + held)
+    aof_last_rewrite_time_part = ""
+    if aof_last_rewrite_time is not None:
+        if aof_last_rewrite_time == -1:
+            held = ("-1 (no AOF rewrite has "
+                    "finished in this process)")
+        else:
+            held = ("%d second%s for the last "
+                    "AOF rewrite that finished" % (
+                        aof_last_rewrite_time,
+                        "" if aof_last_rewrite_time == 1
+                        else "s"))
+        aof_last_rewrite_time_part = (
+            "; INFO stats aof last rewrite "
+            "time stands (resetstat does "
+            "not zero it; persistence state, "
+            "not a statistic): " + held)
     concurrent_peak_part = ""
     if concurrent_peak is not None:
         concurrent_peak_part = (
@@ -7956,7 +8022,8 @@ def _audit_config_resetstat(client, op):
         + rdb_last_load_loaded_part
         + aof_enabled_part
         + aof_rewrite_in_progress_part
-        + aof_rewrite_scheduled_part)
+        + aof_rewrite_scheduled_part
+        + aof_last_rewrite_time_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,
