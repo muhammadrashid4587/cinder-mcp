@@ -949,6 +949,26 @@ class FakeCinder(threading.Thread):
         # server reporting a finished
         # rewrite; live cinder never does.
         self.stats_aof_last_rewrite_time_sec = -1
+        # INFO stats aof current rewrite
+        # time (cinder 0.190.0,
+        # live-verified):
+        # aof_current_rewrite_time_sec,
+        # last in wire order after
+        # aof_last_rewrite_time_sec — how
+        # long the in-flight AOF rewrite
+        # has been running in whole
+        # seconds, always -1 in cinder
+        # (it has no AOF rewrite, so none
+        # is ever in flight; a SAVE or
+        # BGSAVE is a snapshot, not a
+        # rewrite, and does not move it).
+        # Persistence state, not a
+        # statistic: RESETSTAT leaves it
+        # standing. A test may seed a
+        # duration to stand for a server
+        # reporting a rewrite running;
+        # live cinder never does.
+        self.stats_aof_current_rewrite_time_sec = -1
         # Connection ids for HELLO, handed out per connection.
         # Handler threads race to take the next id, so the
         # handout (and registration in _clients below, which
@@ -2683,7 +2703,7 @@ class FakeCinder(threading.Thread):
                             "characters.\r\n")
                 self._local.client["name"] = setname
             pairs = [("server", self._bulk("cinder")),
-                     ("version", self._bulk("0.189.0")),
+                     ("version", self._bulk("0.190.0")),
                      ("proto", ":2\r\n"),
                      ("id", ":%d\r\n"
                       % getattr(self._local, "conn_id", 1)),
@@ -5063,7 +5083,9 @@ class FakeCinder(threading.Thread):
                 # aof_rewrite_scheduled
                 # (0.188.0) and
                 # aof_last_rewrite_time_sec
-                # (0.189.0) stand too: persistence
+                # (0.189.0) and
+                # aof_current_rewrite_time_sec
+                # (0.190.0) stand too: persistence
                 # state, not statistics.
                 self.stats_rdb_saves = 0
                 self.stats_ops_samples = []
@@ -8228,7 +8250,9 @@ class FakeCinder(threading.Thread):
             # aof_rewrite_scheduled
             # (0.188.0) stays 0 and
             # aof_last_rewrite_time_sec
-            # (0.189.0) stays -1: a SAVE starts
+            # (0.189.0) stays -1 and
+            # aof_current_rewrite_time_sec
+            # (0.190.0) stays -1: a SAVE starts
             # and schedules no AOF rewrite
             # and is not one.
             self.stats_rdb_saves += 1
@@ -8274,7 +8298,9 @@ class FakeCinder(threading.Thread):
             # aof_rewrite_scheduled
             # (0.188.0) stays 0 and
             # aof_last_rewrite_time_sec
-            # (0.189.0) stays -1: a BGSAVE is
+            # (0.189.0) stays -1 and
+            # aof_current_rewrite_time_sec
+            # (0.190.0) stays -1: a BGSAVE is
             # not an AOF rewrite and
             # schedules none.
             self.stats_rdb_saves += 1
@@ -10091,6 +10117,8 @@ class FakeCinder(threading.Thread):
                     "%d\r\n"
                     "aof_last_rewrite_time_sec:"
                     "%d\r\n"
+                    "aof_current_rewrite_time_sec:"
+                    "%d\r\n"
                     % (
                         self._instantaneous_ops_per_sec(),
                         self._instantaneous_input_kbps(),
@@ -10163,7 +10191,9 @@ class FakeCinder(threading.Thread):
                         self.
                         stats_aof_rewrite_scheduled,
                         self.
-                        stats_aof_last_rewrite_time_sec)),
+                        stats_aof_last_rewrite_time_sec,
+                        self.
+                        stats_aof_current_rewrite_time_sec)),
                 "keyspace": (
                     "# Keyspace\r\n"
                     "keys:%d\r\n"
@@ -29556,7 +29586,7 @@ class McpTests(unittest.TestCase):
             "name": "kv_hello", "arguments": {}})
         hello = json.loads(reply["result"]["content"][0]["text"])
         self.assertEqual(hello["server"], "cinder")
-        self.assertEqual(hello["version"], "0.189.0")
+        self.assertEqual(hello["version"], "0.190.0")
         self.assertEqual(hello["proto"], 2)
         self.assertIsInstance(hello["id"], int)
         self.assertEqual(hello["mode"], "standalone")
@@ -32249,12 +32279,16 @@ class McpTests(unittest.TestCase):
         # (0.188.0, live-verified)
         # aof_rewrite_scheduled, then
         # (0.189.0, live-verified)
-        # aof_last_rewrite_time_sec, the
+        # aof_last_rewrite_time_sec, then
+        # (0.190.0, live-verified)
+        # aof_current_rewrite_time_sec, the
         # rest as ints in wire order;
         # a value that does not parse stays the
-        # string sent. On cinder 0.188.0
-        # aof_last_rewrite_time_sec is
+        # string sent. On cinder 0.189.0
+        # aof_current_rewrite_time_sec is
         # absent — not zeroed — as
+        # aof_last_rewrite_time_sec is on
+        # 0.188.0, as
         # aof_rewrite_scheduled is on
         # 0.187.0, as
         # aof_rewrite_in_progress is on
@@ -32300,7 +32334,7 @@ class McpTests(unittest.TestCase):
         # there are.
         from cinder_mcp.tools import _info_result
         newer = _info_result(
-            "# Server\r\ncinder_version:0.189.0\r\n"
+            "# Server\r\ncinder_version:0.190.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
             "# Stats\r\n"
             "instantaneous_ops_per_sec:1138\r\n"
@@ -32340,6 +32374,7 @@ class McpTests(unittest.TestCase):
             "aof_rewrite_in_progress:0\r\n"
             "aof_rewrite_scheduled:0\r\n"
             "aof_last_rewrite_time_sec:-1\r\n"
+            "aof_current_rewrite_time_sec:-1\r\n"
             "# Keyspace\r\nkeys:0\r\n")
         self.assertEqual(
             list(newer),
@@ -32381,7 +32416,8 @@ class McpTests(unittest.TestCase):
             "aof_enabled": 1,
             "aof_rewrite_in_progress": 0,
             "aof_rewrite_scheduled": 0,
-            "aof_last_rewrite_time_sec": -1})
+            "aof_last_rewrite_time_sec": -1,
+             "aof_current_rewrite_time_sec": -1})
         self.assertEqual(
             list(newer["stats"]),
             ["instantaneous_ops_per_sec",
@@ -32417,7 +32453,8 @@ class McpTests(unittest.TestCase):
              "aof_enabled",
              "aof_rewrite_in_progress",
              "aof_rewrite_scheduled",
-             "aof_last_rewrite_time_sec"])
+             "aof_last_rewrite_time_sec",
+             "aof_current_rewrite_time_sec"])
         # cinder 0.188.0: aof rewrite
         # scheduled present,
         # aof_last_rewrite_time_sec absent
@@ -32445,6 +32482,33 @@ class McpTests(unittest.TestCase):
                 "aof_last_rewrite_time_sec:3\r\n",
                 section="stats"),
             {"aof_last_rewrite_time_sec": 3})
+        # cinder 0.189.0: aof last rewrite
+        # time present,
+        # aof_current_rewrite_time_sec absent
+        # — not zeroed (and -1, its
+        # always value on 0.190.0, parses
+        # as the int -1; a reported
+        # duration parses as that int).
+        stats_189 = _info_result(
+            "# Stats\r\n"
+            "aof_rewrite_scheduled:0\r\n"
+            "aof_last_rewrite_time_sec:-1\r\n",
+            section="stats")
+        self.assertEqual(stats_189, {
+            "aof_rewrite_scheduled": 0,
+            "aof_last_rewrite_time_sec": -1})
+        self.assertEqual(
+            _info_result(
+                "# Stats\r\n"
+                "aof_current_rewrite_time_sec:-1\r\n",
+                section="stats"),
+            {"aof_current_rewrite_time_sec": -1})
+        self.assertEqual(
+            _info_result(
+                "# Stats\r\n"
+                "aof_current_rewrite_time_sec:3\r\n",
+                section="stats"),
+            {"aof_current_rewrite_time_sec": 3})
         # cinder 0.187.0: aof rewrite in
         # progress present,
         # aof_rewrite_scheduled absent —
@@ -32979,7 +33043,8 @@ class McpTests(unittest.TestCase):
                 "aof_enabled:many\r\n"
                 "aof_rewrite_in_progress:many\r\n"
                 "aof_rewrite_scheduled:many\r\n"
-                "aof_last_rewrite_time_sec:many\r\n",
+                "aof_last_rewrite_time_sec:many\r\n"
+                "aof_current_rewrite_time_sec:many\r\n",
                 section="STATS"),
             {"instantaneous_ops_per_sec": "many",
              "instantaneous_input_kbps": "many",
@@ -33017,7 +33082,8 @@ class McpTests(unittest.TestCase):
              "aof_enabled": "many",
              "aof_rewrite_in_progress": "many",
              "aof_rewrite_scheduled": "many",
-             "aof_last_rewrite_time_sec": "many"})
+             "aof_last_rewrite_time_sec": "many",
+             "aof_current_rewrite_time_sec": "many"})
         older = _info_result(
             "# Server\r\ncinder_version:0.161.0\r\n"
             "# Clients\r\nconnected_clients:1\r\n"
@@ -34069,6 +34135,63 @@ class McpTests(unittest.TestCase):
         self.assertNotIn(
             "aof last rewrite time", text)
 
+        # Aof current rewrite time
+        # (cinder 0.190.0, live-verified)
+        # named last in wire order as
+        # standing, not zeroed —
+        # persistence state, not a
+        # statistic — no probe
+        # subtraction; -1 (always, in
+        # cinder: no AOF rewrite is ever
+        # running) named as -1, not
+        # clamped, a reported duration
+        # named as that many seconds;
+        # absent (0.189.0 and older),
+        # malformed or below -1 omitted,
+        # never zeroed.
+        text = audit(
+            "# Stats\r\n"
+            "aof_last_rewrite_time_sec:-1\r\n"
+            "aof_current_rewrite_time_sec:-1\r\n")
+        self.assertIn(
+            "aof current rewrite time stands "
+            "(resetstat does not zero it; "
+            "persistence state, not a "
+            "statistic): -1 (no AOF rewrite is "
+            "running in this process)",
+            text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_saves:1\r\n"
+            "aof_current_rewrite_time_sec:1\r\n")
+        self.assertIn(
+            "statistic): 1 second for the AOF "
+            "rewrite now running", text)
+        text = audit(
+            "# Stats\r\n"
+            "rdb_saves:1\r\n"
+            "aof_current_rewrite_time_sec:3\r\n")
+        self.assertIn(
+            "statistic): 3 seconds for the AOF "
+            "rewrite now running", text)
+        text = audit(
+            "# Stats\r\n"
+            "aof_current_rewrite_time_sec:many\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn(
+            "aof current rewrite time", text)
+        self.assertIn("40 read events", text)
+        text = audit(
+            "# Stats\r\n"
+            "aof_current_rewrite_time_sec:-2\r\n"
+            "total_reads_processed:41\r\n")
+        self.assertNotIn(
+            "aof current rewrite time", text)
+        self.assertIn("40 read events", text)
+        text = audit("# Stats\r\n")
+        self.assertNotIn(
+            "aof current rewrite time", text)
+
     def test_info_stats_fake_resource_and_reset(self):
         # Against the fake (cinder 0.185.0 surface): after
         # a reset, INFO stats reads ops 0, kbps
@@ -34236,7 +34359,8 @@ class McpTests(unittest.TestCase):
              "aof_enabled": 1,
              "aof_rewrite_in_progress": 0,
              "aof_rewrite_scheduled": 0,
-             "aof_last_rewrite_time_sec": -1})
+             "aof_last_rewrite_time_sec": -1,
+             "aof_current_rewrite_time_sec": -1})
         self.fake.stats_sync_full = 3
         self.fake.stats_sync_partial_ok = 1
         self.fake.stats_sync_partial_err = 2
@@ -34314,7 +34438,8 @@ class McpTests(unittest.TestCase):
              "aof_enabled": 1,
              "aof_rewrite_in_progress": 0,
              "aof_rewrite_scheduled": 0,
-             "aof_last_rewrite_time_sec": -1})
+             "aof_last_rewrite_time_sec": -1,
+             "aof_current_rewrite_time_sec": -1})
         both = tool("kv_info", {
             "sections": ["keyspace", "stats", "clients"]}, 6)
         self.assertEqual(
@@ -34381,6 +34506,8 @@ class McpTests(unittest.TestCase):
             "aof_rewrite_scheduled:0", raw)
         self.assertIn(
             "aof_last_rewrite_time_sec:-1", raw)
+        self.assertIn(
+            "aof_current_rewrite_time_sec:-1", raw)
         self.assertNotIn("# Server", raw)
         # A dispatched error bumps total_error_replies
         # (and errorstats) by one; a success does not.
@@ -34464,7 +34591,7 @@ class McpTests(unittest.TestCase):
         # rdb_last_load_keys_loaded, last
         # in wire order.
         self.assertEqual(
-            list(stats)[-14:],
+            list(stats)[-15:],
             ["instantaneous_input_repl_kbps",
              "instantaneous_output_repl_kbps",
              "concurrent_connections_peak",
@@ -34478,7 +34605,8 @@ class McpTests(unittest.TestCase):
              "aof_enabled",
              "aof_rewrite_in_progress",
              "aof_rewrite_scheduled",
-             "aof_last_rewrite_time_sec"])
+             "aof_last_rewrite_time_sec",
+             "aof_current_rewrite_time_sec"])
         self.assertGreater(
             stats["instantaneous_input_repl_kbps"],
             35)
@@ -34505,7 +34633,7 @@ class McpTests(unittest.TestCase):
             - 2500)]
         stats = tool("kv_info", {"section": "stats"}, 16)
         self.assertEqual(
-            list(stats)[-21:],
+            list(stats)[-22:],
             ["tracking_total_keys",
              "tracking_total_items",
              "tracking_total_prefixes",
@@ -34526,7 +34654,8 @@ class McpTests(unittest.TestCase):
              "aof_enabled",
              "aof_rewrite_in_progress",
              "aof_rewrite_scheduled",
-             "aof_last_rewrite_time_sec"])
+             "aof_last_rewrite_time_sec",
+             "aof_current_rewrite_time_sec"])
         self.assertGreater(
             stats["instantaneous_eventloop_cycles_"
                   "per_sec"], 80)
@@ -34693,37 +34822,40 @@ class McpTests(unittest.TestCase):
         def peak(raw):
             fields, order = raw.info("stats")
             self.assertEqual(
-                order[-12], "concurrent_connections_peak")
-            self.assertEqual(order[-11], "rdb_saves")
+                order[-13], "concurrent_connections_peak")
+            self.assertEqual(order[-12], "rdb_saves")
             self.assertEqual(
-                order[-10],
+                order[-11],
                 "rdb_changes_since_last_save")
             self.assertEqual(
-                order[-9],
+                order[-10],
                 "rdb_last_bgsave_time_sec")
             self.assertEqual(
-                order[-8],
+                order[-9],
                 "rdb_current_bgsave_time_sec")
             self.assertEqual(
-                order[-7],
+                order[-8],
                 "rdb_last_cow_size")
             self.assertEqual(
-                order[-6],
+                order[-7],
                 "rdb_last_load_keys_expired")
             self.assertEqual(
-                order[-5],
+                order[-6],
                 "rdb_last_load_keys_loaded")
             self.assertEqual(
-                order[-4], "aof_enabled")
+                order[-5], "aof_enabled")
             self.assertEqual(
-                order[-3],
+                order[-4],
                 "aof_rewrite_in_progress")
             self.assertEqual(
-                order[-2],
+                order[-3],
                 "aof_rewrite_scheduled")
             self.assertEqual(
-                order[-1],
+                order[-2],
                 "aof_last_rewrite_time_sec")
+            self.assertEqual(
+                order[-1],
+                "aof_current_rewrite_time_sec")
             return int(
                 fields["concurrent_connections_peak"])
         a = Raw(self.fake.port)
@@ -34832,7 +34964,7 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-12:] != [
+                if order[-13:] != [
                         "concurrent_connections_peak",
                         "rdb_saves",
                         "rdb_changes_since_last_save",
@@ -34844,7 +34976,8 @@ class McpTests(unittest.TestCase):
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields["rdb_saves"])
             def close(self):
@@ -34954,7 +35087,7 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-11:] != [
+                if order[-12:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
@@ -34965,7 +35098,8 @@ class McpTests(unittest.TestCase):
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_changes_since_last_save"])
@@ -35108,7 +35242,7 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-11:] != [
+                if order[-12:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
@@ -35119,7 +35253,8 @@ class McpTests(unittest.TestCase):
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_bgsave_time_sec"])
@@ -35227,7 +35362,7 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-11:] != [
+                if order[-12:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
@@ -35238,7 +35373,8 @@ class McpTests(unittest.TestCase):
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_current_bgsave_time_sec"])
@@ -35355,7 +35491,7 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-11:] != [
+                if order[-12:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
@@ -35366,7 +35502,8 @@ class McpTests(unittest.TestCase):
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_cow_size"])
@@ -35479,7 +35616,7 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-11:] != [
+                if order[-12:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
@@ -35490,7 +35627,8 @@ class McpTests(unittest.TestCase):
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_load_keys_expired"])
@@ -35598,7 +35736,7 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-11:] != [
+                if order[-12:] != [
                         "rdb_saves",
                         "rdb_changes_since_last_save",
                         "rdb_last_bgsave_time_sec",
@@ -35609,7 +35747,8 @@ class McpTests(unittest.TestCase):
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "rdb_last_load_keys_loaded"])
@@ -35712,12 +35851,13 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-5:] != [
+                if order[-6:] != [
                         "rdb_last_load_keys_loaded",
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields["aof_enabled"])
             def close(self):
@@ -35807,11 +35947,12 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-4:] != [
+                if order[-5:] != [
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "aof_rewrite_in_progress"])
@@ -35910,11 +36051,12 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-4:] != [
+                if order[-5:] != [
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "aof_rewrite_scheduled"])
@@ -36013,11 +36155,12 @@ class McpTests(unittest.TestCase):
                         key, value = line.split(":", 1)
                         fields[key] = value
                         order.append(key)
-                if order[-4:] != [
+                if order[-5:] != [
                         "aof_enabled",
                         "aof_rewrite_in_progress",
                         "aof_rewrite_scheduled",
-                        "aof_last_rewrite_time_sec"]:
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
                     raise AssertionError(order)
                 return int(fields[
                     "aof_last_rewrite_time_sec"])
@@ -36049,6 +36192,111 @@ class McpTests(unittest.TestCase):
                 a.cmd("CONFIG", "RESETSTAT"), "OK")
             self.assertEqual(
                 a.aof_last_rewrite_time_sec(), -1)
+        finally:
+            a.close()
+
+    def test_info_stats_aof_current_rewrite_time_fake(self):
+        # Against the fake (cinder 0.190.0
+        # surface): aof_current_rewrite_time_sec,
+        # last in stats after
+        # aof_last_rewrite_time_sec, how
+        # long the in-flight AOF rewrite
+        # has been running in whole
+        # seconds — always -1 in cinder,
+        # which has no AOF rewrite (no
+        # BGREWRITEAOF; the AOF is only
+        # appended to and replayed), so
+        # none is ever in flight and a
+        # SAVE, a BGSAVE and RESETSTAT
+        # alike leave it standing at -1.
+        # Walked exactly over a raw
+        # socket, as live-verified against
+        # archived cinder 0.190.0 (-1
+        # fresh, after a SAVE and after a
+        # BGSAVE, standing at -1 through
+        # RESETSTAT while rdb_saves
+        # zeroed from 2, BGREWRITEAOF an
+        # unknown command; absent on
+        # 0.189.0, whose section ends at
+        # aof_last_rewrite_time_sec).
+        class Raw:
+            def __init__(self, port):
+                self.sock = socket.create_connection(
+                    ("127.0.0.1", port), timeout=5)
+                self.file = self.sock.makefile("rb")
+            def cmd(self, *args):
+                out = b"*%d\r\n" % len(args)
+                for arg in args:
+                    arg = arg.encode()
+                    out += b"$%d\r\n%s\r\n" % (
+                        len(arg), arg)
+                self.sock.sendall(out)
+                return self._read()
+            def _read(self):
+                line = self.file.readline().rstrip(
+                    b"\r\n")
+                kind, rest = line[:1], line[1:]
+                if kind == b"+":
+                    return rest.decode()
+                if kind == b"-":
+                    return rest.decode()
+                if kind == b":":
+                    return int(rest)
+                if kind == b"$":
+                    data = self.file.read(
+                        int(rest) + 2)
+                    return data[:-2].decode()
+                if kind == b"*":
+                    return [self._read()
+                            for _ in range(int(rest))]
+                raise AssertionError(line)
+            def aof_current_rewrite_time_sec(self):
+                fields = {}
+                order = []
+                for line in self.cmd(
+                        "INFO", "stats").splitlines():
+                    if ":" in line and not \
+                            line.startswith("#"):
+                        key, value = line.split(":", 1)
+                        fields[key] = value
+                        order.append(key)
+                if order[-5:] != [
+                        "aof_enabled",
+                        "aof_rewrite_in_progress",
+                        "aof_rewrite_scheduled",
+                        "aof_last_rewrite_time_sec",
+                        "aof_current_rewrite_time_sec"]:
+                    raise AssertionError(order)
+                return int(fields[
+                    "aof_current_rewrite_time_sec"])
+            def close(self):
+                self.file.close()
+                self.sock.close()
+        a = Raw(self.fake.port)
+        try:
+            self.assertEqual(a.cmd("PING"), "PONG")
+            # Fresh: no rewrite is running,
+            # and none can be started.
+            self.assertEqual(
+                a.aof_current_rewrite_time_sec(), -1)
+            self.assertIn(
+                "unknown command",
+                a.cmd("BGREWRITEAOF"))
+            self.assertEqual(
+                a.cmd("SET", "k", "v"), "OK")
+            self.assertEqual(a.cmd("SAVE"), "OK")
+            self.assertEqual(
+                a.aof_current_rewrite_time_sec(), -1)
+            self.assertEqual(
+                a.cmd("BGSAVE"),
+                "Background saving started")
+            self.assertEqual(
+                a.aof_current_rewrite_time_sec(), -1)
+            # RESETSTAT leaves it standing.
+            self.assertEqual(
+                a.cmd("CONFIG", "RESETSTAT"), "OK")
+            self.assertEqual(
+                a.aof_current_rewrite_time_sec(), -1)
         finally:
             a.close()
 
@@ -37019,7 +37267,8 @@ class McpTests(unittest.TestCase):
             "aof_enabled": 1,
             "aof_rewrite_in_progress": 0,
             "aof_rewrite_scheduled": 0,
-            "aof_last_rewrite_time_sec": -1})
+            "aof_last_rewrite_time_sec": -1,
+             "aof_current_rewrite_time_sec": -1})
         self.assertEqual(info["replication"]["role"],
                          "master")
         self.assertEqual(info["commandstats"], {})
@@ -37442,6 +37691,9 @@ class McpTests(unittest.TestCase):
         self.assertEqual(
             self.fake.
             stats_aof_last_rewrite_time_sec, -1)
+        self.assertEqual(
+            self.fake.
+            stats_aof_current_rewrite_time_sec, -1)
         self.assertEqual(self.fake.last_save, 1796405412)
         self.assertEqual(self.fake.stats_eventloop_cycles, 0)
         self.assertGreaterEqual(
@@ -37780,6 +38032,13 @@ class McpTests(unittest.TestCase):
             "persistence state, not a "
             "statistic): -1 (no AOF rewrite "
             "has finished in this process)",
+            text)
+        self.assertIn(
+            "aof current rewrite time stands "
+            "(resetstat does not zero it; "
+            "persistence state, not a "
+            "statistic): -1 (no AOF rewrite is "
+            "running in this process)",
             text)
         self.assertIn("the slow log and latency samples "
                       "stand", text)
@@ -43093,6 +43352,7 @@ class McpTests(unittest.TestCase):
             r"aof_rewrite_in_progress|"
             r"aof_rewrite_scheduled|"
             r"aof_last_rewrite_time_sec|"
+            r"aof_current_rewrite_time_sec|"
             r"total_blocking_keys)"
             r":-?[\d.]+",
             r"\1:N", text)
@@ -59801,6 +60061,15 @@ class LiveCinderConfigTests(unittest.TestCase):
                 self.assertEqual(
                     info["stats"][
                         "aof_last_rewrite_time_sec"],
+                    -1)
+            if "aof_current_rewrite_time_sec" in \
+                    info["stats"]:
+                # Always -1 in cinder (0.190.0):
+                # it has no AOF rewrite, so
+                # none is ever in flight.
+                self.assertEqual(
+                    info["stats"][
+                        "aof_current_rewrite_time_sec"],
                     -1)
             if "tracking_total_keys" in info["stats"] \
                     and "tracking_total_items" in \
