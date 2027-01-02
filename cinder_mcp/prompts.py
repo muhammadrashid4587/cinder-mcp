@@ -6902,6 +6902,28 @@ def _audit_config_resetstat(client, op):
     -1, not clamped; the INFO probe
     changes nothing, so nothing is
     subtracted.
+    The stats aof last bgrewrite
+    status (aof_last_bgrewrite_status;
+    cinder 0.191.0), whether the
+    last AOF rewrite succeeded —
+    always ok in cinder, which has
+    no AOF rewrite, so none has
+    ever run, let alone failed (in
+    Redis ok stands until a rewrite
+    fails, when it reads err; a
+    SAVE or BGSAVE is a snapshot,
+    not a rewrite, and does not
+    move it) — is persistence state,
+    not a statistic, so the reset
+    leaves it standing; named as
+    standing only when reported
+    cleanly as ok or err — absent
+    on cinder 0.190.0 and older or
+    malformed omitted, never an
+    invented status, and named
+    exactly as reported; the INFO
+    probe changes nothing, so
+    nothing is subtracted.
     None of it is a safe no-op; any of it is
     caution, not risky: no key changes, the slow log and
     latency samples keep their own RESETs and stand, but
@@ -7576,6 +7598,35 @@ def _audit_config_resetstat(client, op):
                 aof_current_rewrite_time = None
         except ValueError:
             aof_current_rewrite_time = None
+    # Stats aof last bgrewrite status
+    # from the same probe (cinder
+    # 0.191.0):
+    # aof_last_bgrewrite_status, last
+    # in stats after
+    # aof_current_rewrite_time_sec —
+    # whether the last AOF rewrite
+    # succeeded, always ok in cinder
+    # (it has no AOF rewrite, so none
+    # has ever run, let alone failed;
+    # in Redis ok stands until a
+    # rewrite fails, when it reads
+    # err; SAVE/BGSAVE are snapshots,
+    # not rewrites, and do not move
+    # it). Persistence state, not a
+    # statistic: the reset leaves it
+    # standing, so it is named apart
+    # from the zeroed statistics
+    # below, only when reported
+    # cleanly as ok or err — absent
+    # (0.190.0 and older) or malformed
+    # gets no invented status, and it
+    # is named exactly as reported.
+    aof_last_bgrewrite_status = None
+    if fields.get(
+            "aof_last_bgrewrite_status") in (
+            "ok", "err"):
+        aof_last_bgrewrite_status = fields[
+            "aof_last_bgrewrite_status"]
     stats_part = ""
     if (stats_reads is not None
             or stats_writes is not None
@@ -8018,6 +8069,19 @@ def _audit_config_resetstat(client, op):
             "time stands (resetstat does "
             "not zero it; persistence state, "
             "not a statistic): " + held)
+    aof_last_bgrewrite_status_part = ""
+    if aof_last_bgrewrite_status is not None:
+        if aof_last_bgrewrite_status == "ok":
+            held = ("ok (no AOF rewrite has "
+                    "failed in this process)")
+        else:
+            held = ("err (the last AOF rewrite "
+                    "failed)")
+        aof_last_bgrewrite_status_part = (
+            "; INFO stats aof last bgrewrite "
+            "status stands (resetstat does "
+            "not zero it; persistence state, "
+            "not a statistic): " + held)
     concurrent_peak_part = ""
     if concurrent_peak is not None:
         concurrent_peak_part = (
@@ -8095,7 +8159,8 @@ def _audit_config_resetstat(client, op):
         + aof_rewrite_in_progress_part
         + aof_rewrite_scheduled_part
         + aof_last_rewrite_time_part
-        + aof_current_rewrite_time_part)
+        + aof_current_rewrite_time_part
+        + aof_last_bgrewrite_status_part)
         % (commands, hist_commands,
            "" if hist_commands == 1 else "s", hist_calls,
            "" if hist_calls == 1 else "s", stat_commands,
